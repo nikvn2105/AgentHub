@@ -1,10 +1,59 @@
-import { AgentProfile, CodexPoolConfig, QuotaSnapshot } from '@agenthub/shared';
+import { AgentProfile, CodexPoolConfig, QuotaConfidence, QuotaSnapshot } from '@agenthub/shared';
 import { AgentHubDatabase } from '../db/database.js';
+import {
+  DEFAULT_STALE_SNAPSHOT_MINUTES,
+  evaluateSnapshotConfidence,
+} from '../quota/parsers.js';
 
 export interface PoolSelectionResult {
   profile: AgentProfile;
   snapshot: QuotaSnapshot | null;
   reason: string;
+}
+
+export interface PoolSelectionOutcome {
+  selected: PoolSelectionResult | null;
+  earliestResetAt: string | null;
+  error?: string;
+}
+
+export function computeEffectiveRemainingPct(snapshot: QuotaSnapshot | null): number | null {
+  if (!snapshot) return null;
+  const vals = [snapshot.primaryRemainingPct, snapshot.secondaryRemainingPct].filter(
+    (v): v is number => typeof v === 'number' && Number.isFinite(v),
+  );
+  if (vals.length === 0) return null;
+  return Math.min(...vals);
+}
+
+function formatAgeVi(observedAt: string, now: Date): string {
+  const ms = now.getTime() - Date.parse(observedAt);
+  if (!Number.isFinite(ms) || ms < 60_000) return 'vừa cập nhật';
+  const mins = Math.round(ms / 60_000);
+  if (mins < 60) return `dữ liệu ${mins} phút trước`;
+  const hours = Math.round(mins / 60);
+  return `dữ liệu ${hours} giờ trước`;
+}
+
+function formatSelectionReason(
+  profile: AgentProfile,
+  snapshot: QuotaSnapshot | null,
+  confidence: QuotaConfidence,
+  now: Date,
+): string {
+  if (!snapshot || confidence === 'none') {
+    return `${profile.id}: chưa có dữ liệu quota (unknown), chọn tài khoản lâu chưa dùng nhất`;
+  }
+  const parts: string[] = [];
+  if (snapshot.primaryRemainingPct !== null) {
+    parts.push(`5h còn ${Math.round(snapshot.primaryRemainingPct)}%`);
+  }
+  if (snapshot.secondaryRemainingPct !== null) {
+    parts.push(`tuần còn ${Math.round(snapshot.secondaryRemainingPct)}%`);
+  }
+  const age = formatAgeVi(snapshot.observedAt || snapshot.capturedAt, now);
+  const suffix = confidence === 'low' ? `${age}, độ tin cậy thấp` : age;
+  return `${profile.id}: ${parts.join(', ')}, ${suffix}`;
 }
 
 export class CodexPoolManager {
@@ -30,19 +79,27 @@ export class CodexPoolManager {
     resetsAt: string | null,
     reason: string,
     fallbackMinutes = 30,
+    now = new Date(),
   ): AgentProfile | null {
     const profile = this.db.getProfile(profileId);
     if (!profile) return null;
+    const parsedReset = resetsAt ? Date.parse(resetsAt) : Number.NaN;
     const until =
-      resetsAt && !Number.isNaN(Date.parse(resetsAt))
-        ? resetsAt
-        : new Date(Date.now() + fallbackMinutes * 60_000).toISOString();
+      !Number.isNaN(parsedReset) && parsedReset > now.getTime()
+        ? new Date(parsedReset).toISOString()
+        : new Date(now.getTime() + fallbackMinutes * 60_000).toISOString();
     const updated: AgentProfile = {
       ...profile,
       cooldownUntil: until,
       cooldownReason: reason,
     };
     return this.db.upsertProfile(updated);
+  }
+
+  markUsed(profileId: string, now = new Date()): AgentProfile | null {
+    const profile = this.db.getProfile(profileId);
+    if (!profile) return null;
+    return this.db.upsertProfile({ ...profile, lastUsedAt: now.toISOString() });
   }
 
   clearExpiredCooldowns(now = new Date()): AgentProfile[] {
@@ -65,20 +122,47 @@ export class CodexPoolManager {
     profileId: string,
     snapshot: QuotaSnapshot,
     poolConfig: CodexPoolConfig,
+    now = new Date(),
   ): boolean {
-    if (
-      snapshot.status === 'rate_limited' &&
-      poolConfig.autoCooldownOn429
-    ) {
-      this.markCooldown(profileId, snapshot.resetsAt, 'HTTP 429 / Rate limited');
+    if (snapshot.status === 'unknown' || snapshot.status === 'error') {
+      return false;
+    }
+
+    const threshold = poolConfig.quotaThresholdPct ?? 95;
+    if (snapshot.status === 'rate_limited' && poolConfig.autoCooldownOn429) {
+      const exhaustedReset =
+        (snapshot.secondaryUsedPct !== null && snapshot.secondaryUsedPct >= threshold
+          ? snapshot.secondary?.resetsAt
+          : null) ??
+        (snapshot.primaryUsedPct !== null && snapshot.primaryUsedPct >= threshold
+          ? snapshot.primary?.resetsAt
+          : null) ??
+        snapshot.resetsAt;
+      this.markCooldown(profileId, exhaustedReset ?? null, 'HTTP 429 / Rate limited', 30, now);
       return true;
     }
-    if (snapshot.primaryUsedPct >= poolConfig.quotaThresholdPct) {
-      this.markCooldown(
-        profileId,
-        snapshot.resetsAt,
-        `Quota ${snapshot.primaryUsedPct.toFixed(1)}% >= threshold ${poolConfig.quotaThresholdPct}%`,
-      );
+
+    const primaryExhausted =
+      snapshot.primaryUsedPct !== null && snapshot.primaryUsedPct >= threshold;
+    const secondaryExhausted =
+      snapshot.secondaryUsedPct !== null && snapshot.secondaryUsedPct >= threshold;
+
+    if (primaryExhausted || secondaryExhausted) {
+      // Pick reset time of the exhausted window (prefer later reset if both exhausted)
+      const resetCandidates: string[] = [];
+      if (primaryExhausted && snapshot.primary?.resetsAt) {
+        resetCandidates.push(snapshot.primary.resetsAt);
+      }
+      if (secondaryExhausted && snapshot.secondary?.resetsAt) {
+        resetCandidates.push(snapshot.secondary.resetsAt);
+      }
+      const chosenReset =
+        resetCandidates
+          .sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? snapshot.resetsAt;
+      const reason = secondaryExhausted
+        ? `Quota tuần ${snapshot.secondaryUsedPct!.toFixed(1)}% >= ngưỡng ${threshold}%`
+        : `Quota 5h ${snapshot.primaryUsedPct!.toFixed(1)}% >= ngưỡng ${threshold}%`;
+      this.markCooldown(profileId, chosenReset, reason, 30, now);
       return true;
     }
     return false;
@@ -88,10 +172,39 @@ export class CodexPoolManager {
     profileId: string,
     resetsAt: string | null = null,
     poolConfig?: CodexPoolConfig,
+    now = new Date(),
   ): AgentProfile | null {
     const cfg = poolConfig ?? this.db.getSettings().codexPool;
     if (!cfg.autoCooldownOn429) return this.db.getProfile(profileId);
-    return this.markCooldown(profileId, resetsAt, 'HTTP 429 Rate Limit');
+    return this.markCooldown(profileId, resetsAt, 'HTTP 429 Rate Limit', 30, now);
+  }
+
+  getEarliestCooldownReset(now = new Date()): string | null {
+    let earliestMs = Number.POSITIVE_INFINITY;
+    for (const profile of this.getPoolProfiles()) {
+      if (!profile.cooldownUntil) continue;
+      const ms = Date.parse(profile.cooldownUntil);
+      if (!Number.isNaN(ms) && ms > now.getTime() && ms < earliestMs) {
+        earliestMs = ms;
+      }
+    }
+    return Number.isFinite(earliestMs) ? new Date(earliestMs).toISOString() : null;
+  }
+
+  selectAccountOrExplain(
+    snapshots: Map<string, QuotaSnapshot>,
+    config?: CodexPoolConfig,
+    now = new Date(),
+  ): PoolSelectionOutcome {
+    const selected = this.selectAccount(snapshots, config, now);
+    if (selected) {
+      return { selected, earliestResetAt: null };
+    }
+    const earliestResetAt = this.getEarliestCooldownReset(now);
+    const error = earliestResetAt
+      ? `Tất cả tài khoản trong Codex Pool đều đã cạn quota hoặc đang Cooldown. Tài khoản sớm nhất sẽ reset lúc ${earliestResetAt}.`
+      : 'Tất cả tài khoản trong Codex Pool đang bị vô hiệu hóa hoặc không khả dụng.';
+    return { selected: null, earliestResetAt, error };
   }
 
   selectAccount(
@@ -101,64 +214,91 @@ export class CodexPoolManager {
   ): PoolSelectionResult | null {
     this.clearExpiredCooldowns(now);
     const poolCfg = config ?? this.db.getSettings().codexPool;
+    const staleMinutes = poolCfg.staleSnapshotMinutes ?? DEFAULT_STALE_SNAPSHOT_MINUTES;
     const profiles = this.getPoolProfiles();
     if (profiles.length === 0) return null;
 
-    // Evaluate any fresh snapshots against cooldown threshold
-    const eligible: Array<{ profile: AgentProfile; snapshot: QuotaSnapshot | null }> = [];
+    type Candidate = {
+      profile: AgentProfile;
+      snapshot: QuotaSnapshot | null;
+      confidence: QuotaConfidence;
+      effectiveRemaining: number | null;
+    };
+
+    const eligible: Candidate[] = [];
     for (const profile of profiles) {
       if (this.isInCooldown(profile, now)) continue;
       const snap = snapshots.get(profile.id) ?? this.db.getLatestQuotaSnapshot(profile.id);
-      if (snap && this.evaluateQuotaForCooldown(profile.id, snap, poolCfg)) {
+      if (snap && this.evaluateQuotaForCooldown(profile.id, snap, poolCfg, now)) {
         continue;
       }
-      eligible.push({ profile, snapshot: snap });
+      const confidence = evaluateSnapshotConfidence(snap, now, staleMinutes);
+      const effectiveRemaining = confidence === 'none' ? null : computeEffectiveRemainingPct(snap);
+      eligible.push({ profile, snapshot: snap, confidence, effectiveRemaining });
     }
 
-    if (eligible.length === 0) {
-      return null;
-    }
+    if (eligible.length === 0) return null;
 
-    if (poolCfg.strategy === 'round_robin') {
-      const idx = this.roundRobinCursor % eligible.length;
-      this.roundRobinCursor = (this.roundRobinCursor + 1) % eligible.length;
-      const chosen = eligible[idx];
+    // Partition: trusted (high) -> stale (low) -> unknown (none)
+    const trusted = eligible.filter((c) => c.confidence === 'high' && c.effectiveRemaining !== null);
+    const stale = eligible.filter((c) => c.confidence === 'low' && c.effectiveRemaining !== null);
+    const unknown = eligible.filter((c) => c.confidence === 'none' || c.effectiveRemaining === null);
+
+    // Unknown group: pick least-recently-used so we gather real rollout data for it
+    if (trusted.length === 0 && stale.length === 0) {
+      const sortedUnknown = [...unknown].sort((a, b) => {
+        const aUsed = a.profile.lastUsedAt ? Date.parse(a.profile.lastUsedAt) : 0;
+        const bUsed = b.profile.lastUsedAt ? Date.parse(b.profile.lastUsedAt) : 0;
+        if (aUsed !== bUsed) return aUsed - bUsed;
+        return a.profile.id.localeCompare(b.profile.id);
+      });
+      const chosen = sortedUnknown[0];
       return {
         profile: chosen.profile,
         snapshot: chosen.snapshot,
-        reason: `round_robin (slot ${idx + 1}/${eligible.length})`,
+        reason: formatSelectionReason(chosen.profile, chosen.snapshot, 'none', now),
+      };
+    }
+
+    const pool = trusted.length > 0 ? trusted : stale;
+
+    if (poolCfg.strategy === 'round_robin') {
+      const idx = this.roundRobinCursor % pool.length;
+      this.roundRobinCursor = (this.roundRobinCursor + 1) % pool.length;
+      const chosen = pool[idx];
+      return {
+        profile: chosen.profile,
+        snapshot: chosen.snapshot,
+        reason: `${formatSelectionReason(chosen.profile, chosen.snapshot, chosen.confidence, now)} [round_robin ${idx + 1}/${pool.length}]`,
       };
     }
 
     if (poolCfg.strategy === 'soonest_reset') {
-      const sorted = [...eligible].sort((a, b) => {
+      const sorted = [...pool].sort((a, b) => {
         const aTime = a.snapshot?.resetsAt ? Date.parse(a.snapshot.resetsAt) : Number.MAX_SAFE_INTEGER;
         const bTime = b.snapshot?.resetsAt ? Date.parse(b.snapshot.resetsAt) : Number.MAX_SAFE_INTEGER;
         if (aTime !== bTime) return aTime - bTime;
-        const aRem = a.snapshot?.primaryRemainingPct ?? 100;
-        const bRem = b.snapshot?.primaryRemainingPct ?? 100;
-        return bRem - aRem;
+        return (b.effectiveRemaining ?? -1) - (a.effectiveRemaining ?? -1);
       });
       const chosen = sorted[0];
       return {
         profile: chosen.profile,
         snapshot: chosen.snapshot,
-        reason: `soonest_reset (${chosen.snapshot?.resetsAt ?? 'unknown'})`,
+        reason: formatSelectionReason(chosen.profile, chosen.snapshot, chosen.confidence, now),
       };
     }
 
-    // Default: highest_remaining
-    const sorted = [...eligible].sort((a, b) => {
-      const aRem = a.snapshot?.primaryRemainingPct ?? 100;
-      const bRem = b.snapshot?.primaryRemainingPct ?? 100;
-      if (bRem !== aRem) return bRem - aRem;
+    // Default: highest_remaining based on min(primaryRemaining, secondaryRemaining)
+    const sorted = [...pool].sort((a, b) => {
+      const diff = (b.effectiveRemaining ?? -1) - (a.effectiveRemaining ?? -1);
+      if (diff !== 0) return diff;
       return a.profile.id.localeCompare(b.profile.id);
     });
     const chosen = sorted[0];
     return {
       profile: chosen.profile,
       snapshot: chosen.snapshot,
-      reason: `highest_remaining (${(chosen.snapshot?.primaryRemainingPct ?? 100).toFixed(1)}%)`,
+      reason: formatSelectionReason(chosen.profile, chosen.snapshot, chosen.confidence, now),
     };
   }
 }

@@ -312,7 +312,7 @@ export async function createAgentHubServer(
     try {
       const snapshot = await quota.preCheck(req.params.id, {
         forceRefresh: true,
-        source: 'manual',
+        source: 'probe',
       });
       res.json({ snapshot });
     } catch (err: unknown) {

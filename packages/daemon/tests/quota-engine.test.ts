@@ -1,19 +1,26 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { AgentHubDatabase } from '../src/db/database.js';
+import type { DatabaseSync as NodeDatabaseSync } from 'node:sqlite';
+import { AgentHubDatabase, CURRENT_SCHEMA_VERSION } from '../src/db/database.js';
 import { CodexPoolManager } from '../src/agents/codex-pool.js';
 import {
   computeQuotaDelta,
-  parseAgyStatusOutput,
-  parseClaudeUsageOutput,
-  parseCodexUsageOutput,
+  detectRateLimitOnExit,
+  detectStructuredRateLimit,
+  evaluateSnapshotConfidence,
+  parseClaudeStreamLine,
+  parseCodexRolloutLine,
   parseStreamOrJsonlLine,
 } from '../src/quota/parsers.js';
-import { HybridQuotaEngine, ProbeCommandExecutor } from '../src/quota/quota-engine.js';
+import { HybridQuotaEngine } from '../src/quota/quota-engine.js';
 
-describe('3-Layer Hybrid Quota Engine & Parsers', () => {
+const { DatabaseSync } = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite');
+const fixturesDir = fileURLToPath(new URL('../test/fixtures/quota/', import.meta.url));
+
+describe('Quota Engine, Real Fixtures, 429 Detection & Probe Migration', () => {
   let db: AgentHubDatabase;
   let pool: CodexPoolManager;
   let tmpDir: string;
@@ -29,169 +36,203 @@ describe('3-Layer Hybrid Quota Engine & Parsers', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('parses codex usage, agy status, and Claude ANSI PTY /usage outputs accurately', () => {
-    const now = new Date('2026-12-15T10:00:00.000Z');
+  it('parses real Codex rollout fixture (primary 5h + secondary 7d) and returns null for unrelated lines', () => {
+    const lines = fs
+      .readFileSync(path.join(fixturesDir, 'codex-rollout-real.jsonl'), 'utf8')
+      .trim()
+      .split(/\r?\n/);
 
-    const codexSnap = parseCodexUsageOutput(
-      'codex-1',
-      '5h limit: 35% used (65% left) resets in 2h 30m\nWeekly limit: 18% used',
-      'pre_check',
-      now,
-    );
-    expect(codexSnap.primaryUsedPct).toBe(35);
-    expect(codexSnap.primaryRemainingPct).toBe(65);
-    expect(codexSnap.windows.length).toBe(2);
-    expect(codexSnap.resetsAt).toBe('2026-12-15T12:30:00.000Z');
+    // Line 0: session_meta -> null
+    expect(parseCodexRolloutLine('codex-1', lines[0], null)).toBeNull();
 
-    const agySnap = parseAgyStatusOutput(
-      'agy',
-      'Quota: 28% used\nTokens: 12,400\nTotal cost: $0.45\nReset: 2026-12-15T18:00:00Z',
-      'pre_check',
-      now,
-    );
-    expect(agySnap.primaryUsedPct).toBe(28);
-    expect(agySnap.tokenUsage.inputTokens).toBe(12400);
-    expect(agySnap.tokenUsage.totalCostUsd).toBe(0.45);
-    expect(agySnap.resetsAt).toBe('2026-12-15T18:00:00.000Z');
+    // Line 1: real event_msg/token_count -> exact primary & secondary windows + cached_input_tokens
+    const snap = parseCodexRolloutLine('codex-1', lines[1], null);
+    expect(snap).not.toBeNull();
+    expect(snap!.status).toBe('ok');
+    expect(snap!.source).toBe('rollout_file');
+    expect(snap!.confidence).toBe('high');
+    expect(snap!.observedAt).toBe('2026-12-15T12:02:19.039Z');
+    expect(snap!.primary).toEqual({
+      label: '5h',
+      usedPct: 8,
+      remainingPct: 92,
+      windowMinutes: 300,
+      resetsAt: new Date(1797352151 * 1000).toISOString(),
+    });
+    expect(snap!.secondary).toEqual({
+      label: '7d',
+      usedPct: 14,
+      remainingPct: 86,
+      windowMinutes: 10080,
+      resetsAt: new Date(1797660900 * 1000).toISOString(),
+    });
+    expect(snap!.primaryUsedPct).toBe(8);
+    expect(snap!.secondaryUsedPct).toBe(14);
+    expect(snap!.tokenUsage.inputTokens).toBe(7980519);
+    expect(snap!.tokenUsage.cacheReadInputTokens).toBe(7850813);
+    expect(snap!.tokenUsage.outputTokens).toBe(19010);
 
-    const claudeSnap = parseClaudeUsageOutput(
-      'claude',
-      '\x1b[32mCurrent session: 42% used · Resets in 1h 15m\x1b[0m\nTotal cost: $1.25',
-      'pre_check',
-      now,
-    );
-    expect(claudeSnap.primaryUsedPct).toBe(42);
-    expect(claudeSnap.primaryRemainingPct).toBe(58);
-    expect(claudeSnap.tokenUsage.totalCostUsd).toBe(1.25);
-    expect(claudeSnap.resetsAt).toBe('2026-12-15T11:15:00.000Z');
+    // Line 2: assistant response_item mentioning "rate limiter" and "429 tests passed" -> null & NOT rate limited
+    expect(parseCodexRolloutLine('codex-1', lines[2], snap)).toBeNull();
+    expect(detectStructuredRateLimit('codex', lines[2]).rateLimited).toBe(false);
   });
 
-  it('Layer 1 pre-check caches probes within TTL and refreshes on forceRefresh', async () => {
+  it('parses Claude stream-json rate_limit_event and result usage fixtures', () => {
+    const lines = fs
+      .readFileSync(path.join(fixturesDir, 'claude-stream-rate-limit.jsonl'), 'utf8')
+      .trim()
+      .split(/\r?\n/);
+
+    const warnSnap = parseClaudeStreamLine('claude', lines[0], null);
+    expect(warnSnap?.status).toBe('ok');
+    expect(warnSnap?.primaryUsedPct).toBe(85);
+    expect(warnSnap?.primaryRemainingPct).toBe(15);
+    expect(detectStructuredRateLimit('claude', lines[0]).rateLimited).toBe(false);
+
+    const rejectedSnap = parseClaudeStreamLine('claude', lines[1], warnSnap);
+    expect(rejectedSnap?.status).toBe('rate_limited');
+    expect(rejectedSnap?.secondaryUsedPct).toBe(100);
+    expect(detectStructuredRateLimit('claude', lines[1]).rateLimited).toBe(true);
+
+    const resultSnap = parseClaudeStreamLine('claude', lines[2], warnSnap);
+    expect(resultSnap?.tokenUsage.inputTokens).toBe(3000);
+    expect(resultSnap?.tokenUsage.cacheReadInputTokens).toBe(8000);
+    expect(resultSnap?.tokenUsage.totalCostUsd).toBe(0.18);
+  });
+
+  it('detects 429 only on verified structured events / fatal exit lines and ignores false-positive prose', () => {
+    const rlLines = fs
+      .readFileSync(path.join(fixturesDir, 'codex-rate-limit-events.jsonl'), 'utf8')
+      .trim()
+      .split(/\r?\n/);
+
+    // Positive: structured JSON error events & 100% token_count
+    expect(detectStructuredRateLimit('codex', rlLines[0]).rateLimited).toBe(true);
+    expect(detectStructuredRateLimit('codex', rlLines[1]).rateLimited).toBe(true);
+    expect(detectStructuredRateLimit('codex', rlLines[2]).rateLimited).toBe(true);
+
+    // Positive: non-zero exit + verified Codex fatal stderr
+    expect(
+      detectRateLimitOnExit(
+        'codex',
+        1,
+        ['ERROR: exceeded retry limit, last status: 429 Too Many Requests'],
+        null,
+      ).rateLimited,
+    ).toBe(true);
+
+    // Negative: normal prose / code / test output containing "rate limiter", "429", "100%"
+    const falsePositives = [
+      'Implementing rate limiter middleware in Express',
+      'PASS tests/rate-limit.test.ts — 429 tests passed (100% coverage)',
+      'Error: quota exceeded in mock test case',
+      '{"type":"item.completed","text":"Fixed HTTP 429 rate_limit retry bug"}',
+    ];
+    for (const line of falsePositives) {
+      expect(detectStructuredRateLimit('codex', line).rateLimited).toBe(false);
+      expect(parseStreamOrJsonlLine('codex-1', line, null)).toBeNull();
+    }
+    expect(detectRateLimitOnExit('codex', 0, falsePositives, null).rateLimited).toBe(false);
+    expect(detectRateLimitOnExit('codex', 1, falsePositives, null).rateLimited).toBe(false);
+  });
+
+  it('degrades snapshot confidence when stale (>30 min) or past resetsAt', () => {
+    const lines = fs
+      .readFileSync(path.join(fixturesDir, 'codex-rollout-real.jsonl'), 'utf8')
+      .trim()
+      .split(/\r?\n/);
+    const snap = parseCodexRolloutLine('codex-1', lines[1], null)!;
+
+    // 5 minutes after observedAt -> high confidence
+    expect(evaluateSnapshotConfidence(snap, new Date('2026-12-15T12:07:00.000Z'), 30)).toBe('high');
+    // 45 minutes after observedAt -> low confidence
+    expect(evaluateSnapshotConfidence(snap, new Date('2026-12-15T12:47:00.000Z'), 30)).toBe('low');
+    // Past resetsAt -> low confidence
+    expect(
+      evaluateSnapshotConfidence(snap, new Date(1797352151 * 1000 + 60_000), 10_000),
+    ).toBe('low');
+  });
+
+  it('Layer 1/3 uses rollout watcher without running invalid CLI probes and computes delta accurately', async () => {
     let probeCalls = 0;
-    const executor: ProbeCommandExecutor = async (profile) => {
+    const engine = new HybridQuotaEngine(db, pool, async () => {
       probeCalls += 1;
-      return {
-        stdout: `5h limit: ${probeCalls * 10}% used resets in 3h`,
-        stderr: '',
-        exitCode: 0,
-      };
-    };
+      return { stdout: '', stderr: 'should not be called', exitCode: 2 };
+    });
 
-    const engine = new HybridQuotaEngine(db, pool, executor);
-    const first = await engine.preCheck('codex-1');
-    const second = await engine.preCheck('codex-1'); // cache hit
-    const third = await engine.preCheck('codex-1', { forceRefresh: true });
-
-    expect(probeCalls).toBe(2);
-    expect(first.primaryUsedPct).toBe(10);
-    expect(second.primaryUsedPct).toBe(10);
-    expect(third.primaryUsedPct).toBe(20);
-  });
-
-  it('Layer 2 watcher reads $CODEX_HOME/sessions/*.jsonl and live stream usage lines', async () => {
     const codexHome = path.join(tmpDir, 'codex-1');
     const sessionsDir = path.join(codexHome, 'sessions', '2026');
     fs.mkdirSync(sessionsDir, { recursive: true });
-
-    const profile = db.getProfile('codex-1')!;
-    db.upsertProfile({ ...profile, codexHome });
-
-    const received: number[] = [];
-    const engine = new HybridQuotaEngine(db, pool);
-    engine.onQuotaUpdate((snap) => received.push(snap.primaryUsedPct));
+    db.upsertProfile({ ...db.getProfile('codex-1')!, codexHome });
     engine.refreshWatcherTargets(path.join(tmpDir, 'claude-logs'));
 
-    const jsonlFile = path.join(sessionsDir, 'session-1.jsonl');
-    fs.writeFileSync(
-      jsonlFile,
-      JSON.stringify({
-        type: 'token_count',
-        rate_limits: { primary: { used_percent: 54, resets_at: '2026-12-15T16:00:00Z' } },
-        info: {
-          total_token_usage: {
-            input_tokens: 4500,
-            cache_read_input_tokens: 1200,
-            output_tokens: 900,
-          },
-        },
-      }) + '\n',
-    );
+    // Before any rollout exists -> unknown, zero CLI probe calls
+    const initial = await engine.preCheck('codex-1');
+    expect(initial.status).toBe('unknown');
+    expect(initial.primaryUsedPct).toBeNull();
+    expect(probeCalls).toBe(0);
 
-    const emitted = await engine.watcher.scanOnce();
-    expect(emitted.length).toBe(1);
-    expect(emitted[0].primaryUsedPct).toBe(54);
-    expect(emitted[0].tokenUsage.inputTokens).toBe(4500);
-    expect(received).toContain(54);
+    // Rollout file appears -> watcher reads it, preCheck & postCheckAndComputeDelta use rollout snapshots
+    const rolloutFile = path.join(sessionsDir, 'rollout-1.jsonl');
+    const realLines = fs
+      .readFileSync(path.join(fixturesDir, 'codex-rollout-real.jsonl'), 'utf8')
+      .trim()
+      .split(/\r?\n/);
+    fs.writeFileSync(rolloutFile, realLines[1] + '\n', 'utf8');
 
-    // Live Claude stream-json line
-    const live = engine.ingestLiveLine(
-      'claude',
-      JSON.stringify({
-        type: 'result',
-        usage: {
-          input_tokens: 3000,
-          cache_read_input_tokens: 8000,
-          output_tokens: 650,
-        },
-        total_cost_usd: 0.18,
-      }),
-    );
-    expect(live?.tokenUsage.inputTokens).toBe(3000);
-    expect(live?.tokenUsage.cacheReadInputTokens).toBe(8000);
-    expect(live?.tokenUsage.outputTokens).toBe(650);
-    expect(live?.tokenUsage.totalCostUsd).toBe(0.18);
+    const before = await engine.preCheck('codex-1', { forceRefresh: true });
+    expect(before.primaryUsedPct).toBe(8);
+    expect(before.secondaryUsedPct).toBe(14);
+    expect(probeCalls).toBe(0);
+
+    // Simulate second rollout event after task runs (used_percent 8% -> 15%)
+    const afterObj = JSON.parse(realLines[1]) as Record<string, any>;
+    afterObj.payload.rate_limits.primary.used_percent = 15;
+    afterObj.payload.info.total_token_usage.input_tokens = 8_000_000;
+    fs.appendFileSync(rolloutFile, JSON.stringify(afterObj) + '\n', 'utf8');
+
+    const { after, delta } = await engine.postCheckAndComputeDelta('task-1', 'codex-1', before);
+    expect(after.primaryUsedPct).toBe(15);
+    expect(delta.deltaUsedPct).toBe(7);
+    expect(delta.deltaInputTokens).toBe(8_000_000 - 7_980_519);
+    expect(probeCalls).toBe(0);
+
+    // Direct computeQuotaDelta with unknown before -> deltaUsedPct is null
+    const unknownDelta = computeQuotaDelta('task-u', initial, after);
+    expect(unknownDelta.deltaUsedPct).toBeNull();
   });
 
-  it('Layer 3 post-check computes exact after - before delta and persists to SQLite', async () => {
-    let callCount = 0;
-    const executor: ProbeCommandExecutor = async () => {
-      callCount += 1;
-      if (callCount === 1) {
-        return {
-          stdout: JSON.stringify({
-            used_pct: 20,
-            input_tokens: 1000,
-            cache_read_input_tokens: 500,
-            output_tokens: 200,
-            total_cost_usd: 0.1,
-          }),
-          stderr: '',
-          exitCode: 0,
-        };
-      }
-      return {
-        stdout: JSON.stringify({
-          used_pct: 32.5,
-          input_tokens: 4200,
-          cache_read_input_tokens: 2500,
-          output_tokens: 1100,
-          total_cost_usd: 0.34,
-        }),
-        stderr: '',
-        exitCode: 0,
-      };
-    };
+  it('migrates legacy profiles with "codex usage", "agy status", "claude /usage" to empty probe command', async () => {
+    const dbPath = path.join(tmpDir, 'legacy-probes.sqlite');
+    const raw: NodeDatabaseSync = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE kv_store (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE agent_profiles (id TEXT PRIMARY KEY, data_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+    `);
+    const now = new Date().toISOString();
+    raw
+      .prepare('INSERT INTO kv_store (key, value_json, updated_at) VALUES (?, ?, ?)')
+      .run('schema_version', '2', now);
+    const legacyProfiles = [
+      { id: 'codex-1', name: 'Codex #1', provider: 'codex', enabled: true, poolGroup: 'codex-pool', cliCommand: 'codex', cliArgs: ['exec'], quotaProbeCommand: 'codex usage' },
+      { id: 'agy', name: 'AGY', provider: 'agy', enabled: true, poolGroup: null, cliCommand: 'agy', cliArgs: [], quotaProbeCommand: 'agy status' },
+      { id: 'claude', name: 'Claude', provider: 'claude', enabled: true, poolGroup: null, cliCommand: 'claude', cliArgs: ['-p'], quotaProbeCommand: 'claude /usage' },
+    ];
+    for (const p of legacyProfiles) {
+      raw
+        .prepare('INSERT INTO agent_profiles (id, data_json, updated_at) VALUES (?, ?, ?)')
+        .run(p.id, JSON.stringify(p), now);
+    }
+    raw.close();
 
-    const engine = new HybridQuotaEngine(db, pool, executor);
-    const before = await engine.preCheck('codex-1', { forceRefresh: true });
-    const { delta } = await engine.postCheckAndComputeDelta('task_delta_1', 'codex-1', before);
-
-    expect(delta.deltaUsedPct).toBe(12.5);
-    expect(delta.deltaInputTokens).toBe(3200);
-    expect(delta.deltaCacheReadTokens).toBe(2000);
-    expect(delta.deltaOutputTokens).toBe(900);
-    expect(delta.deltaCostUsd).toBe(0.24);
-
-    const persisted = db.listQuotaDeltas();
-    expect(persisted.length).toBe(1);
-    expect(persisted[0].taskId).toBe('task_delta_1');
-
-    // Also verify pure computeQuotaDelta helper directly
-    const direct = computeQuotaDelta('t2', before, delta.after);
-    expect(direct.deltaUsedPct).toBe(12.5);
-
-    // Rate limit text detection
-    const rl = parseStreamOrJsonlLine('codex-1', 'Error 429: Too Many Requests resets in 45m', before);
-    expect(rl?.status).toBe('rate_limited');
+    const migratedDb = await AgentHubDatabase.create(dbPath);
+    try {
+      expect(migratedDb.getKv<number>('schema_version')).toBe(CURRENT_SCHEMA_VERSION);
+      expect(migratedDb.getProfile('codex-1')?.quotaProbeCommand).toBe('');
+      expect(migratedDb.getProfile('agy')?.quotaProbeCommand).toBe('');
+      expect(migratedDb.getProfile('claude')?.quotaProbeCommand).toBe('');
+    } finally {
+      migratedDb.close();
+    }
   });
 });

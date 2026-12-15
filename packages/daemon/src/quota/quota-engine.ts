@@ -9,7 +9,13 @@ import {
 import { AgentHubDatabase } from '../db/database.js';
 import { buildIsolatedEnv, parseShellCommand } from '../agents/adapters.js';
 import { CodexPoolManager } from '../agents/codex-pool.js';
-import { computeQuotaDelta, parseProviderProbeOutput } from './parsers.js';
+import {
+  computeQuotaDelta,
+  createUnknownSnapshot,
+  DEFAULT_STALE_SNAPSHOT_MINUTES,
+  evaluateSnapshotConfidence,
+  parseProviderProbeOutput,
+} from './parsers.js';
 import { QuotaRealtimeWatcher } from './watcher.js';
 
 const execFileAsync = promisify(execFile);
@@ -112,7 +118,8 @@ export class HybridQuotaEngine {
   }
 
   /**
-   * Layer 1 (Pre-check): Runs the adapter's quota probe with configurable short TTL cache (default 45s).
+   * Layer 1 (Pre-check): Reads the latest verified snapshot from rollout watcher/DB.
+   * Only executes an external CLI probe when the profile explicitly configures a verified quotaProbeCommand.
    */
   async preCheck(
     agentId: string,
@@ -123,13 +130,35 @@ export class HybridQuotaEngine {
       throw new Error(`Agent profile not found: ${agentId}`);
     }
 
-    const nowMs = Date.now();
-    const cached = this.cache.get(agentId);
-    if (!options.forceRefresh && cached && cached.expiresAtMs > nowMs) {
-      return cached.snapshot;
+    const now = new Date();
+    const nowMs = now.getTime();
+    const settings = this.db.getSettings();
+    const staleMinutes = settings.codexPool.staleSnapshotMinutes ?? DEFAULT_STALE_SNAPSHOT_MINUTES;
+    const probeCmd = (profile.quotaProbeCommand ?? '').trim();
+
+    if (!probeCmd) {
+      if (options.forceRefresh) {
+        await this.watcher.scanOnce();
+      }
+      const existing = this.cache.get(agentId)?.snapshot ?? this.db.getLatestQuotaSnapshot(agentId);
+      if (existing) {
+        return {
+          ...existing,
+          confidence: evaluateSnapshotConfidence(existing, now, staleMinutes),
+        };
+      }
+      return createUnknownSnapshot(agentId, 'none', now);
     }
 
-    const { command, args } = parseShellCommand(profile.quotaProbeCommand);
+    const cached = this.cache.get(agentId);
+    if (!options.forceRefresh && cached && cached.expiresAtMs > nowMs) {
+      return {
+        ...cached.snapshot,
+        confidence: evaluateSnapshotConfidence(cached.snapshot, now, staleMinutes),
+      };
+    }
+
+    const { command, args } = parseShellCommand(probeCmd);
     const env = buildIsolatedEnv(profile);
     const result = await this.executor(profile, command, args, env);
     const combinedOutput = [result.stdout, result.stderr].filter(Boolean).join('\n');
@@ -138,16 +167,18 @@ export class HybridQuotaEngine {
       profile.provider,
       profile.id,
       combinedOutput,
-      options.source ?? 'pre_check',
+      options.source ?? 'probe',
+      now,
     );
     if (result.exitCode !== 0 && snapshot.status === 'unknown') {
       snapshot = {
         ...snapshot,
         status: 'error',
+        confidence: 'none',
       };
     }
 
-    const ttlMs = this.db.getSettings().quotaCacheTtlSec * 1000;
+    const ttlMs = settings.quotaCacheTtlSec * 1000;
     this.cache.set(agentId, { snapshot, expiresAtMs: nowMs + ttlMs });
     this.emitSnapshot(snapshot);
     return snapshot;
@@ -173,18 +204,18 @@ export class HybridQuotaEngine {
   }
 
   /**
-   * Layer 3 (Post-check & Delta): Immediately after task completion/stop/failure,
-   * runs the probe again (bypassing cache), computes exact after - before delta,
-   * and persists both snapshot and delta in SQLite.
+   * Layer 3 (Post-check & Delta): Scans rollout files (or explicit probe if configured),
+   * computes exact after - before delta, and persists the delta in SQLite.
    */
   async postCheckAndComputeDelta(
     taskId: string,
     agentId: string,
     beforeSnapshot: QuotaSnapshot,
   ): Promise<{ after: QuotaSnapshot; delta: QuotaDelta }> {
+    await this.watcher.scanOnce();
     const afterProbe = await this.preCheck(agentId, {
       forceRefresh: true,
-      source: 'post_check',
+      source: 'rollout_file',
     });
 
     // Merge token usage from live watcher if the post-check probe didn't include token counters

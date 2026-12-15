@@ -5,11 +5,12 @@ export type PoolStrategy = 'highest_remaining' | 'soonest_reset' | 'round_robin'
 export type AutonomyMode = 'advisory' | 'supervised' | 'autonomous';
 
 export type QuotaSource =
-  | 'pre_check'
-  | 'watcher_jsonl'
-  | 'watcher_stream'
-  | 'post_check'
-  | 'manual';
+  | 'rollout_file'
+  | 'live_stream'
+  | 'probe'
+  | 'none';
+
+export type QuotaConfidence = 'high' | 'low' | 'none';
 
 export type QuotaStatus = 'ok' | 'cooldown' | 'rate_limited' | 'error' | 'unknown';
 
@@ -27,6 +28,7 @@ export interface AgentProfile {
   env?: Record<string, string>;
   cooldownUntil?: string | null;
   cooldownReason?: string | null;
+  lastUsedAt?: string | null;
   lastError?: string | null;
 }
 
@@ -34,12 +36,14 @@ export interface CodexPoolConfig {
   strategy: PoolStrategy;
   quotaThresholdPct: number;
   autoCooldownOn429: boolean;
+  staleSnapshotMinutes?: number;
 }
 
 export interface QuotaWindow {
   label: string;
   usedPct: number;
   remainingPct: number;
+  windowMinutes: number | null;
   resetsAt: string | null;
 }
 
@@ -54,10 +58,16 @@ export interface QuotaSnapshot {
   id?: string;
   agentId: string;
   source: QuotaSource;
+  confidence: QuotaConfidence;
+  observedAt: string;
   capturedAt: string;
   windows: QuotaWindow[];
-  primaryUsedPct: number;
-  primaryRemainingPct: number;
+  primary: QuotaWindow | null;
+  secondary: QuotaWindow | null;
+  primaryUsedPct: number | null;
+  primaryRemainingPct: number | null;
+  secondaryUsedPct: number | null;
+  secondaryRemainingPct: number | null;
   resetsAt: string | null;
   tokenUsage: TokenUsage;
   rawOutput?: string;
@@ -69,7 +79,7 @@ export interface QuotaDelta {
   agentId: string;
   before: QuotaSnapshot;
   after: QuotaSnapshot;
-  deltaUsedPct: number;
+  deltaUsedPct: number | null;
   deltaInputTokens: number;
   deltaCacheReadTokens: number;
   deltaOutputTokens: number;

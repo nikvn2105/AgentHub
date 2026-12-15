@@ -15,7 +15,9 @@ import {
   createDefaultSettings,
 } from '@agenthub/shared';
 
-export const CURRENT_SCHEMA_VERSION = 2;
+export const CURRENT_SCHEMA_VERSION = 3;
+
+const LEGACY_INVALID_PROBES = new Set(['codex usage', 'agy status', 'claude /usage']);
 
 export interface TaskLogBatchItem {
   taskId: string;
@@ -86,6 +88,7 @@ export class AgentHubDatabase {
     const instance = new AgentHubDatabase(filePath);
     instance.migrate();
     instance.migrateLegacyTaskLogs(existedBeforeOpen);
+    instance.migrateLegacyQuotaProbes();
     instance.seedDefaultsIfEmpty();
     return instance;
   }
@@ -227,7 +230,7 @@ export class AgentHubDatabase {
 
   private migrateLegacyTaskLogs(existedBeforeOpen: boolean): void {
     const currentVersion = this.getKv<number>('schema_version') ?? 1;
-    if (currentVersion >= CURRENT_SCHEMA_VERSION) return;
+    if (currentVersion >= 2) return;
 
     const legacyRows = this.queryAll('SELECT id, data_json FROM tasks');
     const hasLegacyLogs = legacyRows.some((row) => {
@@ -280,6 +283,22 @@ export class AgentHubDatabase {
         }
       }
 
+      this.setKv('schema_version', 2);
+    });
+  }
+
+  private migrateLegacyQuotaProbes(): void {
+    const currentVersion = this.getKv<number>('schema_version') ?? 1;
+    if (currentVersion >= CURRENT_SCHEMA_VERSION) return;
+
+    this.transaction(() => {
+      const profiles = this.listProfiles();
+      for (const profile of profiles) {
+        const probe = (profile.quotaProbeCommand ?? '').trim().toLowerCase();
+        if (LEGACY_INVALID_PROBES.has(probe)) {
+          this.upsertProfile({ ...profile, quotaProbeCommand: '' });
+        }
+      }
       this.setKv('schema_version', CURRENT_SCHEMA_VERSION);
     });
   }

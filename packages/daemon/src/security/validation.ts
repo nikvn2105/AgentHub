@@ -47,6 +47,7 @@ const ALLOWED_CODEX_POOL_KEYS = new Set([
   'strategy',
   'quotaThresholdPct',
   'autoCooldownOn429',
+  'staleSnapshotMinutes',
 ]);
 
 const ALLOWED_REPO_KEYS = new Set(['id', 'name', 'path', 'defaultBranch']);
@@ -196,6 +197,13 @@ export function validateSettingsPatch(
         return { ok: false, error: 'codexPool.autoCooldownOn429 phải là boolean.' };
       }
       poolPatch.autoCooldownOn429 = rawBody.codexPool.autoCooldownOn429;
+    }
+    if ('staleSnapshotMinutes' in rawBody.codexPool) {
+      const m = Number(rawBody.codexPool.staleSnapshotMinutes);
+      if (!Number.isFinite(m) || m < 1 || m > 1440) {
+        return { ok: false, error: 'codexPool.staleSnapshotMinutes phải trong khoảng 1..1440.' };
+      }
+      poolPatch.staleSnapshotMinutes = Math.trunc(m);
     }
     patch.codexPool = poolPatch as CodexPoolConfig;
   }
@@ -395,17 +403,20 @@ export function validateProfilePayload(
   }
 
   if ('quotaProbeCommand' in rawBody) {
-    if (typeof rawBody.quotaProbeCommand !== 'string' || !rawBody.quotaProbeCommand.trim()) {
-      return { ok: false, error: 'quotaProbeCommand phải là chuỗi không rỗng.' };
+    if (typeof rawBody.quotaProbeCommand !== 'string') {
+      return { ok: false, error: 'quotaProbeCommand phải là chuỗi.' };
     }
-    const probeBin = rawBody.quotaProbeCommand.trim().split(/\s+/)[0] ?? '';
-    if (SHELL_META_REGEX.test(rawBody.quotaProbeCommand) || !isAllowedCliCommand(probeBin)) {
-      return {
-        ok: false,
-        error: 'quotaProbeCommand phải bắt đầu bằng lệnh trong allowlist (codex, claude, agy).',
-      };
+    const trimmedProbe = rawBody.quotaProbeCommand.trim();
+    if (trimmedProbe.length > 0) {
+      const probeBin = trimmedProbe.split(/\s+/)[0] ?? '';
+      if (SHELL_META_REGEX.test(trimmedProbe) || !isAllowedCliCommand(probeBin)) {
+        return {
+          ok: false,
+          error: 'quotaProbeCommand phải bắt đầu bằng lệnh trong allowlist (codex, claude, agy).',
+        };
+      }
     }
-    data.quotaProbeCommand = rawBody.quotaProbeCommand.trim();
+    data.quotaProbeCommand = trimmedProbe;
   }
 
   if ('env' in rawBody) {

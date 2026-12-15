@@ -41,9 +41,11 @@ export function createDefaultProfiles(
       codexHome: resolveCodexHomePath(id, platform, env),
       cliCommand: 'codex',
       cliArgs: ['exec', '--json', '--sandbox', 'workspace-write'],
-      quotaProbeCommand: 'codex usage',
+      // Codex CLI không có lệnh probe quota (codex usage không tồn tại); nguồn chính là rollout JSONL.
+      quotaProbeCommand: '',
       cooldownUntil: null,
       cooldownReason: null,
+      lastUsedAt: null,
       lastError: null,
     };
   });
@@ -57,9 +59,11 @@ export function createDefaultProfiles(
     cliCommand: 'agy',
     // TODO: Xác minh cú pháp headless của agy. Cấu hình cliArgs và promptInput trong profile.
     cliArgs: [],
-    quotaProbeCommand: 'agy status',
+    // agy.exe không có subcommand status/quota đã xác minh.
+    quotaProbeCommand: '',
     cooldownUntil: null,
     cooldownReason: null,
+    lastUsedAt: null,
     lastError: null,
   };
 
@@ -71,9 +75,11 @@ export function createDefaultProfiles(
     poolGroup: null,
     cliCommand: 'claude',
     cliArgs: ['-p', '--output-format', 'stream-json', '--verbose'],
-    quotaProbeCommand: 'claude /usage',
+    // Claude Code không có lệnh probe CLI không tương tác; đọc rate_limit_event từ stream-json nếu có.
+    quotaProbeCommand: '',
     cooldownUntil: null,
     cooldownReason: null,
+    lastUsedAt: null,
     lastError: null,
   };
 
@@ -91,8 +97,9 @@ export function createDefaultSettings(): HubSettings {
     quotaCacheTtlSec: 45,
     codexPool: {
       strategy: 'highest_remaining',
-      quotaThresholdPct: 90,
+      quotaThresholdPct: 95,
       autoCooldownOn429: true,
+      staleSnapshotMinutes: 30,
     },
     bindHost: '127.0.0.1',
     enableRemoteBind: false,

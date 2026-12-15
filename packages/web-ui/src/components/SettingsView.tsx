@@ -33,7 +33,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       );
       setProbeResults((prev) => ({
         ...prev,
-        [profileId]: `Status: ${res.snapshot.status} | Used: ${res.snapshot.primaryUsedPct}% | Raw: ${res.snapshot.rawOutput?.slice(0, 140) ?? ''}`,
+        [profileId]: `Status: ${res.snapshot.status} | Used: ${res.snapshot.primaryUsedPct != null ? `${res.snapshot.primaryUsedPct}%` : 'unknown'} | Source: ${res.snapshot.source}`,
       }));
     } catch (err: unknown) {
       setProbeResults((prev) => ({
