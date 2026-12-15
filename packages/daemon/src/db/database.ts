@@ -15,7 +15,7 @@ import {
   createDefaultSettings,
 } from '@agenthub/shared';
 
-export const CURRENT_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = 4;
 
 const LEGACY_INVALID_PROBES = new Set(['codex usage', 'agy status', 'claude /usage']);
 
@@ -89,6 +89,7 @@ export class AgentHubDatabase {
     instance.migrate();
     instance.migrateLegacyTaskLogs(existedBeforeOpen);
     instance.migrateLegacyQuotaProbes();
+    instance.migrateHardLimits();
     instance.seedDefaultsIfEmpty();
     return instance;
   }
@@ -289,7 +290,7 @@ export class AgentHubDatabase {
 
   private migrateLegacyQuotaProbes(): void {
     const currentVersion = this.getKv<number>('schema_version') ?? 1;
-    if (currentVersion >= CURRENT_SCHEMA_VERSION) return;
+    if (currentVersion >= 3) return;
 
     this.transaction(() => {
       const profiles = this.listProfiles();
@@ -298,6 +299,19 @@ export class AgentHubDatabase {
         if (LEGACY_INVALID_PROBES.has(probe)) {
           this.upsertProfile({ ...profile, quotaProbeCommand: '' });
         }
+      }
+      this.setKv('schema_version', 3);
+    });
+  }
+
+  private migrateHardLimits(): void {
+    const currentVersion = this.getKv<number>('schema_version') ?? 1;
+    if (currentVersion >= CURRENT_SCHEMA_VERSION) return;
+
+    this.transaction(() => {
+      const stored = this.getKv<Partial<HubSettings>>('hub_settings');
+      if (stored && typeof stored.maxHandoffLoops === 'number' && stored.maxHandoffLoops > 5) {
+        this.setKv('hub_settings', { ...stored, maxHandoffLoops: 5 });
       }
       this.setKv('schema_version', CURRENT_SCHEMA_VERSION);
     });
@@ -355,9 +369,14 @@ export class AgentHubDatabase {
     const defaults = createDefaultSettings();
     const stored = this.getKv<Partial<HubSettings>>('hub_settings');
     if (!stored) return defaults;
+    const rawLoops = Number(stored.maxHandoffLoops ?? defaults.maxHandoffLoops);
+    const clampedLoops = Number.isFinite(rawLoops)
+      ? Math.min(5, Math.max(1, Math.trunc(rawLoops)))
+      : defaults.maxHandoffLoops;
     return {
       ...defaults,
       ...stored,
+      maxHandoffLoops: clampedLoops,
       codexPool: {
         ...defaults.codexPool,
         ...(stored.codexPool ?? {}),

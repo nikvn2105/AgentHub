@@ -93,6 +93,8 @@ export function createDefaultSettings(): HubSettings {
     executorTarget: 'codex-pool',
     autonomyMode: 'supervised',
     maxHandoffLoops: 3,
+    maxConcurrentTasks: 3,
+    maxConcurrentPerAccount: 1,
     quotaCeilingPct: 95,
     quotaCacheTtlSec: 45,
     codexPool: {
