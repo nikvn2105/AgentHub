@@ -232,6 +232,7 @@ export async function createAgentHubServer(
     }
     const body = checked.data;
     const cliCommand = body.cliCommand!;
+    const probeCommand = /\s/.test(cliCommand) ? `"${cliCommand}"` : cliCommand;
     const profile: AgentProfile = {
       id: body.id!,
       name: body.name!,
@@ -241,7 +242,8 @@ export async function createAgentHubServer(
       codexHome: body.codexHome,
       cliCommand,
       cliArgs: body.cliArgs ?? [],
-      quotaProbeCommand: body.quotaProbeCommand ?? `${cliCommand} status`,
+      promptInput: body.promptInput,
+      quotaProbeCommand: body.quotaProbeCommand ?? `${probeCommand} status`,
       env: body.env,
       cooldownUntil: null,
       cooldownReason: null,

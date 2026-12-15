@@ -60,6 +60,7 @@ const ALLOWED_PROFILE_KEYS = new Set([
   'codexHome',
   'cliCommand',
   'cliArgs',
+  'promptInput',
   'quotaProbeCommand',
   'env',
   'cooldownUntil',
@@ -384,6 +385,13 @@ export function validateProfilePayload(
       return { ok: false, error: 'cliArgs phải là mảng chuỗi.' };
     }
     data.cliArgs = rawBody.cliArgs;
+  }
+
+  if ('promptInput' in rawBody) {
+    if (rawBody.promptInput !== 'stdin' && rawBody.promptInput !== 'file') {
+      return { ok: false, error: 'promptInput phải là stdin hoặc file.' };
+    }
+    data.promptInput = rawBody.promptInput;
   }
 
   if ('quotaProbeCommand' in rawBody) {

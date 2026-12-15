@@ -1,4 +1,8 @@
-import { ChildProcess, spawn } from 'node:child_process';
+import { ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnExecutable } from './executable.js';
 import { CommandInvocation } from './adapters.js';
 
 export interface ProcessCallbacks {
@@ -34,12 +38,37 @@ export class LocalProcessRunner implements AgentProcessRunner {
     invocation: CommandInvocation,
     callbacks: ProcessCallbacks,
   ): RunningProcessHandle {
-    const child = spawn(invocation.command, invocation.args, {
-      cwd: invocation.cwd,
-      env: invocation.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
+    let promptDir: string | undefined;
+    const cleanupPrompt = () => {
+      if (!promptDir) return;
+      try {
+        fs.rmSync(promptDir, { recursive: true, force: true });
+      } catch (error) {
+        callbacks.onError(error as Error);
+      }
+    };
+
+    let child: ChildProcess;
+    try {
+      let args = invocation.args;
+      if (invocation.promptFile !== undefined) {
+        promptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agenthub-prompt-'));
+        const promptPath = path.join(promptDir, 'prompt.txt');
+        fs.writeFileSync(promptPath, invocation.promptFile, { encoding: 'utf8', mode: 0o600 });
+        args = args.map((arg) => arg === '{promptFile}' ? promptPath : arg);
+      }
+      child = spawnExecutable(invocation.command, args, {
+        cwd: invocation.cwd,
+        env: invocation.env,
+        stdio: [invocation.stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } catch (error) {
+      cleanupPrompt();
+      throw error;
+    }
+    child.stdin?.on('error', callbacks.onError);
+    child.stdin?.end(invocation.stdin, 'utf8');
 
     this.processes.set(taskId, child);
 
@@ -69,6 +98,7 @@ export class LocalProcessRunner implements AgentProcessRunner {
     });
 
     child.on('close', (code, signal) => {
+      cleanupPrompt();
       if (stdoutBuf.length > 0) callbacks.onStdout(stdoutBuf);
       if (stderrBuf.length > 0) callbacks.onStderr(stderrBuf);
       this.processes.delete(taskId);
@@ -86,7 +116,7 @@ export class LocalProcessRunner implements AgentProcessRunner {
 
   sendInput(taskId: string, input: string): boolean {
     const child = this.processes.get(taskId);
-    if (!child || !child.stdin || child.killed) return false;
+    if (!child || !child.stdin || child.stdin.writableEnded || child.killed) return false;
     child.stdin.write(input);
     return true;
   }

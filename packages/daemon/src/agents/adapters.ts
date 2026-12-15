@@ -6,6 +6,8 @@ export interface CommandInvocation {
   args: string[];
   env: Record<string, string>;
   cwd: string;
+  stdin?: string;
+  promptFile?: string;
 }
 
 export function buildIsolatedEnv(
@@ -46,12 +48,42 @@ export function buildTaskInvocation(
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): CommandInvocation {
   const env = buildIsolatedEnv(profile, baseEnv);
-  const args = [...profile.cliArgs, prompt];
+  const args = [...profile.cliArgs];
+  if (profile.provider === 'agy' && !profile.promptInput) {
+    throw new Error('Hãy cấu hình cliArgs và promptInput (stdin hoặc file) cho CLI agy trong profile.');
+  }
+  if (profile.promptInput === 'file') {
+    if (!args.includes('{promptFile}')) {
+      throw new Error('cliArgs cần có đối số {promptFile} khi promptInput là file.');
+    }
+    return { command: profile.cliCommand, args, env, cwd, promptFile: prompt };
+  }
+
+  if (profile.provider === 'codex') {
+    if (args[0] !== 'exec') args.unshift('exec');
+    const legacyAuto = args.indexOf('--full-auto');
+    if (legacyAuto !== -1) {
+      const sandbox = args.some((arg) => arg === '-s' || arg === '--sandbox' || arg.startsWith('--sandbox='));
+      args.splice(legacyAuto, 1, ...(sandbox ? [] : ['--sandbox', 'workspace-write']));
+    }
+    if (!args.includes('--json') && !args.includes('--experimental-json')) args.splice(1, 0, '--json');
+    if (args.at(-1) !== '-') args.push('-');
+  } else if (profile.provider === 'claude') {
+    if (!args.includes('-p') && !args.includes('--print')) args.unshift('-p');
+    const formatIndex = args.indexOf('--output-format');
+    const inlineFormat = args.find((arg) => arg.startsWith('--output-format='));
+    const format = formatIndex !== -1 ? args[formatIndex + 1] : inlineFormat?.split('=')[1];
+    if (formatIndex === -1 && !inlineFormat) args.push('--output-format', 'stream-json');
+    if ((format === undefined || format === 'stream-json') && !args.includes('--verbose')) {
+      args.push('--verbose');
+    }
+  }
   return {
     command: profile.cliCommand,
     args,
     env,
     cwd,
+    stdin: prompt,
   };
 }
 

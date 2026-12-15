@@ -22,6 +22,7 @@ export interface AgentProfile {
   codexHome?: string;
   cliCommand: string;
   cliArgs: string[];
+  promptInput?: 'stdin' | 'file';
   quotaProbeCommand: string;
   env?: Record<string, string>;
   cooldownUntil?: string | null;
