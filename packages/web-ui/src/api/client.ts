@@ -15,6 +15,7 @@ const REFRESH_TOKEN_KEY = 'agenthub_remote_refresh_token';
 const SHELL_TOKEN_KEY = 'agenthub_shell_jwt';
 
 let cachedTauriAdminToken: string | null = null;
+let cachedTauriApiBase: string | null = null;
 let inflightRefresh: Promise<string | null> | null = null;
 
 interface TauriWindow extends Window {
@@ -44,6 +45,32 @@ export function isTauriEnvironment(): boolean {
   if (typeof window === 'undefined') return false;
   const w = window as TauriWindow;
   return Boolean(w.__TAURI_INTERNALS__?.invoke || w.__TAURI__?.core?.invoke);
+}
+
+export async function loadTauriApiBase(): Promise<string> {
+  if (!isTauriEnvironment()) return '';
+  if (cachedTauriApiBase) return cachedTauriApiBase;
+  const w = window as TauriWindow;
+  const invoke = w.__TAURI_INTERNALS__?.invoke ?? w.__TAURI__?.core?.invoke;
+  if (invoke) {
+    try {
+      const base = await invoke<string>('get_api_base');
+      if (typeof base === 'string' && base.trim()) {
+        cachedTauriApiBase = base.trim().replace(/\/+$/, '');
+        return cachedTauriApiBase;
+      }
+    } catch {
+      // Fall back to default loopback daemon port
+    }
+  }
+  return 'http://127.0.0.1:4789';
+}
+
+export async function resolveApiUrl(path: string): Promise<string> {
+  if (/^https?:\/\//i.test(path)) return path;
+  if (!isTauriEnvironment()) return path;
+  const base = await loadTauriApiBase();
+  return `${base}${path.startsWith('/') ? path : `/${path}`}`;
 }
 
 export async function loadTauriAdminToken(): Promise<string | null> {
@@ -155,7 +182,8 @@ export async function apiRequest<T>(
   const shellToken = getShellToken();
   if (shellToken) headers['x-shell-token'] = shellToken;
 
-  const res = await fetch(path, { ...options, headers });
+  const url = await resolveApiUrl(path);
+  const res = await fetch(url, { ...options, headers });
   const data = (await res.json().catch(() => ({}))) as T & {
     error?: string;
     code?: string;
@@ -228,8 +256,17 @@ export function connectWebSocket(
     }
 
     if (closed) return;
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    ws = new WebSocket(`${proto}//${window.location.host}/ws`, [
+    let wsUrl: string;
+    if (isTauriEnvironment()) {
+      const apiBase = await loadTauriApiBase();
+      const parsed = new URL(apiBase);
+      const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+      wsUrl = `${wsProto}//${parsed.host}/ws`;
+    } else {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      wsUrl = `${proto}//${window.location.host}/ws`;
+    }
+    ws = new WebSocket(wsUrl, [
       'agenthub-v1',
       `agenthub-ticket.${ticket}`,
     ]);
