@@ -77,6 +77,7 @@ export class LeadOrchestrator {
     private readonly runner: AgentProcessRunner = new LocalProcessRunner(),
     private readonly broadcast: WsBroadcaster = () => {},
     private readonly criticEvaluator: CriticEvaluator = defaultCriticEvaluator,
+    private readonly agentToken?: string,
   ) {}
 
   async listAgentsAndQuota(forceRefresh = false): Promise<{
@@ -351,6 +352,9 @@ export class LeadOrchestrator {
     ensureProfileHome(profile);
     const cwd = task.worktreePath ?? task.repoPath;
     const invocation = buildTaskInvocation(profile, prompt, cwd);
+    if (this.agentToken) {
+      invocation.env.AGENTHUB_AGENT_TOKEN = this.agentToken;
+    }
 
     return new Promise((resolve) => {
       let hit429 = false;
