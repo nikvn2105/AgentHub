@@ -21,6 +21,7 @@ export const RemotePairingView: React.FC<RemotePairingViewProps> = ({
   const [qrSvg, setQrSvg] = useState<string | null>(null);
   const [pairingUrl, setPairingUrl] = useState<string | null>(null);
   const [expiresAt, setExpiresAt] = useState<string | null>(null);
+  const [oldPin, setOldPin] = useState('');
   const [pin, setPin] = useState('');
   const [pinMsg, setPinMsg] = useState<string | null>(null);
 
@@ -45,8 +46,9 @@ export const RemotePairingView: React.FC<RemotePairingViewProps> = ({
     try {
       await apiRequest('/api/remote/shell-pin', {
         method: 'POST',
-        body: JSON.stringify({ pin }),
+        body: JSON.stringify(hasShellPin ? { pin, oldPin } : { pin }),
       });
+      setOldPin('');
       setPin('');
       setPinMsg('Đã lưu Shell PIN bảo vệ Terminal từ xa.');
       await onRefreshState();
@@ -143,22 +145,37 @@ export const RemotePairingView: React.FC<RemotePairingViewProps> = ({
               {hasShellPin ? 'Đã bật bảo vệ Shell PIN' : 'Chưa thiết lập'}
             </span>
           </div>
-          <form onSubmit={handleSetPin} className="flex gap-2">
-            <input
-              type="password"
-              value={pin}
-              onChange={(e) => setPin(e.target.value)}
-              placeholder="Nhập PIN mới (tối thiểu 4 ký tự)"
-              className="flex-1 rounded-lg bg-hub-bg border border-hub-border px-3 py-1.5 text-xs text-slate-100"
-              minLength={4}
-              required
-            />
-            <button
-              type="submit"
-              className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-black text-xs font-semibold"
-            >
-              Lưu PIN
-            </button>
+          <form onSubmit={handleSetPin} className="space-y-2">
+            {hasShellPin && (
+              <input
+                type="password"
+                inputMode="numeric"
+                value={oldPin}
+                onChange={(e) => setOldPin(e.target.value)}
+                placeholder="Nhập Shell PIN cũ để xác nhận"
+                className="w-full rounded-lg bg-hub-bg border border-hub-border px-3 py-1.5 text-xs text-slate-100"
+                required
+              />
+            )}
+            <div className="flex gap-2">
+              <input
+                type="password"
+                inputMode="numeric"
+                pattern="\d{6,32}"
+                value={pin}
+                onChange={(e) => setPin(e.target.value)}
+                placeholder="Nhập PIN mới (tối thiểu 6 chữ số)"
+                className="flex-1 rounded-lg bg-hub-bg border border-hub-border px-3 py-1.5 text-xs text-slate-100"
+                minLength={6}
+                required
+              />
+              <button
+                type="submit"
+                className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-black text-xs font-semibold"
+              >
+                Lưu PIN
+              </button>
+            </div>
           </form>
           {pinMsg && <p className="text-xs text-emerald-300">{pinMsg}</p>}
         </section>

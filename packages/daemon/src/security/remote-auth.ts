@@ -1,18 +1,12 @@
 import crypto from 'node:crypto';
 import QRCode from 'qrcode';
 import { PairedDevice, PairingSessionInfo } from '@agenthub/shared';
-import { AgentHubDatabase } from '../db/database.js';
+import { AgentHubDatabase, AuthLockoutRecord } from '../db/database.js';
 
 interface PairingCodeRecord {
   code: string;
   expiresAtMs: number;
   used: boolean;
-}
-
-interface RateLimitBucket {
-  failures: number;
-  lockedUntilMs: number;
-  windowStartMs: number;
 }
 
 interface JwtPayload {
@@ -22,6 +16,9 @@ interface JwtPayload {
   iat: number;
   exp: number;
 }
+
+const SHELL_PIN_REGEX = /^\d{6,32}$/;
+const MAX_LOCKOUT_MS = 24 * 60 * 60_000; // 24 hours cap
 
 function base64UrlEncode(input: string | Buffer): string {
   return Buffer.from(input)
@@ -39,7 +36,6 @@ function base64UrlDecode(input: string): string {
 
 export class RemoteAuthManager {
   private pairingCodes = new Map<string, PairingCodeRecord>();
-  private rateLimits = new Map<string, RateLimitBucket>();
   private readonly maxFailures: number;
   private readonly lockoutMs: number;
   private readonly windowMs: number;
@@ -50,7 +46,7 @@ export class RemoteAuthManager {
   ) {
     this.maxFailures = options.maxFailures ?? 5;
     this.lockoutMs = options.lockoutMs ?? 5 * 60_000;
-    this.windowMs = options.windowMs ?? 10 * 60_000;
+    this.windowMs = options.windowMs ?? 15 * 60_000;
   }
 
   private getJwtSecret(): string {
@@ -100,40 +96,57 @@ export class RemoteAuthManager {
     }
   }
 
-  // Brute-force rate limiting
-  isRateLimited(clientKey: string, nowMs = Date.now()): { limited: boolean; retryAfterSec: number } {
-    const bucket = this.rateLimits.get(clientKey);
-    if (!bucket) return { limited: false, retryAfterSec: 0 };
-    if (bucket.lockedUntilMs > nowMs) {
+  // Persistent SQLite progressive brute-force rate limiting (survives daemon restart)
+  isRateLimited(lockKey: string, nowMs = Date.now()): { limited: boolean; retryAfterSec: number } {
+    const record = this.db.getAuthLockout(lockKey);
+    if (!record) return { limited: false, retryAfterSec: 0 };
+    if (record.lockedUntilMs > nowMs) {
       return {
         limited: true,
-        retryAfterSec: Math.ceil((bucket.lockedUntilMs - nowMs) / 1000),
+        retryAfterSec: Math.ceil((record.lockedUntilMs - nowMs) / 1000),
       };
     }
-    if (nowMs - bucket.windowStartMs > this.windowMs) {
-      this.rateLimits.delete(clientKey);
+    if (record.lockoutLevel === 0 && nowMs - record.windowStartMs > this.windowMs) {
+      this.db.deleteAuthLockout(lockKey);
     }
     return { limited: false, retryAfterSec: 0 };
   }
 
-  recordFailure(clientKey: string, nowMs = Date.now()): void {
-    const existing = this.rateLimits.get(clientKey);
-    if (!existing || nowMs - existing.windowStartMs > this.windowMs) {
-      this.rateLimits.set(clientKey, {
-        failures: 1,
-        lockedUntilMs: 0,
-        windowStartMs: nowMs,
-      });
-      return;
+  recordFailure(lockKey: string, nowMs = Date.now()): AuthLockoutRecord {
+    const existing = this.db.getAuthLockout(lockKey);
+    let failures = 1;
+    let lockoutLevel = existing?.lockoutLevel ?? 0;
+    let lockedUntilMs = existing?.lockedUntilMs ?? 0;
+    let windowStartMs = nowMs;
+
+    if (existing && nowMs - existing.windowStartMs <= this.windowMs) {
+      failures = existing.failures + 1;
+      windowStartMs = existing.windowStartMs;
+    } else if (existing && existing.lockoutLevel > 0) {
+      // Keep progressive lockout level if previous lockout occurred recently
+      failures = 1;
+      windowStartMs = nowMs;
     }
-    existing.failures += 1;
-    if (existing.failures >= this.maxFailures) {
-      existing.lockedUntilMs = nowMs + this.lockoutMs;
+
+    if (failures >= this.maxFailures) {
+      lockoutLevel += 1;
+      const duration = Math.min(this.lockoutMs * Math.pow(2, lockoutLevel - 1), MAX_LOCKOUT_MS);
+      lockedUntilMs = nowMs + duration;
+      failures = 0;
     }
+
+    return this.db.upsertAuthLockout({
+      lockKey,
+      failures,
+      lockoutLevel,
+      lockedUntilMs,
+      windowStartMs,
+      updatedAt: new Date(nowMs).toISOString(),
+    });
   }
 
-  clearFailures(clientKey: string): void {
-    this.rateLimits.delete(clientKey);
+  clearFailures(lockKey: string): void {
+    this.db.deleteAuthLockout(lockKey);
   }
 
   // QR Pairing
@@ -169,7 +182,8 @@ export class RemoteAuthManager {
     userAgent: string,
     clientKey: string,
   ): { ok: true; token: string; device: PairedDevice } | { ok: false; error: string; status: number } {
-    const rl = this.isRateLimited(clientKey);
+    const lockKey = `pair:${clientKey}`;
+    const rl = this.isRateLimited(lockKey);
     if (rl.limited) {
       return {
         ok: false,
@@ -180,12 +194,12 @@ export class RemoteAuthManager {
 
     const record = this.pairingCodes.get(code);
     if (!record || record.used || Date.now() > record.expiresAtMs) {
-      this.recordFailure(clientKey);
+      this.recordFailure(lockKey);
       return { ok: false, error: 'Mã ghép nối không hợp lệ hoặc đã hết hạn.', status: 401 };
     }
 
     record.used = true;
-    this.clearFailures(clientKey);
+    this.clearFailures(lockKey);
 
     const nowIso = new Date().toISOString();
     const device: PairedDevice = {
@@ -204,7 +218,7 @@ export class RemoteAuthManager {
       name: device.name,
       scope: 'remote',
       iat: nowSec,
-      exp: nowSec + 30 * 24 * 3600, // 30 days
+      exp: nowSec + 30 * 24 * 3600,
     });
 
     return { ok: true, token, device };
@@ -226,10 +240,28 @@ export class RemoteAuthManager {
     return Boolean(this.db.getKv<string>('shell_pin_hash'));
   }
 
-  setShellPin(pin: string): void {
-    const normalized = pin.trim();
-    if (normalized.length < 4 || normalized.length > 32) {
-      throw new Error('Shell PIN phải có từ 4 đến 32 ký tự.');
+  private matchesStoredShellPin(candidatePin: string): boolean {
+    const salt = this.db.getKv<string>('shell_pin_salt');
+    const storedHash = this.db.getKv<string>('shell_pin_hash');
+    if (!salt || !storedHash) return false;
+    const candidate = crypto.scryptSync(candidatePin.trim(), salt, 64);
+    const storedBuf = Buffer.from(storedHash, 'hex');
+    return candidate.length === storedBuf.length && crypto.timingSafeEqual(candidate, storedBuf);
+  }
+
+  setShellPin(newPin: string, oldPin?: string): void {
+    const normalized = newPin.trim();
+    if (!SHELL_PIN_REGEX.test(normalized)) {
+      throw new Error('Shell PIN phải gồm tối thiểu 6 chữ số (chỉ chứa ký tự số 0-9).');
+    }
+    if (this.hasShellPin()) {
+      if (!oldPin || !this.matchesStoredShellPin(oldPin)) {
+        const err = new Error('Bắt buộc nhập chính xác Shell PIN cũ trước khi đổi PIN mới.') as Error & {
+          status?: number;
+        };
+        err.status = 403;
+        throw err;
+      }
     }
     const salt = crypto.randomBytes(16).toString('hex');
     const hash = crypto.scryptSync(normalized, salt, 64).toString('hex');
@@ -239,9 +271,11 @@ export class RemoteAuthManager {
 
   verifyShellPin(
     pin: string,
-    clientKey: string,
+    deviceOrActorKey: string,
+    clientIp = 'local',
   ): { ok: true } | { ok: false; error: string; status: number } {
-    const rl = this.isRateLimited(`pin:${clientKey}`);
+    const lockKey = `pin:${deviceOrActorKey}:${clientIp}`;
+    const rl = this.isRateLimited(lockKey);
     if (rl.limited) {
       return {
         ok: false,
@@ -250,9 +284,7 @@ export class RemoteAuthManager {
       };
     }
 
-    const salt = this.db.getKv<string>('shell_pin_salt');
-    const storedHash = this.db.getKv<string>('shell_pin_hash');
-    if (!salt || !storedHash) {
+    if (!this.hasShellPin()) {
       return {
         ok: false,
         error: 'Shell PIN chưa được thiết lập trên máy chủ. Hãy cấu hình PIN trong mục Ghép nối từ xa.',
@@ -260,21 +292,27 @@ export class RemoteAuthManager {
       };
     }
 
-    const candidate = crypto.scryptSync(pin.trim(), salt, 64);
-    const storedBuf = Buffer.from(storedHash, 'hex');
-    if (candidate.length !== storedBuf.length || !crypto.timingSafeEqual(candidate, storedBuf)) {
-      this.recordFailure(`pin:${clientKey}`);
+    if (!this.matchesStoredShellPin(pin)) {
+      const updated = this.recordFailure(lockKey);
+      if (updated.lockedUntilMs > Date.now()) {
+        const retrySec = Math.ceil((updated.lockedUntilMs - Date.now()) / 1000);
+        return {
+          ok: false,
+          error: `Shell PIN tạm khóa do nhập sai nhiều lần. Thử lại sau ${retrySec}s.`,
+          status: 429,
+        };
+      }
       return { ok: false, error: 'Shell PIN không chính xác.', status: 403 };
     }
 
-    this.clearFailures(`pin:${clientKey}`);
+    this.clearFailures(lockKey);
     return { ok: true };
   }
 
   unlockShellSession(
     remoteToken: string,
     pin: string,
-    clientKey: string,
+    clientIp: string,
     ttlSec = 900,
   ): { ok: true; shellToken: string; expiresAt: string } | { ok: false; error: string; status: number } {
     const remotePayload = this.verifyJwt(remoteToken, 'remote');
@@ -282,7 +320,7 @@ export class RemoteAuthManager {
       return { ok: false, error: 'Phiên đăng nhập từ xa không hợp lệ.', status: 401 };
     }
 
-    const pinResult = this.verifyShellPin(pin, clientKey);
+    const pinResult = this.verifyShellPin(pin, remotePayload.sub, clientIp);
     if (!pinResult.ok) return pinResult;
 
     const nowSec = Math.floor(Date.now() / 1000);

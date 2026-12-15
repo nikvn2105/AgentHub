@@ -451,11 +451,16 @@ export async function createAgentHubServer(
 
   app.post('/api/remote/shell-pin', (req, res) => {
     const pin = String(req.body?.pin ?? '');
+    const oldPin = typeof req.body?.oldPin === 'string' ? req.body.oldPin : undefined;
     try {
-      auth.setShellPin(pin);
+      auth.setShellPin(pin, oldPin);
       res.json({ ok: true, hasShellPin: true });
     } catch (err: unknown) {
-      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+      const status =
+        typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status?: unknown }).status === 'number'
+          ? (err as { status: number }).status
+          : 400;
+      res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
     }
   });
 
@@ -466,7 +471,7 @@ export async function createAgentHubServer(
       return;
     }
     if (req.auth.scope === 'admin') {
-      const check = auth.verifyShellPin(pin, getClientKey(req));
+      const check = auth.verifyShellPin(pin, 'admin', getClientKey(req));
       if (!check.ok) {
         res.status(check.status).json({ error: check.error });
         return;

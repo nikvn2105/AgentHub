@@ -14,6 +14,15 @@ import {
   createDefaultSettings,
 } from '@agenthub/shared';
 
+export interface AuthLockoutRecord {
+  lockKey: string;
+  failures: number;
+  lockoutLevel: number;
+  lockedUntilMs: number;
+  windowStartMs: number;
+  updatedAt: string;
+}
+
 export class AgentHubDatabase {
   private db!: SqlJsDatabase;
   private filePath: string | null;
@@ -93,6 +102,15 @@ export class AgentHubDatabase {
         revoked INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         data_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS auth_lockouts (
+        lock_key TEXT PRIMARY KEY,
+        failures INTEGER NOT NULL DEFAULT 0,
+        lockout_level INTEGER NOT NULL DEFAULT 0,
+        locked_until_ms INTEGER NOT NULL DEFAULT 0,
+        window_start_ms INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
       );
     `);
   }
@@ -327,5 +345,43 @@ export class AgentHubDatabase {
   listPairedDevices(): PairedDevice[] {
     const rows = this.queryAll('SELECT data_json FROM paired_devices ORDER BY created_at DESC');
     return rows.map((r) => JSON.parse(String(r.data_json)) as PairedDevice);
+  }
+
+  getAuthLockout(lockKey: string): AuthLockoutRecord | null {
+    const rows = this.queryAll(
+      'SELECT lock_key, failures, lockout_level, locked_until_ms, window_start_ms, updated_at FROM auth_lockouts WHERE lock_key = ?',
+      [lockKey],
+    );
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    return {
+      lockKey: String(r.lock_key),
+      failures: Number(r.failures),
+      lockoutLevel: Number(r.lockout_level),
+      lockedUntilMs: Number(r.locked_until_ms),
+      windowStartMs: Number(r.window_start_ms),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  upsertAuthLockout(record: AuthLockoutRecord): AuthLockoutRecord {
+    this.db.run(
+      'INSERT OR REPLACE INTO auth_lockouts (lock_key, failures, lockout_level, locked_until_ms, window_start_ms, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+      [
+        record.lockKey,
+        record.failures,
+        record.lockoutLevel,
+        record.lockedUntilMs,
+        record.windowStartMs,
+        record.updatedAt,
+      ],
+    );
+    this.persist();
+    return record;
+  }
+
+  deleteAuthLockout(lockKey: string): void {
+    this.db.run('DELETE FROM auth_lockouts WHERE lock_key = ?', [lockKey]);
+    this.persist();
   }
 }

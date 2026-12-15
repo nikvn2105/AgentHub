@@ -95,7 +95,7 @@ describe('Remote Pairing, JWT Auth, Shell PIN & Rate Limiting', () => {
       expect(stateRes.status).toBe(200);
 
       // Set Shell PIN
-      ctx.auth.setShellPin('2468');
+      ctx.auth.setShellPin('246810');
 
       // Remote PTY input WITHOUT Shell PIN unlock is blocked with 403
       const blockedInput = await fetch(`${baseUrl}/api/tasks/nonexistent/input`, {
@@ -115,7 +115,7 @@ describe('Remote Pairing, JWT Auth, Shell PIN & Rate Limiting', () => {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ pin: '0000' }),
+        body: JSON.stringify({ pin: '000000' }),
       });
       expect(wrongPin.status).toBe(403);
 
@@ -126,7 +126,7 @@ describe('Remote Pairing, JWT Auth, Shell PIN & Rate Limiting', () => {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ pin: '2468' }),
+        body: JSON.stringify({ pin: '246810' }),
       });
       expect(unlockRes.status).toBe(200);
       const { shellToken } = (await unlockRes.json()) as { shellToken: string };
