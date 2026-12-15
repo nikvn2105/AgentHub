@@ -28,6 +28,8 @@ export function buildIsolatedEnv(
       env[k] = v;
     }
   }
+  env.NO_COLOR = '1';
+  env.FORCE_COLOR = '0';
   return env;
 }
 
