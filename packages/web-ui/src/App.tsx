@@ -1,0 +1,455 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Cpu,
+  Settings,
+  Smartphone,
+  OctagonAlert,
+  Wifi,
+  WifiOff,
+  Check,
+  X,
+} from 'lucide-react';
+import { HubSettings, WsEvent } from '@agenthub/shared';
+import {
+  BootstrapState,
+  apiRequest,
+  connectWebSocket,
+  setRemoteToken,
+} from './api/client';
+import { LeftSidebar } from './components/LeftSidebar';
+import { CenterChat } from './components/CenterChat';
+import { RightInspector } from './components/RightInspector';
+import { SettingsView } from './components/SettingsView';
+import { RemotePairingView } from './components/RemotePairingView';
+import { MobileNav, MobileTab } from './components/MobileNav';
+
+type TopView = 'command' | 'settings' | 'remote';
+
+export const App: React.FC = () => {
+  const [state, setState] = useState<BootstrapState | null>(null);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [view, setView] = useState<TopView>('command');
+  const [mobileTab, setMobileTab] = useState<MobileTab>('chat');
+  const [wsConnected, setWsConnected] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [manualPairCode, setManualPairCode] = useState('');
+
+  const loadState = useCallback(async () => {
+    try {
+      const data = await apiRequest<BootstrapState>('/api/state');
+      setState(data);
+      setAuthError(null);
+      if (data.tasks.length > 0) {
+        setSelectedTaskId((prev) => prev ?? data.tasks[0].id);
+      }
+    } catch (err: unknown) {
+      setAuthError(err instanceof Error ? err.message : 'Không thể kết nối AgentHub daemon.');
+    }
+  }, []);
+
+  // Handle ?pair=<code> automatically when scanned from iPhone QR
+  useEffect(() => {
+    const init = async () => {
+      const params = new URLSearchParams(window.location.search);
+      const pairCode = params.get('pair');
+      if (pairCode) {
+        try {
+          const res = await apiRequest<{ token: string }>('/api/remote/pair', {
+            method: 'POST',
+            body: JSON.stringify({
+              code: pairCode,
+              deviceName: navigator.userAgent.includes('iPhone') ? 'iPhone Safari' : 'Remote Browser',
+            }),
+          });
+          setRemoteToken(res.token);
+          window.history.replaceState({}, document.title, window.location.pathname);
+        } catch (err: unknown) {
+          setAuthError(err instanceof Error ? err.message : 'Ghép nối QR thất bại.');
+        }
+      }
+      await loadState();
+    };
+    void init();
+  }, [loadState]);
+
+  // Real-time WebSocket stream
+  useEffect(() => {
+    const disconnect = connectWebSocket(
+      (ev: WsEvent) => {
+        setState((prev) => {
+          if (!prev) return prev;
+          switch (ev.type) {
+            case 'quota_updated':
+              return {
+                ...prev,
+                snapshots: { ...prev.snapshots, [ev.snapshot.agentId]: ev.snapshot },
+              };
+            case 'quota_delta':
+              return {
+                ...prev,
+                deltas: [ev.delta, ...prev.deltas.filter((d) => d.taskId !== ev.delta.taskId)],
+              };
+            case 'task_updated': {
+              const exists = prev.tasks.some((t) => t.id === ev.task.id);
+              const nextTasks = exists
+                ? prev.tasks.map((t) => (t.id === ev.task.id ? ev.task : t))
+                : [ev.task, ...prev.tasks];
+              return { ...prev, tasks: nextTasks };
+            }
+            case 'task_log':
+              return {
+                ...prev,
+                tasks: prev.tasks.map((t) =>
+                  t.id === ev.taskId ? { ...t, logs: [...t.logs, ev.entry] } : t,
+                ),
+              };
+            case 'approval_created':
+              return { ...prev, approvals: [ev.approval, ...prev.approvals] };
+            case 'approval_resolved':
+              return {
+                ...prev,
+                approvals: prev.approvals.map((a) =>
+                  a.id === ev.approval.id ? ev.approval : a,
+                ),
+              };
+            case 'chat_message':
+              return {
+                ...prev,
+                chat: prev.chat.some((m) => m.id === ev.message.id)
+                  ? prev.chat
+                  : [...prev.chat, ev.message],
+              };
+            case 'settings_updated':
+              return { ...prev, settings: ev.settings };
+            case 'profiles_updated':
+              return { ...prev, profiles: ev.profiles };
+            default:
+              return prev;
+          }
+        });
+      },
+      (connected) => setWsConnected(connected),
+    );
+    return disconnect;
+  }, []);
+
+  const handleManualPair = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const res = await apiRequest<{ token: string }>('/api/remote/pair', {
+        method: 'POST',
+        body: JSON.stringify({ code: manualPairCode.trim(), deviceName: 'Remote Device' }),
+      });
+      setRemoteToken(res.token);
+      setManualPairCode('');
+      await loadState();
+    } catch (err: unknown) {
+      setAuthError(err instanceof Error ? err.message : 'Mã ghép nối không hợp lệ.');
+    }
+  };
+
+  const handleUpdateSettings = async (patch: Partial<HubSettings>) => {
+    const res = await apiRequest<{ settings: HubSettings }>('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    });
+    setState((prev) => (prev ? { ...prev, settings: res.settings } : prev));
+  };
+
+  const handleRefreshQuota = async () => {
+    await apiRequest('/api/quota/refresh', { method: 'POST' });
+    await loadState();
+  };
+
+  const handleSendChat = async (content: string) => {
+    await apiRequest('/api/chat', {
+      method: 'POST',
+      body: JSON.stringify({ content }),
+    });
+  };
+
+  const handleResolveApproval = async (id: string, decision: 'approved' | 'rejected') => {
+    await apiRequest(`/api/approvals/${id}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ decision }),
+    });
+    await loadState();
+  };
+
+  const handleKillTask = async (taskId: string) => {
+    await apiRequest(`/api/tasks/${taskId}/kill`, { method: 'POST' });
+  };
+
+  const handleKillSwitch = async () => {
+    await apiRequest('/api/kill-switch', { method: 'POST' });
+  };
+
+  const handleRefreshDiff = async (taskId: string) => {
+    const res = await apiRequest<{ diff: string }>(`/api/tasks/${taskId}/diff`);
+    setState((prev) =>
+      prev
+        ? {
+            ...prev,
+            tasks: prev.tasks.map((t) => (t.id === taskId ? { ...t, diffText: res.diff } : t)),
+          }
+        : prev,
+    );
+  };
+
+  const handleAskCritic = async (taskId: string) => {
+    await apiRequest(`/api/tasks/${taskId}/critic`, { method: 'POST', body: '{}' });
+  };
+
+  if (!state) {
+    return (
+      <div className="h-full flex items-center justify-center bg-hub-bg p-6">
+        <div className="max-w-sm w-full rounded-2xl bg-hub-panel border border-hub-border p-6 space-y-4 text-center">
+          <Cpu className="w-10 h-10 text-blue-400 mx-auto" />
+          <h1 className="text-base font-bold text-slate-100">AgentHub Command Center</h1>
+          {authError ? (
+            <>
+              <p className="text-xs text-amber-300">{authError}</p>
+              <form onSubmit={handleManualPair} className="space-y-2">
+                <input
+                  value={manualPairCode}
+                  onChange={(e) => setManualPairCode(e.target.value)}
+                  placeholder="Nhập mã ghép nối QR..."
+                  className="w-full rounded-lg bg-hub-bg border border-hub-border px-3 py-2 text-xs text-slate-100"
+                />
+                <button
+                  type="submit"
+                  className="w-full py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold"
+                >
+                  Ghép nối thiết bị
+                </button>
+              </form>
+            </>
+          ) : (
+            <p className="text-xs text-slate-400">Đang kết nối tới AgentHub Daemon...</p>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const selectedTask = state.tasks.find((t) => t.id === selectedTaskId) ?? state.tasks[0] ?? null;
+  const pendingApprovals = state.approvals.filter((a) => a.status === 'pending');
+
+  return (
+    <div className="h-full flex flex-col bg-hub-bg text-slate-100 overflow-hidden">
+      {/* Top Bar */}
+      <header className="h-12 px-3 sm:px-4 border-b border-hub-border bg-hub-panel flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2.5">
+          <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-500 to-emerald-500 flex items-center justify-center">
+            <Cpu className="w-4 h-4 text-white" />
+          </div>
+          <span className="font-bold text-sm tracking-tight">AgentHub</span>
+          <span
+            className={`hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] border ${
+              wsConnected
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+            }`}
+          >
+            {wsConnected ? <Wifi className="w-3 h-3" /> : <WifiOff className="w-3 h-3" />}
+            {wsConnected ? 'Trực tuyến' : 'Mất kết nối'}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setView('command')}
+            className={`px-2.5 py-1 rounded-lg text-xs font-medium ${
+              view === 'command'
+                ? 'bg-blue-600 text-white'
+                : 'text-slate-300 hover:bg-hub-card'
+            }`}
+          >
+            Điều phối
+          </button>
+          <button
+            type="button"
+            onClick={() => setView('settings')}
+            className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1 ${
+              view === 'settings'
+                ? 'bg-blue-600 text-white'
+                : 'text-slate-300 hover:bg-hub-card'
+            }`}
+          >
+            <Settings className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Cài đặt</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setView('remote')}
+            className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1 ${
+              view === 'remote'
+                ? 'bg-blue-600 text-white'
+                : 'text-slate-300 hover:bg-hub-card'
+            }`}
+          >
+            <Smartphone className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">iPhone QR</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleKillSwitch()}
+            className="ml-1 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold flex items-center gap-1"
+            title="Kill Switch: Ngắt khẩn cấp toàn bộ tiến trình đang chạy"
+          >
+            <OctagonAlert className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Kill Switch</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <div className="flex-1 overflow-hidden">
+        {view === 'settings' && (
+          <SettingsView
+            settings={state.settings}
+            profiles={state.profiles}
+            onUpdateSettings={handleUpdateSettings}
+            onProfilesChanged={loadState}
+          />
+        )}
+
+        {view === 'remote' && (
+          <RemotePairingView
+            settings={state.settings}
+            devices={state.devices}
+            hasShellPin={state.hasShellPin}
+            onUpdateSettings={handleUpdateSettings}
+            onRefreshState={loadState}
+          />
+        )}
+
+        {view === 'command' && (
+          <>
+            {/* Desktop 3-column Command Center */}
+            <div className="hidden md:grid md:grid-cols-[290px_1fr_360px] h-full overflow-hidden">
+              <LeftSidebar
+                settings={state.settings}
+                profiles={state.profiles}
+                snapshots={state.snapshots}
+                tasks={state.tasks}
+                selectedTaskId={selectedTask?.id ?? null}
+                onSelectTask={setSelectedTaskId}
+                onRefreshQuota={handleRefreshQuota}
+                onUpdateSettings={handleUpdateSettings}
+              />
+              <CenterChat
+                settings={state.settings}
+                profiles={state.profiles}
+                messages={state.chat}
+                approvals={state.approvals}
+                tasks={state.tasks}
+                onSendChat={handleSendChat}
+                onUpdateSettings={handleUpdateSettings}
+                onResolveApproval={handleResolveApproval}
+                onSelectTask={setSelectedTaskId}
+              />
+              <RightInspector
+                task={selectedTask}
+                onKillTask={handleKillTask}
+                onRefreshDiff={handleRefreshDiff}
+                onAskCritic={handleAskCritic}
+              />
+            </div>
+
+            {/* Mobile-first PWA Layout */}
+            <div className="md:hidden h-full overflow-hidden">
+              {mobileTab === 'chat' && (
+                <CenterChat
+                  settings={state.settings}
+                  profiles={state.profiles}
+                  messages={state.chat}
+                  approvals={state.approvals}
+                  tasks={state.tasks}
+                  onSendChat={handleSendChat}
+                  onUpdateSettings={handleUpdateSettings}
+                  onResolveApproval={handleResolveApproval}
+                  onSelectTask={(id) => {
+                    setSelectedTaskId(id);
+                    setMobileTab('tasks');
+                  }}
+                />
+              )}
+
+              {mobileTab === 'tasks' && (
+                <RightInspector
+                  task={selectedTask}
+                  onKillTask={handleKillTask}
+                  onRefreshDiff={handleRefreshDiff}
+                  onAskCritic={handleAskCritic}
+                />
+              )}
+
+              {mobileTab === 'quota' && (
+                <LeftSidebar
+                  settings={state.settings}
+                  profiles={state.profiles}
+                  snapshots={state.snapshots}
+                  tasks={state.tasks}
+                  selectedTaskId={selectedTask?.id ?? null}
+                  onSelectTask={(id) => {
+                    setSelectedTaskId(id);
+                    setMobileTab('tasks');
+                  }}
+                  onRefreshQuota={handleRefreshQuota}
+                  onUpdateSettings={handleUpdateSettings}
+                />
+              )}
+
+              {mobileTab === 'approvals' && (
+                <div className="h-full overflow-y-auto p-4 space-y-3">
+                  <h2 className="text-sm font-bold text-slate-100">
+                    Yêu cầu phê duyệt ({pendingApprovals.length})
+                  </h2>
+                  {pendingApprovals.length === 0 ? (
+                    <p className="text-xs text-slate-500">Không có yêu cầu nào đang chờ duyệt.</p>
+                  ) : (
+                    pendingApprovals.map((apr) => (
+                      <div
+                        key={apr.id}
+                        className="rounded-xl bg-hub-card border border-amber-500/40 p-3.5 space-y-2.5"
+                      >
+                        <div className="text-xs font-semibold text-amber-300">{apr.title}</div>
+                        <div className="text-xs text-slate-300">{apr.summary}</div>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleResolveApproval(apr.id, 'approved')}
+                            className="flex-1 py-2 rounded-lg bg-emerald-600 text-white text-xs font-semibold flex items-center justify-center gap-1"
+                          >
+                            <Check className="w-3.5 h-3.5" /> Duyệt
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleResolveApproval(apr.id, 'rejected')}
+                            className="flex-1 py-2 rounded-lg bg-rose-600/20 border border-rose-500/40 text-rose-300 text-xs font-semibold flex items-center justify-center gap-1"
+                          >
+                            <X className="w-3.5 h-3.5" /> Từ chối
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+
+      {view === 'command' && (
+        <MobileNav
+          activeTab={mobileTab}
+          pendingApprovalCount={pendingApprovals.length}
+          onSelect={setMobileTab}
+        />
+      )}
+    </div>
+  );
+};

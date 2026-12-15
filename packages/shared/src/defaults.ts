@@ -1,0 +1,88 @@
+import { AgentProfile, HubSettings } from './types.js';
+
+export function resolveCodexHomePath(
+  accountId: string,
+  platform: NodeJS.Platform = process.platform,
+  env: Record<string, string | undefined> = process.env,
+): string {
+  if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA || 'C:\\Users\\User\\AppData\\Local';
+    return `${localAppData}\\AgentHub\\profiles\\${accountId}`;
+  }
+  const home = env.HOME || '~';
+  return `${home}/.local/share/agenthub/profiles/${accountId}`;
+}
+
+export function createDefaultProfiles(
+  platform: NodeJS.Platform = process.platform,
+  env: Record<string, string | undefined> = process.env,
+): AgentProfile[] {
+  const codexAccounts: AgentProfile[] = [1, 2, 3, 4, 5].map((idx) => {
+    const id = `codex-${idx}`;
+    return {
+      id,
+      name: `Codex #${idx}`,
+      provider: 'codex',
+      enabled: true,
+      poolGroup: 'codex-pool',
+      codexHome: resolveCodexHomePath(id, platform, env),
+      cliCommand: 'codex',
+      cliArgs: ['exec', '--full-auto'],
+      quotaProbeCommand: 'codex usage',
+      cooldownUntil: null,
+      cooldownReason: null,
+      lastError: null,
+    };
+  });
+
+  const agy: AgentProfile = {
+    id: 'agy',
+    name: 'AGY Agent',
+    provider: 'agy',
+    enabled: true,
+    poolGroup: null,
+    cliCommand: 'agy',
+    cliArgs: ['run'],
+    quotaProbeCommand: 'agy status',
+    cooldownUntil: null,
+    cooldownReason: null,
+    lastError: null,
+  };
+
+  const claude: AgentProfile = {
+    id: 'claude',
+    name: 'Claude Code',
+    provider: 'claude',
+    enabled: true,
+    poolGroup: null,
+    cliCommand: 'claude',
+    cliArgs: ['--print', '--output-format', 'stream-json'],
+    quotaProbeCommand: 'claude /usage',
+    cooldownUntil: null,
+    cooldownReason: null,
+    lastError: null,
+  };
+
+  return [...codexAccounts, agy, claude];
+}
+
+export function createDefaultSettings(): HubSettings {
+  return {
+    leadAgentId: 'claude',
+    criticAgentId: 'agy',
+    executorTarget: 'codex-pool',
+    autonomyMode: 'supervised',
+    maxHandoffLoops: 3,
+    quotaCeilingPct: 95,
+    quotaCacheTtlSec: 45,
+    codexPool: {
+      strategy: 'highest_remaining',
+      quotaThresholdPct: 90,
+      autoCooldownOn429: true,
+    },
+    remotePort: 4789,
+    remotePublicUrl: '',
+    repos: [],
+    activeRepoId: null,
+  };
+}

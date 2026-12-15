@@ -1,0 +1,235 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import {
+  AgentProfile,
+  QuotaDelta,
+  QuotaSnapshot,
+  QuotaSource,
+} from '@agenthub/shared';
+import { AgentHubDatabase } from '../db/database.js';
+import { buildIsolatedEnv, parseShellCommand } from '../agents/adapters.js';
+import { CodexPoolManager } from '../agents/codex-pool.js';
+import { computeQuotaDelta, parseProviderProbeOutput } from './parsers.js';
+import { QuotaRealtimeWatcher } from './watcher.js';
+
+const execFileAsync = promisify(execFile);
+
+export interface ProbeExecResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+}
+
+export type ProbeCommandExecutor = (
+  profile: AgentProfile,
+  command: string,
+  args: string[],
+  env: Record<string, string>,
+) => Promise<ProbeExecResult>;
+
+async function defaultProbeExecutor(
+  _profile: AgentProfile,
+  command: string,
+  args: string[],
+  env: Record<string, string>,
+): Promise<ProbeExecResult> {
+  try {
+    const { stdout, stderr } = await execFileAsync(command, args, {
+      env,
+      timeout: 12_000,
+      windowsHide: true,
+    });
+    return { stdout: stdout ?? '', stderr: stderr ?? '', exitCode: 0 };
+  } catch (err: unknown) {
+    const e = err as { stdout?: string; stderr?: string; code?: number; message?: string };
+    return {
+      stdout: e.stdout ?? '',
+      stderr: e.stderr ?? e.message ?? 'Probe failed',
+      exitCode: typeof e.code === 'number' ? e.code : 1,
+    };
+  }
+}
+
+export class HybridQuotaEngine {
+  private cache = new Map<string, { snapshot: QuotaSnapshot; expiresAtMs: number }>();
+  public readonly watcher: QuotaRealtimeWatcher;
+  private listeners = new Set<(snapshot: QuotaSnapshot) => void>();
+  private deltaListeners = new Set<(delta: QuotaDelta) => void>();
+
+  constructor(
+    private readonly db: AgentHubDatabase,
+    private readonly pool: CodexPoolManager,
+    private readonly executor: ProbeCommandExecutor = defaultProbeExecutor,
+  ) {
+    this.watcher = new QuotaRealtimeWatcher((snapshot) => {
+      this.handleRealtimeSnapshot(snapshot);
+    });
+  }
+
+  onQuotaUpdate(listener: (snapshot: QuotaSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  onQuotaDelta(listener: (delta: QuotaDelta) => void): () => void {
+    this.deltaListeners.add(listener);
+    return () => this.deltaListeners.delete(listener);
+  }
+
+  private emitSnapshot(snapshot: QuotaSnapshot): void {
+    const saved = this.db.saveQuotaSnapshot(snapshot);
+    this.watcher.seedSnapshot(saved);
+    const settings = this.db.getSettings();
+    const profile = this.db.getProfile(saved.agentId);
+    if (profile?.poolGroup === 'codex-pool') {
+      this.pool.evaluateQuotaForCooldown(saved.agentId, saved, settings.codexPool);
+    }
+    for (const listener of this.listeners) {
+      listener(saved);
+    }
+  }
+
+  private handleRealtimeSnapshot(snapshot: QuotaSnapshot): void {
+    const ttlMs = this.db.getSettings().quotaCacheTtlSec * 1000;
+    this.cache.set(snapshot.agentId, {
+      snapshot,
+      expiresAtMs: Date.now() + ttlMs,
+    });
+    this.emitSnapshot(snapshot);
+  }
+
+  startWatcher(claudeLogDir?: string, pollIntervalMs = 2000): void {
+    this.watcher.configureProfiles(this.db.listProfiles(), claudeLogDir);
+    this.watcher.start(pollIntervalMs);
+  }
+
+  stopWatcher(): void {
+    this.watcher.stop();
+  }
+
+  refreshWatcherTargets(claudeLogDir?: string): void {
+    this.watcher.configureProfiles(this.db.listProfiles(), claudeLogDir);
+  }
+
+  /**
+   * Layer 1 (Pre-check): Runs the adapter's quota probe with configurable short TTL cache (default 45s).
+   */
+  async preCheck(
+    agentId: string,
+    options: { forceRefresh?: boolean; source?: QuotaSource } = {},
+  ): Promise<QuotaSnapshot> {
+    const profile = this.db.getProfile(agentId);
+    if (!profile) {
+      throw new Error(`Agent profile not found: ${agentId}`);
+    }
+
+    const nowMs = Date.now();
+    const cached = this.cache.get(agentId);
+    if (!options.forceRefresh && cached && cached.expiresAtMs > nowMs) {
+      return cached.snapshot;
+    }
+
+    const { command, args } = parseShellCommand(profile.quotaProbeCommand);
+    const env = buildIsolatedEnv(profile);
+    const result = await this.executor(profile, command, args, env);
+    const combinedOutput = [result.stdout, result.stderr].filter(Boolean).join('\n');
+
+    let snapshot = parseProviderProbeOutput(
+      profile.provider,
+      profile.id,
+      combinedOutput,
+      options.source ?? 'pre_check',
+    );
+    if (result.exitCode !== 0 && snapshot.status === 'unknown') {
+      snapshot = {
+        ...snapshot,
+        status: 'error',
+      };
+    }
+
+    const ttlMs = this.db.getSettings().quotaCacheTtlSec * 1000;
+    this.cache.set(agentId, { snapshot, expiresAtMs: nowMs + ttlMs });
+    this.emitSnapshot(snapshot);
+    return snapshot;
+  }
+
+  async preCheckAll(forceRefresh = false): Promise<Map<string, QuotaSnapshot>> {
+    const profiles = this.db.listProfiles().filter((p) => p.enabled);
+    const map = new Map<string, QuotaSnapshot>();
+    await Promise.all(
+      profiles.map(async (p) => {
+        const snap = await this.preCheck(p.id, { forceRefresh });
+        map.set(p.id, snap);
+      }),
+    );
+    return map;
+  }
+
+  /**
+   * Layer 2 (Real-time live stream ingestion)
+   */
+  ingestLiveLine(agentId: string, line: string): QuotaSnapshot | null {
+    return this.watcher.ingestLiveStreamLine(agentId, line);
+  }
+
+  /**
+   * Layer 3 (Post-check & Delta): Immediately after task completion/stop/failure,
+   * runs the probe again (bypassing cache), computes exact after - before delta,
+   * and persists both snapshot and delta in SQLite.
+   */
+  async postCheckAndComputeDelta(
+    taskId: string,
+    agentId: string,
+    beforeSnapshot: QuotaSnapshot,
+  ): Promise<{ after: QuotaSnapshot; delta: QuotaDelta }> {
+    const afterProbe = await this.preCheck(agentId, {
+      forceRefresh: true,
+      source: 'post_check',
+    });
+
+    // Merge token usage from live watcher if the post-check probe didn't include token counters
+    const latestFromDb = this.db.getLatestQuotaSnapshot(agentId);
+    const mergedAfter: QuotaSnapshot = {
+      ...afterProbe,
+      tokenUsage: {
+        inputTokens: Math.max(
+          afterProbe.tokenUsage.inputTokens,
+          latestFromDb?.tokenUsage.inputTokens ?? 0,
+        ),
+        cacheReadInputTokens: Math.max(
+          afterProbe.tokenUsage.cacheReadInputTokens,
+          latestFromDb?.tokenUsage.cacheReadInputTokens ?? 0,
+        ),
+        outputTokens: Math.max(
+          afterProbe.tokenUsage.outputTokens,
+          latestFromDb?.tokenUsage.outputTokens ?? 0,
+        ),
+        totalCostUsd: Math.max(
+          afterProbe.tokenUsage.totalCostUsd,
+          latestFromDb?.tokenUsage.totalCostUsd ?? 0,
+        ),
+      },
+    };
+
+    const delta = computeQuotaDelta(taskId, beforeSnapshot, mergedAfter);
+    this.db.saveQuotaDelta(delta);
+    for (const listener of this.deltaListeners) {
+      listener(delta);
+    }
+    return { after: mergedAfter, delta };
+  }
+
+  getLatestSnapshots(): Record<string, QuotaSnapshot> {
+    const out: Record<string, QuotaSnapshot> = {};
+    for (const p of this.db.listProfiles()) {
+      const snap = this.cache.get(p.id)?.snapshot ?? this.db.getLatestQuotaSnapshot(p.id);
+      if (snap) out[p.id] = snap;
+    }
+    return out;
+  }
+
+  clearCache(agentId?: string): void {
+    if (agentId) this.cache.delete(agentId);
+    else this.cache.clear();
+  }
+}
