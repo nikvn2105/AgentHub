@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultProfiles, resolveCodexHomePath, type AgentProfile, type TaskProcessInfo, type TaskRecord } from '@agenthub/shared';
 import { buildIsolatedEnv, buildTaskInvocation } from '../src/agents/adapters.js';
+import { createPromptDirectory } from '../src/agents/prompt-file.js';
 import { LocalProcessRunner } from '../src/agents/process-runner.js';
 import { AgentHubDatabase } from '../src/db/database.js';
 import { isAllowedCliCommand } from '../src/security/validation.js';
@@ -35,6 +36,7 @@ describe('Local CLI process lifecycle', () => {
   let server: AgentHubServerContext | undefined;
   let db: AgentHubDatabase | undefined;
   let startedTasks: string[];
+  let orphanedPromptDir: string | undefined;
 
   beforeEach(() => {
     cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'AgentHub Tiếng Việt '));
@@ -61,6 +63,8 @@ describe('Local CLI process lifecycle', () => {
     db?.close();
     db = undefined;
     fs.rmSync(cwd, { recursive: true, force: true });
+    if (orphanedPromptDir) fs.rmSync(orphanedPromptDir, { recursive: true, force: true });
+    orphanedPromptDir = undefined;
   });
 
   function launch(id: string, overrides: Partial<AgentProfile> = {}) {
@@ -272,6 +276,18 @@ describe('Local CLI process lifecycle', () => {
     db.upsertTask(staleTask('matched', cwd, info));
     db.upsertTask(staleTask('mismatch', cwd, { ...other, identity: 'different-process' }));
     db.upsertTask(staleTask('legacy', cwd));
+    orphanedPromptDir = createPromptDirectory();
+    fs.writeFileSync(path.join(orphanedPromptDir, 'prompt.txt'), prompt);
+    db.upsertTask(staleTask('orphaned-file', cwd, {
+      pid: other.pid,
+      startedAt: other.startedAt,
+      promptDirectory: orphanedPromptDir,
+    }));
+    db.upsertTask(staleTask('foreign-dir', cwd, {
+      pid: other.pid,
+      startedAt: other.startedAt,
+      promptDirectory: cwd,
+    }));
     db.close();
     db = undefined;
 
@@ -283,6 +299,9 @@ describe('Local CLI process lifecycle', () => {
     expect(server.db.getTask('matched')).toMatchObject({ status: 'interrupted', process: info });
     expect(server.db.getTask('mismatch')?.status).toBe('interrupted');
     expect(server.db.getTask('legacy')?.status).toBe('interrupted');
+    expect(server.db.getTask('orphaned-file')?.status).toBe('interrupted');
+    expect(fs.existsSync(orphanedPromptDir)).toBe(false);
+    expect(fs.existsSync(cwd)).toBe(true);
     await live.exit;
     expect(pidAlive(info.pid)).toBe(false);
     await vi.waitFor(() => expect(pidAlive(live.stdout[1].childPid as number)).toBe(false));
