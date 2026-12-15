@@ -144,6 +144,8 @@ export interface ApprovalRequest {
   createdAt: string;
   resolvedAt: string | null;
   resolvedBy: string | null;
+  resolvedScope?: 'admin' | 'remote' | null;
+  resolvedDeviceId?: string | null;
 }
 
 export interface ChatMessage {
@@ -181,6 +183,11 @@ export interface HubSettings {
   quotaCeilingPct: number;
   quotaCacheTtlSec: number;
   codexPool: CodexPoolConfig;
+  bindHost: string;
+  enableRemoteBind: boolean;
+  trustProxy: boolean;
+  trustedProxies: string[];
+  allowedWorkspaceRoots: string[];
   remotePort: number;
   remotePublicUrl: string;
   repos: RepoEntry[];

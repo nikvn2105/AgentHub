@@ -1,8 +1,9 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import http from 'node:http';
 import path from 'node:path';
-import express, { NextFunction, Request, Response } from 'express';
-import cors from 'cors';
+import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AgentProfile, HubSettings, WsEvent } from '@agenthub/shared';
 import { AgentHubDatabase } from '../db/database.js';
@@ -13,6 +14,26 @@ import { HybridQuotaEngine, ProbeCommandExecutor } from '../quota/quota-engine.j
 import { CriticEvaluator, LeadOrchestrator } from '../orchestrator/lead-orchestrator.js';
 import { JsonRpcRequest, LocalMcpServer } from '../orchestrator/mcp-server.js';
 import { RemoteAuthManager } from '../security/remote-auth.js';
+import {
+  createHostAndOriginMiddleware,
+  extractClientIp,
+  isAllowedHost,
+  isAllowedOrigin,
+  resolveRequestPort,
+} from '../security/http-security.js';
+import {
+  generateAndWriteLocalToken,
+  resolveLocalTokenPath,
+} from '../security/local-token.js';
+import {
+  AuthenticatedRequest,
+  createAuthorizationMiddleware,
+} from '../security/rbac.js';
+import {
+  clampHandoffLoops,
+  validateProfilePayload,
+  validateSettingsPatch,
+} from '../security/validation.js';
 
 export interface CreateDaemonAppOptions {
   dbPath?: string | null;
@@ -22,6 +43,7 @@ export interface CreateDaemonAppOptions {
   criticEvaluator?: CriticEvaluator;
   startWatcher?: boolean;
   forceRemoteAuth?: boolean;
+  localTokenPath?: string;
 }
 
 export interface AgentHubServerContext {
@@ -35,37 +57,29 @@ export interface AgentHubServerContext {
   orchestrator: LeadOrchestrator;
   mcp: LocalMcpServer;
   auth: RemoteAuthManager;
+  localAdminToken: string;
+  localTokenPath: string;
+  agentToken: string;
   broadcast: (event: WsEvent) => void;
   close: () => Promise<void>;
-}
-
-function isLocalAddress(req: http.IncomingMessage, forceRemoteAuth: boolean): boolean {
-  if (forceRemoteAuth) return false;
-  if (req.headers['x-forwarded-for']) return false;
-  const addr = req.socket.remoteAddress || '';
-  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
-}
-
-function getClientKey(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.trim()) {
-    return fwd.split(',')[0].trim();
-  }
-  return req.socket.remoteAddress || 'unknown';
-}
-
-function extractBearerToken(req: Request): string | undefined {
-  const header = req.headers.authorization;
-  if (header && header.startsWith('Bearer ')) {
-    return header.slice(7).trim();
-  }
-  return undefined;
 }
 
 export async function createAgentHubServer(
   options: CreateDaemonAppOptions = {},
 ): Promise<AgentHubServerContext> {
   const db = await AgentHubDatabase.create(options.dbPath ?? null);
+  let ephemeralTokenDir: string | null = null;
+  let localTokenPath: string;
+  if (options.localTokenPath || process.env.AGENTHUB_LOCAL_TOKEN_PATH) {
+    localTokenPath = resolveLocalTokenPath(options.localTokenPath);
+  } else if (options.dbPath === null || options.dbPath === undefined) {
+    ephemeralTokenDir = path.join(os.tmpdir(), `agenthub-token-${crypto.randomBytes(8).toString('hex')}`);
+    localTokenPath = path.join(ephemeralTokenDir, 'local.token');
+  } else {
+    localTokenPath = resolveLocalTokenPath();
+  }
+  const localAdminToken = generateAndWriteLocalToken(localTokenPath);
+  const agentToken = crypto.randomBytes(32).toString('hex');
   const pool = new CodexPoolManager(db);
   const worktrees = new GitWorktreeManager();
   const auth = new RemoteAuthManager(db);
@@ -100,14 +114,32 @@ export async function createAgentHubServer(
     runner,
     broadcast,
     options.criticEvaluator,
+    agentToken,
   );
   const mcp = new LocalMcpServer(orchestrator);
 
   const app = express();
-  app.use(cors());
+  app.use(createHostAndOriginMiddleware(() => db.getSettings()));
   app.use(express.json({ limit: '5mb' }));
 
-  const forceRemoteAuth = Boolean(options.forceRemoteAuth);
+  // Centralized default-deny scope-based RBAC for /api/* and /mcp
+  app.use(
+    createAuthorizationMiddleware({
+      localAdminToken,
+      agentToken,
+      verifyRemoteToken: (token) => {
+        const res = auth.verifyJwtDetailed(token, 'remote');
+        if (!res.ok) {
+          return {
+            ok: false,
+            code: res.code,
+            error: res.error,
+          };
+        }
+        return { ok: true, deviceId: res.payload.sub, name: res.payload.name };
+      },
+    }),
+  );
 
   // Public health check
   app.get('/api/health', (_req, res) => {
@@ -124,38 +156,53 @@ export async function createAgentHubServer(
     const code = String(req.body?.code ?? '').trim();
     const deviceName = String(req.body?.deviceName ?? 'iPhone Safari');
     const ua = String(req.headers['user-agent'] ?? 'unknown');
-    const result = auth.exchangePairingCode(code, deviceName, ua, getClientKey(req));
+    const result = auth.exchangePairingCode(code, deviceName, ua, extractClientIp(req, db.getSettings()));
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
       return;
     }
     res.json({
       token: result.token,
+      refreshToken: result.refreshToken,
+      expiresAt: result.expiresAt,
       device: result.device,
     });
   });
 
-  // Auth middleware for all other /api and /mcp endpoints
-  const requireAuth = (req: Request, res: Response, next: NextFunction): void => {
-    if (isLocalAddress(req, forceRemoteAuth)) {
-      next();
+  // Public device-bound refresh token exchange
+  app.post('/api/remote/refresh', (req, res) => {
+    const refreshToken = String(req.body?.refreshToken ?? '');
+    const result = auth.refreshRemoteSession(refreshToken, extractClientIp(req, db.getSettings()));
+    if (!result.ok) {
+      res.status(result.status).json({
+        error: result.error,
+        ...(result.code ? { code: result.code } : {}),
+      });
       return;
     }
-    const token = extractBearerToken(req);
-    if (!token) {
-      res.status(401).json({ error: 'Yêu cầu đăng nhập qua QR Pairing.' });
-      return;
-    }
-    const payload = auth.verifyJwt(token, 'remote');
-    if (!payload) {
-      res.status(401).json({ error: 'Token từ xa không hợp lệ hoặc thiết bị đã bị thu hồi.' });
-      return;
-    }
-    next();
-  };
+    res.json({
+      token: result.token,
+      refreshToken: result.refreshToken,
+      expiresAt: result.expiresAt,
+      device: result.device,
+    });
+  });
 
-  app.use('/api', requireAuth);
-  app.use('/mcp', requireAuth);
+
+
+  // Single-use 30s WebSocket ticket
+  app.post('/api/ws-ticket', (req: AuthenticatedRequest, res) => {
+    if (!req.auth || (req.auth.scope !== 'admin' && req.auth.scope !== 'remote')) {
+      res.status(403).json({ error: 'Không có quyền cấp WebSocket ticket.' });
+      return;
+    }
+    const issued = auth.issueWsTicket({
+      scope: req.auth.scope,
+      actor: req.auth.actor,
+      deviceId: req.auth.deviceId,
+    });
+    res.json(issued);
+  });
 
   // Bootstrap state
   app.get('/api/state', (_req, res) => {
@@ -178,21 +225,23 @@ export async function createAgentHubServer(
   });
 
   app.post('/api/profiles', (req, res) => {
-    const body = req.body as Partial<AgentProfile>;
-    if (!body.id || !body.name || !body.cliCommand) {
-      res.status(400).json({ error: 'Thiếu trường bắt buộc: id, name, cliCommand.' });
+    const checked = validateProfilePayload(req.body, true);
+    if (!checked.ok) {
+      res.status(400).json({ error: checked.error });
       return;
     }
+    const body = checked.data;
+    const cliCommand = body.cliCommand!;
     const profile: AgentProfile = {
-      id: body.id.trim(),
-      name: body.name.trim(),
+      id: body.id!,
+      name: body.name!,
       provider: body.provider ?? 'custom',
       enabled: body.enabled ?? true,
       poolGroup: body.poolGroup ?? null,
       codexHome: body.codexHome,
-      cliCommand: body.cliCommand.trim(),
-      cliArgs: Array.isArray(body.cliArgs) ? body.cliArgs : [],
-      quotaProbeCommand: body.quotaProbeCommand ?? `${body.cliCommand.trim()} status`,
+      cliCommand,
+      cliArgs: body.cliArgs ?? [],
+      quotaProbeCommand: body.quotaProbeCommand ?? `${cliCommand} status`,
       env: body.env,
       cooldownUntil: null,
       cooldownReason: null,
@@ -211,9 +260,14 @@ export async function createAgentHubServer(
       res.status(404).json({ error: 'Không tìm thấy agent profile.' });
       return;
     }
+    const checked = validateProfilePayload(req.body, false);
+    if (!checked.ok) {
+      res.status(400).json({ error: checked.error });
+      return;
+    }
     const updated: AgentProfile = {
       ...existing,
-      ...(req.body as Partial<AgentProfile>),
+      ...checked.data,
       id: existing.id,
     };
     db.upsertProfile(updated);
@@ -288,11 +342,17 @@ export async function createAgentHubServer(
   });
 
   app.put('/api/settings', (req, res) => {
+    const checked = validateSettingsPatch(req.body);
+    if (!checked.ok) {
+      res.status(400).json({ error: checked.error });
+      return;
+    }
     const current = db.getSettings();
-    const body = req.body as Partial<HubSettings>;
+    const body = checked.patch;
     const updated: HubSettings = {
       ...current,
       ...body,
+      maxHandoffLoops: clampHandoffLoops(body.maxHandoffLoops ?? current.maxHandoffLoops),
       codexPool: {
         ...current.codexPool,
         ...(body.codexPool ?? {}),
@@ -317,14 +377,18 @@ export async function createAgentHubServer(
       res.status(400).json({ error: 'Thiếu nội dung prompt cho task.' });
       return;
     }
-    const result = await orchestrator.dispatchTask({
-      title: typeof title === 'string' && title.trim() ? title.trim() : prompt.slice(0, 64),
-      prompt,
-      repoPath: typeof repoPath === 'string' ? repoPath : undefined,
-      executorTarget: typeof executorTarget === 'string' ? executorTarget : undefined,
-      criticAgentId: typeof criticAgentId === 'string' ? criticAgentId : undefined,
-    });
-    res.json(result);
+    try {
+      const result = await orchestrator.dispatchTask({
+        title: typeof title === 'string' && title.trim() ? title.trim() : prompt.slice(0, 64),
+        prompt,
+        repoPath: typeof repoPath === 'string' ? repoPath : undefined,
+        executorTarget: typeof executorTarget === 'string' ? executorTarget : undefined,
+        criticAgentId: typeof criticAgentId === 'string' ? criticAgentId : undefined,
+      });
+      res.json(result);
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   app.get('/api/tasks/:id', (req, res) => {
@@ -346,8 +410,9 @@ export async function createAgentHubServer(
   });
 
   // Raw PTY / Stdin input — requires separate Shell PIN for remote clients!
-  app.post('/api/tasks/:id/input', (req, res) => {
-    if (!isLocalAddress(req, forceRemoteAuth)) {
+  app.post('/api/tasks/:id/input', (req: AuthenticatedRequest, res) => {
+    const isAdmin = req.auth?.scope === 'admin';
+    if (!isAdmin) {
       const shellToken =
         typeof req.headers['x-shell-token'] === 'string' ? req.headers['x-shell-token'] : undefined;
       if (!auth.verifyShellAccess(shellToken)) {
@@ -390,10 +455,18 @@ export async function createAgentHubServer(
     res.json({ approvals: db.listApprovals() });
   });
 
-  app.post('/api/approvals/:id/resolve', async (req, res) => {
+  app.post('/api/approvals/:id/resolve', async (req: AuthenticatedRequest, res) => {
+    if (!req.auth || (req.auth.scope !== 'admin' && req.auth.scope !== 'remote')) {
+      res.status(403).json({ error: 'Chỉ admin hoặc remote mới có quyền phê duyệt.' });
+      return;
+    }
     const decision = req.body?.decision === 'approved' ? 'approved' : 'rejected';
     try {
-      const result = await orchestrator.resolveApproval(req.params.id, decision);
+      const result = await orchestrator.resolveApproval(req.params.id, decision, {
+        resolvedBy: req.auth.actor,
+        resolvedScope: req.auth.scope,
+        resolvedDeviceId: req.auth.deviceId ?? null,
+      });
       res.json(result);
     } catch (err: unknown) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
@@ -441,31 +514,35 @@ export async function createAgentHubServer(
 
   app.post('/api/remote/shell-pin', (req, res) => {
     const pin = String(req.body?.pin ?? '');
+    const oldPin = typeof req.body?.oldPin === 'string' ? req.body.oldPin : undefined;
     try {
-      auth.setShellPin(pin);
+      auth.setShellPin(pin, oldPin);
       res.json({ ok: true, hasShellPin: true });
     } catch (err: unknown) {
-      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+      const status =
+        typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status?: unknown }).status === 'number'
+          ? (err as { status: number }).status
+          : 400;
+      res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
     }
   });
 
-  app.post('/api/remote/shell-unlock', (req, res) => {
+  app.post('/api/remote/shell-unlock', (req: AuthenticatedRequest, res) => {
     const pin = String(req.body?.pin ?? '');
-    const token = extractBearerToken(req);
-    if (isLocalAddress(req, forceRemoteAuth) && !token) {
-      const check = auth.verifyShellPin(pin, getClientKey(req));
+    if (!req.auth) {
+      res.status(401).json({ error: 'Thiếu Bearer token xác thực.' });
+      return;
+    }
+    if (req.auth.scope === 'admin') {
+      const check = auth.verifyShellPin(pin, 'admin', extractClientIp(req, db.getSettings()));
       if (!check.ok) {
         res.status(check.status).json({ error: check.error });
         return;
       }
-      res.json({ ok: true, shellToken: 'local-trusted', expiresAt: new Date(Date.now() + 900_000).toISOString() });
+      res.json({ ok: true, shellToken: 'admin-unlocked', expiresAt: new Date(Date.now() + 900_000).toISOString() });
       return;
     }
-    if (!token) {
-      res.status(401).json({ error: 'Thiếu token phiên từ xa.' });
-      return;
-    }
-    const result = auth.unlockShellSession(token, pin, getClientKey(req));
+    const result = auth.unlockShellSession(req.auth.rawToken, pin, extractClientIp(req, db.getSettings()));
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
       return;
@@ -490,17 +567,76 @@ export async function createAgentHubServer(
   }
 
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({
+    noServer: true,
+    handleProtocols: (protocols) => {
+      if (protocols.has('agenthub-v1')) return 'agenthub-v1';
+      return false;
+    },
+  });
 
-  wss.on('connection', (ws, req) => {
-    if (!isLocalAddress(req, forceRemoteAuth)) {
-      const url = new URL(req.url || '/ws', 'http://localhost');
-      const token = url.searchParams.get('token') ?? '';
-      if (!auth.verifyJwt(token, 'remote')) {
-        ws.close(4401, 'Unauthorized');
+  server.on('upgrade', (req, socket, head) => {
+    const settings = db.getSettings();
+    const activePort = resolveRequestPort(req, settings.remotePort);
+    const parsedUrl = new URL(req.url || '/', `http://127.0.0.1:${activePort}`);
+
+    if (parsedUrl.pathname !== '/ws') {
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    // 1. Validate Host header (anti-DNS-rebinding)
+    if (!isAllowedHost(req.headers.host, activePort, settings.remotePublicUrl)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    // 2. Validate Origin header against allowlist
+    const originHeader = req.headers.origin;
+    if (typeof originHeader === 'string' && originHeader.length > 0) {
+      if (!isAllowedOrigin(originHeader, activePort, settings.remotePublicUrl)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        socket.destroy();
         return;
       }
     }
+
+    // 3. Strictly reject legacy ?token=... query string
+    if (parsedUrl.searchParams.has('token')) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    // 4. Extract single-use 30s ticket from Sec-WebSocket-Protocol or ?ticket=
+    let ticket = '';
+    const protoHeader = req.headers['sec-websocket-protocol'];
+    if (typeof protoHeader === 'string' && protoHeader.trim()) {
+      const parts = protoHeader.split(',').map((p) => p.trim());
+      const ticketProto = parts.find((p) => p.startsWith('agenthub-ticket.'));
+      if (ticketProto) {
+        ticket = ticketProto.slice('agenthub-ticket.'.length);
+      }
+    }
+    if (!ticket) {
+      ticket = parsedUrl.searchParams.get('ticket') ?? '';
+    }
+
+    const verified = auth.consumeWsTicket(ticket);
+    if (!verified) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req);
+    });
+  });
+
+  wss.on('connection', (ws) => {
     clients.add(ws);
     ws.on('close', () => clients.delete(ws));
   });
@@ -514,6 +650,13 @@ export async function createAgentHubServer(
     await new Promise<void>((resolve) => wss.close(() => resolve()));
     await new Promise<void>((resolve) => server.close(() => resolve()));
     db.close();
+    if (ephemeralTokenDir) {
+      try {
+        fs.rmSync(ephemeralTokenDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup error
+      }
+    }
   };
 
   return {
@@ -527,6 +670,9 @@ export async function createAgentHubServer(
     orchestrator,
     mcp,
     auth,
+    localAdminToken,
+    localTokenPath,
+    agentToken,
     broadcast,
     close,
   };

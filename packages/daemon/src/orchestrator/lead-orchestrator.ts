@@ -15,6 +15,8 @@ import { CodexPoolManager } from '../agents/codex-pool.js';
 import { AgentProcessRunner, LocalProcessRunner } from '../agents/process-runner.js';
 import { GitWorktreeManager } from '../git/worktree-manager.js';
 import { HybridQuotaEngine } from '../quota/quota-engine.js';
+import { clampHandoffLoops } from '../security/validation.js';
+import { validateWorkspaceRepoPath } from '../security/workspace-guard.js';
 
 export type WsBroadcaster = (event: WsEvent) => void;
 
@@ -77,6 +79,7 @@ export class LeadOrchestrator {
     private readonly runner: AgentProcessRunner = new LocalProcessRunner(),
     private readonly broadcast: WsBroadcaster = () => {},
     private readonly criticEvaluator: CriticEvaluator = defaultCriticEvaluator,
+    private readonly agentToken?: string,
   ) {}
 
   async listAgentsAndQuota(forceRefresh = false): Promise<{
@@ -100,14 +103,19 @@ export class LeadOrchestrator {
   }
 
   private resolveRepoPath(inputPath?: string): string {
-    if (inputPath && inputPath.trim()) return inputPath.trim();
     const settings = this.db.getSettings();
-    if (settings.activeRepoId) {
+    let candidate: string;
+    if (inputPath && inputPath.trim()) {
+      candidate = inputPath.trim();
+    } else if (settings.activeRepoId) {
       const repo = settings.repos.find((r) => r.id === settings.activeRepoId);
-      if (repo) return repo.path;
+      candidate = repo ? repo.path : settings.repos[0]?.path ?? process.cwd();
+    } else if (settings.repos.length > 0) {
+      candidate = settings.repos[0].path;
+    } else {
+      candidate = process.cwd();
     }
-    if (settings.repos.length > 0) return settings.repos[0].path;
-    return process.cwd();
+    return validateWorkspaceRepoPath(candidate, settings.allowedWorkspaceRoots);
   }
 
   private async resolveExecutor(target: string): Promise<{
@@ -147,7 +155,6 @@ export class LeadOrchestrator {
     const leadAgentId = input.requestedByAgentId || settings.leadAgentId;
     const executorTarget = input.executorTarget || settings.executorTarget;
     const criticAgentId = input.criticAgentId !== undefined ? input.criticAgentId : settings.criticAgentId;
-    const repoPath = this.resolveRepoPath(input.repoPath);
 
     // 1. Advisory mode strictly blocks dispatch_task
     if (mode === 'advisory') {
@@ -157,6 +164,8 @@ export class LeadOrchestrator {
           'Chế độ Chỉ Tư vấn (advisory) đang bật: dispatch_task bị chặn hoàn toàn (read-only). Hãy chuyển sang "Hỏi trước khi giao" hoặc "Tự lái có rào chắn" để thực thi.',
       };
     }
+
+    const repoPath = this.resolveRepoPath(input.repoPath);
 
     const nowIso = new Date().toISOString();
     const taskId = `task_${crypto.randomBytes(6).toString('hex')}`;
@@ -176,7 +185,7 @@ export class LeadOrchestrator {
         status: 'pending_approval',
         autonomyMode: mode,
         handoffLoop: 0,
-        maxHandoffLoops: settings.maxHandoffLoops,
+        maxHandoffLoops: clampHandoffLoops(settings.maxHandoffLoops),
         logs: [
           {
             timestamp: nowIso,
@@ -217,6 +226,8 @@ export class LeadOrchestrator {
         createdAt: nowIso,
         resolvedAt: null,
         resolvedBy: null,
+        resolvedScope: null,
+        resolvedDeviceId: null,
       };
       this.db.upsertApproval(approval);
       this.broadcast({ type: 'approval_created', approval });
@@ -298,7 +309,7 @@ export class LeadOrchestrator {
       status: 'running',
       autonomyMode: params.autonomyMode,
       handoffLoop: 1,
-      maxHandoffLoops: settings.maxHandoffLoops,
+      maxHandoffLoops: clampHandoffLoops(settings.maxHandoffLoops),
       logs: [
         ...(existing?.logs ?? []),
         {
@@ -351,6 +362,9 @@ export class LeadOrchestrator {
     ensureProfileHome(profile);
     const cwd = task.worktreePath ?? task.repoPath;
     const invocation = buildTaskInvocation(profile, prompt, cwd);
+    if (this.agentToken) {
+      invocation.env.AGENTHUB_AGENT_TOKEN = this.agentToken;
+    }
 
     return new Promise((resolve) => {
       let hit429 = false;
@@ -513,7 +527,13 @@ export class LeadOrchestrator {
   async resolveApproval(
     approvalId: string,
     decision: 'approved' | 'rejected',
-    resolvedBy = 'user',
+    audit:
+      | string
+      | {
+          resolvedBy?: string;
+          resolvedScope?: 'admin' | 'remote';
+          resolvedDeviceId?: string | null;
+        } = {},
   ): Promise<{ approval: ApprovalRequest; task?: TaskRecord }> {
     const approval = this.db.getApproval(approvalId);
     if (!approval) {
@@ -523,13 +543,32 @@ export class LeadOrchestrator {
       throw new Error(`Approval ${approvalId} is already ${approval.status}`);
     }
 
+    const resolvedBy =
+      typeof audit === 'string' ? audit : (audit.resolvedBy?.trim() || 'local-admin');
+    const resolvedScope: 'admin' | 'remote' =
+      typeof audit === 'string' ? 'admin' : (audit.resolvedScope ?? 'admin');
+    const resolvedDeviceId =
+      typeof audit === 'string' ? null : (audit.resolvedDeviceId ?? null);
+    const resolvedAt = new Date().toISOString();
+
     const updated: ApprovalRequest = {
       ...approval,
       status: decision,
-      resolvedAt: new Date().toISOString(),
+      resolvedAt,
       resolvedBy,
+      resolvedScope,
+      resolvedDeviceId,
     };
     this.db.upsertApproval(updated);
+    this.db.recordApprovalAudit({
+      id: `aud_${crypto.randomBytes(6).toString('hex')}`,
+      approvalId: updated.id,
+      decision,
+      resolvedBy,
+      resolvedScope,
+      resolvedDeviceId,
+      resolvedAt,
+    });
     this.broadcast({ type: 'approval_resolved', approval: updated });
 
     if (approval.kind === 'dispatch_task' && approval.taskId) {
@@ -630,6 +669,8 @@ export class LeadOrchestrator {
       createdAt: new Date().toISOString(),
       resolvedAt: null,
       resolvedBy: null,
+      resolvedScope: null,
+      resolvedDeviceId: null,
     };
     this.db.upsertApproval(approval);
     this.broadcast({ type: 'approval_created', approval });

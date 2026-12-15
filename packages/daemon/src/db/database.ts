@@ -14,6 +14,33 @@ import {
   createDefaultSettings,
 } from '@agenthub/shared';
 
+export interface ApprovalAuditEntry {
+  id: string;
+  approvalId: string;
+  decision: 'approved' | 'rejected';
+  resolvedBy: string;
+  resolvedScope: 'admin' | 'remote';
+  resolvedDeviceId: string | null;
+  resolvedAt: string;
+}
+
+export interface RefreshTokenRecord {
+  deviceId: string;
+  tokenHash: string;
+  createdAt: string;
+  expiresAt: string;
+  revoked: boolean;
+}
+
+export interface AuthLockoutRecord {
+  lockKey: string;
+  failures: number;
+  lockoutLevel: number;
+  lockedUntilMs: number;
+  windowStartMs: number;
+  updatedAt: string;
+}
+
 export class AgentHubDatabase {
   private db!: SqlJsDatabase;
   private filePath: string | null;
@@ -82,6 +109,17 @@ export class AgentHubDatabase {
         data_json TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS approval_audit_log (
+        id TEXT PRIMARY KEY,
+        approval_id TEXT NOT NULL,
+        decision TEXT NOT NULL,
+        resolved_by TEXT NOT NULL,
+        resolved_scope TEXT NOT NULL,
+        resolved_device_id TEXT,
+        resolved_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_approval_audit_approval_id ON approval_audit_log(approval_id);
+
       CREATE TABLE IF NOT EXISTS chat_messages (
         id TEXT PRIMARY KEY,
         created_at TEXT NOT NULL,
@@ -94,6 +132,24 @@ export class AgentHubDatabase {
         created_at TEXT NOT NULL,
         data_json TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS auth_lockouts (
+        lock_key TEXT PRIMARY KEY,
+        failures INTEGER NOT NULL DEFAULT 0,
+        lockout_level INTEGER NOT NULL DEFAULT 0,
+        locked_until_ms INTEGER NOT NULL DEFAULT 0,
+        window_start_ms INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS refresh_tokens (
+        device_id TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        revoked INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_refresh_token_hash ON refresh_tokens(token_hash);
     `);
   }
 
@@ -151,7 +207,17 @@ export class AgentHubDatabase {
   }
 
   getSettings(): HubSettings {
-    return this.getKv<HubSettings>('hub_settings') ?? createDefaultSettings();
+    const defaults = createDefaultSettings();
+    const stored = this.getKv<Partial<HubSettings>>('hub_settings');
+    if (!stored) return defaults;
+    return {
+      ...defaults,
+      ...stored,
+      codexPool: {
+        ...defaults.codexPool,
+        ...(stored.codexPool ?? {}),
+      },
+    };
   }
 
   saveSettings(settings: HubSettings): HubSettings {
@@ -282,6 +348,43 @@ export class AgentHubDatabase {
     return rows.map((r) => JSON.parse(String(r.data_json)) as ApprovalRequest);
   }
 
+  recordApprovalAudit(entry: ApprovalAuditEntry): ApprovalAuditEntry {
+    this.db.run(
+      'INSERT INTO approval_audit_log (id, approval_id, decision, resolved_by, resolved_scope, resolved_device_id, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [
+        entry.id,
+        entry.approvalId,
+        entry.decision,
+        entry.resolvedBy,
+        entry.resolvedScope,
+        entry.resolvedDeviceId,
+        entry.resolvedAt,
+      ],
+    );
+    this.persist();
+    return entry;
+  }
+
+  listApprovalAudits(approvalId?: string): ApprovalAuditEntry[] {
+    const rows = approvalId
+      ? this.queryAll(
+          'SELECT id, approval_id, decision, resolved_by, resolved_scope, resolved_device_id, resolved_at FROM approval_audit_log WHERE approval_id = ? ORDER BY resolved_at DESC',
+          [approvalId],
+        )
+      : this.queryAll(
+          'SELECT id, approval_id, decision, resolved_by, resolved_scope, resolved_device_id, resolved_at FROM approval_audit_log ORDER BY resolved_at DESC',
+        );
+    return rows.map((r) => ({
+      id: String(r.id),
+      approvalId: String(r.approval_id),
+      decision: String(r.decision) as 'approved' | 'rejected',
+      resolvedBy: String(r.resolved_by),
+      resolvedScope: String(r.resolved_scope) as 'admin' | 'remote',
+      resolvedDeviceId: r.resolved_device_id ? String(r.resolved_device_id) : null,
+      resolvedAt: String(r.resolved_at),
+    }));
+  }
+
   addChatMessage(msg: ChatMessage): ChatMessage {
     this.db.run(
       'INSERT OR REPLACE INTO chat_messages (id, created_at, data_json) VALUES (?, ?, ?)',
@@ -317,5 +420,79 @@ export class AgentHubDatabase {
   listPairedDevices(): PairedDevice[] {
     const rows = this.queryAll('SELECT data_json FROM paired_devices ORDER BY created_at DESC');
     return rows.map((r) => JSON.parse(String(r.data_json)) as PairedDevice);
+  }
+
+  getAuthLockout(lockKey: string): AuthLockoutRecord | null {
+    const rows = this.queryAll(
+      'SELECT lock_key, failures, lockout_level, locked_until_ms, window_start_ms, updated_at FROM auth_lockouts WHERE lock_key = ?',
+      [lockKey],
+    );
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    return {
+      lockKey: String(r.lock_key),
+      failures: Number(r.failures),
+      lockoutLevel: Number(r.lockout_level),
+      lockedUntilMs: Number(r.locked_until_ms),
+      windowStartMs: Number(r.window_start_ms),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  upsertAuthLockout(record: AuthLockoutRecord): AuthLockoutRecord {
+    this.db.run(
+      'INSERT OR REPLACE INTO auth_lockouts (lock_key, failures, lockout_level, locked_until_ms, window_start_ms, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+      [
+        record.lockKey,
+        record.failures,
+        record.lockoutLevel,
+        record.lockedUntilMs,
+        record.windowStartMs,
+        record.updatedAt,
+      ],
+    );
+    this.persist();
+    return record;
+  }
+
+  deleteAuthLockout(lockKey: string): void {
+    this.db.run('DELETE FROM auth_lockouts WHERE lock_key = ?', [lockKey]);
+    this.persist();
+  }
+
+  upsertRefreshToken(record: RefreshTokenRecord): RefreshTokenRecord {
+    this.db.run(
+      'INSERT OR REPLACE INTO refresh_tokens (device_id, token_hash, created_at, expires_at, revoked) VALUES (?, ?, ?, ?, ?)',
+      [
+        record.deviceId,
+        record.tokenHash,
+        record.createdAt,
+        record.expiresAt,
+        record.revoked ? 1 : 0,
+      ],
+    );
+    this.persist();
+    return record;
+  }
+
+  getRefreshTokenByHash(tokenHash: string): RefreshTokenRecord | null {
+    const rows = this.queryAll(
+      'SELECT device_id, token_hash, created_at, expires_at, revoked FROM refresh_tokens WHERE token_hash = ?',
+      [tokenHash],
+    );
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    return {
+      deviceId: String(r.device_id),
+      tokenHash: String(r.token_hash),
+      createdAt: String(r.created_at),
+      expiresAt: String(r.expires_at),
+      revoked: Number(r.revoked) === 1,
+    };
+  }
+
+  revokeRefreshTokensForDevice(deviceId: string): void {
+    this.db.run('UPDATE refresh_tokens SET revoked = 1 WHERE device_id = ?', [deviceId]);
+    this.persist();
   }
 }
