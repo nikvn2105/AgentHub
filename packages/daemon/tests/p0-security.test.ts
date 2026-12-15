@@ -484,7 +484,7 @@ describe('P0 Security Lockdown Integration Suite', () => {
     fs.mkdirSync(outsideDir, { recursive: true });
 
     const escapingSymlink = path.join(allowedRoot, 'escape-link');
-    fs.symlinkSync(outsideDir, escapingSymlink);
+    fs.symlinkSync(outsideDir, escapingSymlink, process.platform === 'win32' ? 'junction' : 'dir');
 
     const { ctx, baseUrl } = await startTestServer();
     activeServers.push(ctx);
