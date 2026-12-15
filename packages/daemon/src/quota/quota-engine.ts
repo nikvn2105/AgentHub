@@ -63,7 +63,7 @@ export class HybridQuotaEngine {
   ) {
     this.watcher = new QuotaRealtimeWatcher((snapshot) => {
       this.handleRealtimeSnapshot(snapshot);
-    });
+    }, this.db);
   }
 
   onQuotaUpdate(listener: (snapshot: QuotaSnapshot) => void): () => void {
