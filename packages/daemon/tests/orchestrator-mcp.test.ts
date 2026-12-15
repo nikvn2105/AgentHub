@@ -34,8 +34,9 @@ class MockProcessRunner implements AgentProcessRunner {
         this.inputs.push({ taskId, input });
         return true;
       },
-      kill: () => {
+      kill: async () => {
         this.killed.push(taskId);
+        return null;
       },
     };
   }
@@ -45,13 +46,9 @@ class MockProcessRunner implements AgentProcessRunner {
     return true;
   }
 
-  killTask(taskId: string): boolean {
+  async killTask(taskId: string): Promise<number | null> {
     this.killed.push(taskId);
-    return true;
-  }
-
-  killAll(): string[] {
-    return [];
+    return null;
   }
 
   hasRunning(): boolean {

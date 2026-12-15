@@ -212,4 +212,4 @@ export type WsEvent =
   | { type: 'chat_message'; message: ChatMessage }
   | { type: 'settings_updated'; settings: HubSettings }
   | { type: 'profiles_updated'; profiles: AgentProfile[] }
-  | { type: 'kill_switch'; triggeredAt: string; killedTaskIds: string[] };
+  | { type: 'kill_switch'; triggeredAt: string; killedTaskIds: string[]; killedPids?: number[] };

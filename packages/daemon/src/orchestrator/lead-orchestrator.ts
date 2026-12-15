@@ -69,6 +69,7 @@ async function defaultCriticEvaluator(
 }
 
 export class LeadOrchestrator {
+  private activeTasks = new Map<string, Promise<void>>();
   private killedTaskIds = new Set<string>();
 
   constructor(
@@ -333,7 +334,10 @@ export class LeadOrchestrator {
     this.broadcast({ type: 'task_updated', task });
 
     // Launch execution loop asynchronously
-    void this.runExecutorAndCriticLoop(task, resolved.profile, baseCommit);
+    const execution = this.runExecutorAndCriticLoop(task, resolved.profile, baseCommit);
+    this.activeTasks.set(task.id, execution);
+    const removeTask = () => this.activeTasks.delete(task.id);
+    void execution.then(removeTask, removeTask);
 
     return {
       status: 'dispatched',
@@ -368,6 +372,7 @@ export class LeadOrchestrator {
 
     return new Promise((resolve) => {
       let hit429 = false;
+      let processError = false;
       this.runner.spawnTask(task.id, invocation, {
         onStdout: (line) => {
           this.appendLog(task, 'stdout', line);
@@ -390,10 +395,10 @@ export class LeadOrchestrator {
         },
         onError: (err) => {
           this.appendLog(task, 'stderr', `Process error: ${err.message}`);
-          resolve({ exitCode: 1, hit429 });
+          processError = true;
         },
         onExit: (code) => {
-          resolve({ exitCode: code, hit429 });
+          resolve({ exitCode: processError ? 1 : code, hit429 });
         },
       });
     });
@@ -498,6 +503,9 @@ export class LeadOrchestrator {
         finalStatus = exitCode === 0 ? 'completed' : 'failed';
         break;
       }
+    } catch (error) {
+      finalStatus = 'failed';
+      this.appendLog(task, 'stderr', error instanceof Error ? error.message : String(error));
     } finally {
       // Layer 3: Post-check & Delta
       if (task.quotaBefore) {
@@ -515,6 +523,10 @@ export class LeadOrchestrator {
         }
       }
 
+      if (this.killedTaskIds.has(task.id)) {
+        finalStatus = 'killed';
+        this.appendLog(task, 'system', 'Kill Switch: Đã dừng task.');
+      }
       task.status = finalStatus;
       task.completedAt = new Date().toISOString();
       task.updatedAt = task.completedAt;
@@ -627,7 +639,7 @@ export class LeadOrchestrator {
       this.appendLog(task, 'stdin', input);
       return { sent: true, message: `Đã gửi lệnh vào tiến trình ${taskId}.` };
     }
-    return { sent: false, message: `Task ${taskId} không còn tiến trình đang chạy.` };
+    return { sent: false, message: `Task ${taskId} hiện không nhận dữ liệu qua stdin.` };
   }
 
   async askCritic(taskId: string, criticAgentId?: string): Promise<CriticReview> {
@@ -677,32 +689,40 @@ export class LeadOrchestrator {
     return approval;
   }
 
-  killTask(taskId: string): boolean {
+  async killTask(taskId: string): Promise<{ killed: boolean; pid: number | null }> {
+    const execution = this.activeTasks.get(taskId);
+    if (!execution) return { killed: false, pid: null };
     this.killedTaskIds.add(taskId);
-    const killed = this.runner.killTask(taskId);
-    const task = this.db.getTask(taskId);
-    if (task && !['completed', 'failed', 'rejected'].includes(task.status)) {
-      task.status = 'killed';
-      task.completedAt = new Date().toISOString();
-      task.updatedAt = task.completedAt;
-      this.appendLog(task, 'system', 'Kill Switch: Đã dừng khẩn cấp tiến trình.');
-      this.db.upsertTask(task);
-      this.broadcast({ type: 'task_updated', task });
-    }
-    return killed;
+    const pid = await this.runner.killTask(taskId);
+    await execution;
+    return { killed: true, pid };
   }
 
-  triggerKillSwitch(): string[] {
-    const killedIds = this.runner.killAll();
-    for (const id of killedIds) {
-      this.killTask(id);
-    }
+  async triggerKillSwitch(): Promise<{
+    killedTaskIds: string[];
+    killedPids: number[];
+    failedTaskIds: string[];
+  }> {
+    const taskIds = [...this.activeTasks.keys()];
+    const results = await Promise.allSettled(taskIds.map((id) => this.killTask(id)));
+    const killedTaskIds: string[] = [];
+    const killedPids: number[] = [];
+    const failedTaskIds: string[] = [];
+    results.forEach((result, index) => {
+      if (result.status === 'rejected') {
+        failedTaskIds.push(taskIds[index]);
+      } else if (result.value.killed) {
+        killedTaskIds.push(taskIds[index]);
+        if (result.value.pid !== null) killedPids.push(result.value.pid);
+      }
+    });
     this.broadcast({
       type: 'kill_switch',
       triggeredAt: new Date().toISOString(),
-      killedTaskIds: killedIds,
+      killedTaskIds,
+      killedPids,
     });
-    return killedIds;
+    return { killedTaskIds, killedPids, failedTaskIds };
   }
 
   async handleLeadChat(userMessage: string): Promise<{

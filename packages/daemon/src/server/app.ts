@@ -430,9 +430,13 @@ export async function createAgentHubServer(
     res.json(result);
   });
 
-  app.post('/api/tasks/:id/kill', (req, res) => {
-    const killed = orchestrator.killTask(req.params.id);
-    res.json({ ok: true, killed });
+  app.post('/api/tasks/:id/kill', async (req, res) => {
+    try {
+      const result = await orchestrator.killTask(req.params.id);
+      res.json({ ok: true, ...result });
+    } catch {
+      res.status(500).json({ ok: false, error: 'Không thể xác nhận cây tiến trình đã dừng.' });
+    }
   });
 
   app.post('/api/tasks/:id/critic', async (req, res) => {
@@ -447,9 +451,13 @@ export async function createAgentHubServer(
     }
   });
 
-  app.post('/api/kill-switch', (_req, res) => {
-    const killedTaskIds = orchestrator.triggerKillSwitch();
-    res.json({ ok: true, killedTaskIds });
+  app.post('/api/kill-switch', async (_req, res) => {
+    const result = await orchestrator.triggerKillSwitch();
+    res.status(result.failedTaskIds.length ? 500 : 200).json({
+      ok: result.failedTaskIds.length === 0,
+      ...result,
+      ...(result.failedTaskIds.length ? { error: 'Không thể xác nhận mọi cây tiến trình đã dừng.' } : {}),
+    });
   });
 
   // Approvals
@@ -645,7 +653,7 @@ export async function createAgentHubServer(
 
   const close = async (): Promise<void> => {
     quota.stopWatcher();
-    runner.killAll();
+    await orchestrator.triggerKillSwitch();
     for (const ws of clients) {
       ws.close();
     }

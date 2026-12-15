@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnExecutable } from './executable.js';
+import { terminateProcessTree } from './process-tree.js';
 import { CommandInvocation } from './adapters.js';
 
 export interface ProcessCallbacks {
@@ -15,7 +16,7 @@ export interface ProcessCallbacks {
 export interface RunningProcessHandle {
   taskId: string;
   writeInput: (input: string) => boolean;
-  kill: () => void;
+  kill: () => Promise<number | null>;
 }
 
 export interface AgentProcessRunner {
@@ -25,19 +26,26 @@ export interface AgentProcessRunner {
     callbacks: ProcessCallbacks,
   ): RunningProcessHandle;
   sendInput(taskId: string, input: string): boolean;
-  killTask(taskId: string): boolean;
-  killAll(): string[];
+  killTask(taskId: string): Promise<number | null>;
   hasRunning(taskId: string): boolean;
 }
 
+interface ActiveProcess {
+  child: ChildProcess;
+  closed: Promise<void>;
+  exitSeen: boolean;
+  stopping?: Promise<number | null>;
+}
+
 export class LocalProcessRunner implements AgentProcessRunner {
-  private processes = new Map<string, ChildProcess>();
+  private processes = new Map<string, ActiveProcess>();
 
   spawnTask(
     taskId: string,
     invocation: CommandInvocation,
     callbacks: ProcessCallbacks,
   ): RunningProcessHandle {
+    if (this.processes.has(taskId)) throw new Error(`Task ${taskId} đã có tiến trình đang chạy.`);
     let promptDir: string | undefined;
     const cleanupPrompt = () => {
       if (!promptDir) return;
@@ -62,6 +70,7 @@ export class LocalProcessRunner implements AgentProcessRunner {
         env: invocation.env,
         stdio: [invocation.stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
         windowsHide: true,
+        detached: process.platform !== 'win32',
       });
     } catch (error) {
       cleanupPrompt();
@@ -70,7 +79,12 @@ export class LocalProcessRunner implements AgentProcessRunner {
     child.stdin?.on('error', callbacks.onError);
     child.stdin?.end(invocation.stdin, 'utf8');
 
-    this.processes.set(taskId, child);
+    let markClosed!: () => void;
+    const closed = new Promise<void>((resolve) => { markClosed = resolve; });
+    const active: ActiveProcess = { child, closed, exitSeen: false };
+    this.processes.set(taskId, active);
+
+    child.once('exit', () => { active.exitSeen = true; });
 
     let stdoutBuf = '';
     child.stdout?.on('data', (chunk: Buffer) => {
@@ -92,62 +106,71 @@ export class LocalProcessRunner implements AgentProcessRunner {
       }
     });
 
-    child.on('error', (err) => {
-      this.processes.delete(taskId);
-      callbacks.onError(err);
-    });
-
-    child.on('close', (code, signal) => {
-      cleanupPrompt();
-      if (stdoutBuf.length > 0) callbacks.onStdout(stdoutBuf);
-      if (stderrBuf.length > 0) callbacks.onStderr(stderrBuf);
-      this.processes.delete(taskId);
-      callbacks.onExit(code, signal);
+    child.on('error', callbacks.onError);
+    child.once('close', (code, signal) => {
+      active.exitSeen = true;
+      markClosed();
+      const finish = () => {
+        cleanupPrompt();
+        if (stdoutBuf.length > 0) callbacks.onStdout(stdoutBuf);
+        if (stderrBuf.length > 0) callbacks.onStderr(stderrBuf);
+        this.processes.delete(taskId);
+        callbacks.onExit(code, signal);
+      };
+      if (active.stopping) {
+        void active.stopping.then(finish, finish);
+      } else {
+        finish();
+      }
     });
 
     return {
       taskId,
       writeInput: (input: string) => this.sendInput(taskId, input),
-      kill: () => {
-        this.killTask(taskId);
-      },
+      kill: () => this.killTask(taskId),
     };
   }
 
   sendInput(taskId: string, input: string): boolean {
-    const child = this.processes.get(taskId);
-    if (!child || !child.stdin || child.stdin.writableEnded || child.killed) return false;
-    child.stdin.write(input);
+    const stdin = this.processes.get(taskId)?.child.stdin;
+    if (!stdin?.writable || stdin.writableEnded) return false;
+    stdin.write(input);
     return true;
   }
 
-  killTask(taskId: string): boolean {
-    const child = this.processes.get(taskId);
-    if (!child) return false;
+  async killTask(taskId: string): Promise<number | null> {
+    const active = this.processes.get(taskId);
+    if (!active) return null;
+    if (active.stopping) return active.stopping;
+    const pid = active.child.pid;
+    if (!pid || (process.platform === 'win32' && active.exitSeen)) {
+      await this.waitForClose(active);
+      return null;
+    }
+    active.stopping = this.stop(active, pid);
+    return active.stopping;
+  }
+
+  private async stop(active: ActiveProcess, pid: number): Promise<number> {
+    await terminateProcessTree(pid);
+    await this.waitForClose(active);
+    return pid;
+  }
+
+  private async waitForClose(active: ActiveProcess): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      child.kill('SIGTERM');
-      setTimeout(() => {
-        if (!child.killed) {
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            // ignore
-          }
-        }
-      }, 1500).unref?.();
-    } catch {
-      // ignore
+      await Promise.race([
+        active.closed,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`Chưa nhận được sự kiện close cho PID ${active.child.pid}.`));
+          }, 5000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
     }
-    this.processes.delete(taskId);
-    return true;
-  }
-
-  killAll(): string[] {
-    const ids = Array.from(this.processes.keys());
-    for (const id of ids) {
-      this.killTask(id);
-    }
-    return ids;
   }
 
   hasRunning(taskId: string): boolean {
