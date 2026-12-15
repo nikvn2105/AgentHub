@@ -90,26 +90,99 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   const codexProfiles = profiles.filter((p) => p.poolGroup === 'codex-pool');
   const otherProfiles = profiles.filter((p) => p.poolGroup !== 'codex-pool');
 
+  const formatSourceLabel = (source: QuotaSnapshot['source']) => {
+    switch (source) {
+      case 'rollout_file':
+        return 'Rollout';
+      case 'live_stream':
+        return 'Stream';
+      case 'probe':
+        return 'Probe';
+      default:
+        return 'Chưa có';
+    }
+  };
+
+  const formatAgeShort = (iso?: string) => {
+    if (!iso) return '';
+    const diffMs = Date.now() - Date.parse(iso);
+    if (!Number.isFinite(diffMs) || diffMs < 60_000) return 'vừa xong';
+    const mins = Math.round(diffMs / 60_000);
+    if (mins < 60) return `${mins}p trước`;
+    return `${Math.round(mins / 60)}g trước`;
+  };
+
+  const formatReset = (iso: string | null, includeDate: boolean) => {
+    if (!iso) return null;
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return null;
+    return includeDate
+      ? d.toLocaleString('vi-VN', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+      : d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+  };
+
+  const renderWindowRow = (
+    label: string,
+    usedPct: number | null,
+    resetsAt: string | null,
+    includeDate: boolean,
+    threshold: number,
+  ) => {
+    if (usedPct === null) return null;
+    const rem = Math.max(0, 100 - usedPct);
+    const barColor =
+      usedPct >= threshold
+        ? 'bg-rose-500'
+        : usedPct >= 70
+          ? 'bg-amber-400'
+          : 'bg-emerald-400';
+    const resetText = formatReset(resetsAt, includeDate);
+    return (
+      <div className="space-y-0.5">
+        <div className="flex items-center justify-between text-[10px] text-slate-300">
+          <span>
+            {label}: còn <strong className="font-mono">{rem.toFixed(0)}%</strong>
+          </span>
+          {resetText && (
+            <span className="flex items-center gap-0.5 text-slate-400">
+              <Clock className="w-2.5 h-2.5" />
+              {resetText}
+            </span>
+          )}
+        </div>
+        <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+          <div
+            className={`h-full transition-all duration-300 ${barColor}`}
+            style={{ width: `${Math.min(100, Math.max(2, usedPct))}%` }}
+          />
+        </div>
+      </div>
+    );
+  };
+
   const renderQuotaBar = (profile: AgentProfile) => {
     const snap = snapshots[profile.id];
-    const used = snap?.primaryUsedPct ?? 0;
     const inCooldown = Boolean(
       profile.cooldownUntil && Date.parse(profile.cooldownUntil) > Date.now(),
     );
-    const barColor = inCooldown
-      ? 'bg-rose-500'
-      : used >= settings.codexPool.quotaThresholdPct
-        ? 'bg-rose-500'
-        : used >= 70
-          ? 'bg-amber-400'
-          : 'bg-emerald-400';
+    const isUnknown =
+      !snap ||
+      snap.status === 'unknown' ||
+      snap.status === 'error' ||
+      snap.confidence === 'none' ||
+      (snap.primaryUsedPct === null && snap.secondaryUsedPct === null);
+    const threshold = settings.codexPool.quotaThresholdPct;
 
     return (
       <div
         key={profile.id}
-        className="rounded-lg bg-hub-card/70 border border-hub-border/70 p-2.5 space-y-1.5"
+        className={`rounded-lg border p-2.5 space-y-1.5 ${
+          isUnknown
+            ? 'bg-hub-card/40 border-dashed border-slate-700/80'
+            : 'bg-hub-card/70 border-hub-border/70'
+        }`}
       >
-        <div className="flex items-center justify-between text-xs">
+        <div className="flex items-center justify-between text-xs gap-1">
           <div className="flex items-center gap-1.5 min-w-0">
             <span
               className={`h-2 w-2 rounded-full shrink-0 ${
@@ -117,30 +190,46 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                   ? 'bg-slate-600'
                   : inCooldown
                     ? 'bg-rose-500'
-                    : 'bg-emerald-400'
+                    : isUnknown
+                      ? 'bg-slate-400'
+                      : snap.confidence === 'low'
+                        ? 'bg-amber-400'
+                        : 'bg-emerald-400'
               }`}
             />
             <span className="font-medium text-slate-200 truncate">{profile.name}</span>
           </div>
-          <span className="text-[11px] font-mono text-slate-300">
-            {inCooldown ? 'Cooldown' : `${used.toFixed(0)}%`}
+          <span
+            className={`text-[10px] font-mono shrink-0 ${
+              inCooldown
+                ? 'text-rose-400'
+                : isUnknown
+                  ? 'text-slate-400 italic'
+                  : 'text-slate-300'
+            }`}
+          >
+            {inCooldown ? 'Cooldown' : isUnknown ? 'Chưa đo được' : formatSourceLabel(snap.source)}
           </span>
         </div>
-        <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
-          <div
-            className={`h-full transition-all duration-300 ${barColor}`}
-            style={{ width: `${Math.min(100, Math.max(2, used))}%` }}
-          />
-        </div>
+
+        {isUnknown ? (
+          <div className="h-1.5 w-full rounded-full bg-slate-800/80 border border-dashed border-slate-600/60" />
+        ) : (
+          <div className="space-y-1.5">
+            {renderWindowRow('5h', snap.primaryUsedPct, snap.primary?.resetsAt ?? snap.resetsAt, false, threshold)}
+            {renderWindowRow('Tuần', snap.secondaryUsedPct, snap.secondary?.resetsAt ?? null, true, threshold)}
+          </div>
+        )}
+
         <div className="flex items-center justify-between text-[10px] text-slate-400">
-          <span>{snap ? `Còn ${(100 - used).toFixed(0)}%` : 'Chưa probe'}</span>
-          {snap?.resetsAt && (
-            <span className="flex items-center gap-0.5">
-              <Clock className="w-2.5 h-2.5" />
-              {new Date(snap.resetsAt).toLocaleTimeString('vi-VN', {
-                hour: '2-digit',
-                minute: '2-digit',
-              })}
+          <span>
+            {isUnknown
+              ? 'Không chặn task (unknown)'
+              : `${formatAgeShort(snap.observedAt || snap.capturedAt)}${snap.confidence === 'low' ? ' • cũ' : ''}`}
+          </span>
+          {inCooldown && profile.cooldownUntil && (
+            <span className="text-rose-400">
+              Reset {formatReset(profile.cooldownUntil, true)}
             </span>
           )}
         </div>

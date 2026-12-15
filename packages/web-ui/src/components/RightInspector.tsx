@@ -308,19 +308,25 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               <div className="rounded-xl bg-hub-card border border-hub-border p-2.5">
                 <div className="text-[10px] text-slate-400">Trước (Layer 1)</div>
                 <div className="text-base font-bold text-slate-100">
-                  {task.quotaBefore ? `${task.quotaBefore.primaryUsedPct}%` : '—'}
+                  {task.quotaBefore?.primaryUsedPct != null
+                    ? `${task.quotaBefore.primaryUsedPct}%`
+                    : 'Chưa đo được'}
                 </div>
               </div>
               <div className="rounded-xl bg-hub-card border border-hub-border p-2.5">
                 <div className="text-[10px] text-slate-400">Trực tiếp (Layer 2)</div>
                 <div className="text-base font-bold text-blue-300">
-                  {task.quotaLive ? `${task.quotaLive.primaryUsedPct}%` : '—'}
+                  {task.quotaLive?.primaryUsedPct != null
+                    ? `${task.quotaLive.primaryUsedPct}%`
+                    : 'Chưa đo được'}
                 </div>
               </div>
               <div className="rounded-xl bg-hub-card border border-hub-border p-2.5">
                 <div className="text-[10px] text-slate-400">Sau (Layer 3)</div>
                 <div className="text-base font-bold text-emerald-300">
-                  {task.quotaAfter ? `${task.quotaAfter.primaryUsedPct}%` : '—'}
+                  {task.quotaAfter?.primaryUsedPct != null
+                    ? `${task.quotaAfter.primaryUsedPct}%`
+                    : 'Chưa đo được'}
                 </div>
               </div>
             </div>
@@ -333,7 +339,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 <div className="flex justify-between">
                   <span className="text-slate-400">Quota tiêu thụ:</span>
                   <span className="font-mono text-slate-100">
-                    +{task.quotaDelta.deltaUsedPct}%
+                    {task.quotaDelta.deltaUsedPct != null
+                      ? `+${task.quotaDelta.deltaUsedPct}%`
+                      : '—'}
                   </span>
                 </div>
                 <div className="flex justify-between">
