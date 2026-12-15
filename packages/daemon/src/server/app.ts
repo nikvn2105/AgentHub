@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import express, { NextFunction, Request, Response } from 'express';
-import cors from 'cors';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AgentProfile, HubSettings, WsEvent } from '@agenthub/shared';
 import { AgentHubDatabase } from '../db/database.js';
@@ -13,6 +12,7 @@ import { HybridQuotaEngine, ProbeCommandExecutor } from '../quota/quota-engine.j
 import { CriticEvaluator, LeadOrchestrator } from '../orchestrator/lead-orchestrator.js';
 import { JsonRpcRequest, LocalMcpServer } from '../orchestrator/mcp-server.js';
 import { RemoteAuthManager } from '../security/remote-auth.js';
+import { createHostAndOriginMiddleware } from '../security/http-security.js';
 
 export interface CreateDaemonAppOptions {
   dbPath?: string | null;
@@ -104,7 +104,7 @@ export async function createAgentHubServer(
   const mcp = new LocalMcpServer(orchestrator);
 
   const app = express();
-  app.use(cors());
+  app.use(createHostAndOriginMiddleware(() => db.getSettings()));
   app.use(express.json({ limit: '5mb' }));
 
   const forceRemoteAuth = Boolean(options.forceRemoteAuth);
