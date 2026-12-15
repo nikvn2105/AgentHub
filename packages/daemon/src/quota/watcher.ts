@@ -242,7 +242,7 @@ export class QuotaRealtimeWatcher {
     for (const line of completeText.split(/\r?\n/)) {
       if (!line.trim()) continue;
       const current = this.latestSnapshots.get(agentId) ?? null;
-      const parsed = parseStreamOrJsonlLine(agentId, line, current, 'watcher_jsonl');
+      const parsed = parseStreamOrJsonlLine(agentId, line, current, 'rollout_file');
       if (parsed) {
         this.latestSnapshots.set(agentId, parsed);
         this.onUpdate(parsed);
@@ -254,7 +254,7 @@ export class QuotaRealtimeWatcher {
 
   ingestLiveStreamLine(agentId: string, line: string): QuotaSnapshot | null {
     const current = this.latestSnapshots.get(agentId) ?? null;
-    const parsed = parseStreamOrJsonlLine(agentId, line, current, 'watcher_stream');
+    const parsed = parseStreamOrJsonlLine(agentId, line, current, 'live_stream');
     if (parsed) {
       this.latestSnapshots.set(agentId, parsed);
       this.onUpdate(parsed);

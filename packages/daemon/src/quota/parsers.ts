@@ -1,5 +1,6 @@
 import {
   AgentProvider,
+  QuotaConfidence,
   QuotaDelta,
   QuotaSnapshot,
   QuotaSource,
@@ -7,6 +8,8 @@ import {
   QuotaWindow,
   TokenUsage,
 } from '@agenthub/shared';
+
+export const DEFAULT_STALE_SNAPSHOT_MINUTES = 30;
 
 function emptyUsage(): TokenUsage {
   return {
@@ -22,329 +25,565 @@ function clampPct(n: number): number {
   return Math.max(0, Math.min(100, Math.round(n * 100) / 100));
 }
 
-export function parseRelativeReset(text: string, now = new Date()): string | null {
-  const isoMatch = text.match(/(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))/i);
-  if (isoMatch) {
-    const parsed = Date.parse(isoMatch[1]);
-    if (!Number.isNaN(parsed)) return new Date(parsed).toISOString();
+function parseResetTimestamp(value: unknown): string | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    // Unix epoch seconds vs milliseconds
+    const ms = value > 1e12 ? value : value * 1000;
+    return new Date(ms).toISOString();
   }
-
-  const relMatch = text.match(/resets?\s+(?:in\s+)?(?:(\d+)\s*d(?:ays?)?)?\s*(?:(\d+)\s*h(?:ours?|rs?)?)?\s*(?:(\d+)\s*m(?:in(?:utes?|s)?)?)?/i);
-  if (relMatch && (relMatch[1] || relMatch[2] || relMatch[3])) {
-    const days = Number(relMatch[1] || 0);
-    const hours = Number(relMatch[2] || 0);
-    const minutes = Number(relMatch[3] || 0);
-    const ms = ((days * 24 + hours) * 60 + minutes) * 60_000;
-    if (ms > 0) {
-      return new Date(now.getTime() + ms).toISOString();
-    }
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Date.parse(value.trim());
+    if (!Number.isNaN(parsed)) return new Date(parsed).toISOString();
   }
   return null;
 }
 
-function detectRateLimit(raw: string): boolean {
-  return /\b429\b|rate[\s_-]?limit|too many requests|quota exceeded|limit reached/i.test(raw);
+function parseWindowObj(
+  raw: unknown,
+  defaultLabel: string,
+): QuotaWindow | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const usedVal = obj.used_percent ?? obj.usedPct ?? obj.used_pct;
+  if (typeof usedVal !== 'number' || !Number.isFinite(usedVal)) return null;
+  const usedPct = clampPct(usedVal);
+  const windowMinutes =
+    typeof obj.window_minutes === 'number' && Number.isFinite(obj.window_minutes)
+      ? Math.trunc(obj.window_minutes)
+      : typeof obj.windowMinutes === 'number' && Number.isFinite(obj.windowMinutes)
+        ? Math.trunc(obj.windowMinutes)
+        : null;
+  const resetsAt = parseResetTimestamp(obj.resets_at ?? obj.resetsAt);
+  const label =
+    windowMinutes === 300
+      ? '5h'
+      : windowMinutes === 10080
+        ? '7d'
+        : defaultLabel;
+  return {
+    label,
+    usedPct,
+    remainingPct: clampPct(100 - usedPct),
+    windowMinutes,
+    resetsAt,
+  };
 }
 
-export function parseCodexUsageOutput(
+export function createUnknownSnapshot(
   agentId: string,
-  raw: string,
-  source: QuotaSource = 'pre_check',
+  source: QuotaSource = 'none',
   now = new Date(),
 ): QuotaSnapshot {
-  const capturedAt = now.toISOString();
-  const trimmed = raw.trim();
+  const ts = now.toISOString();
+  return {
+    agentId,
+    source,
+    confidence: 'none',
+    observedAt: ts,
+    capturedAt: ts,
+    windows: [],
+    primary: null,
+    secondary: null,
+    primaryUsedPct: null,
+    primaryRemainingPct: null,
+    secondaryUsedPct: null,
+    secondaryRemainingPct: null,
+    resetsAt: null,
+    tokenUsage: emptyUsage(),
+    status: 'unknown',
+  };
+}
 
-  // JSON support if CLI emits JSON
-  if (trimmed.startsWith('{')) {
-    try {
-      const obj = JSON.parse(trimmed) as Record<string, unknown>;
-      const usedPct = clampPct(
-        Number(obj.used_pct ?? obj.usedPct ?? obj.primary_used_pct ?? (100 - Number(obj.remaining_pct ?? 100))),
-      );
-      const remainingPct = clampPct(100 - usedPct);
-      const resetsAt = typeof obj.resets_at === 'string'
-        ? obj.resets_at
-        : typeof obj.resetsAt === 'string'
-          ? obj.resetsAt
-          : null;
-      const windows: QuotaWindow[] = [
-        { label: String(obj.window ?? '5h'), usedPct, remainingPct, resetsAt },
-      ];
-      return {
-        agentId,
-        source,
-        capturedAt,
-        windows,
-        primaryUsedPct: usedPct,
-        primaryRemainingPct: remainingPct,
-        resetsAt,
-        tokenUsage: {
-          inputTokens: Number(obj.input_tokens ?? 0),
-          cacheReadInputTokens: Number(obj.cache_read_input_tokens ?? 0),
-          outputTokens: Number(obj.output_tokens ?? 0),
-          totalCostUsd: Number(obj.total_cost_usd ?? 0),
-        },
-        rawOutput: raw,
-        status: detectRateLimit(raw) || usedPct >= 100 ? 'rate_limited' : 'ok',
-      };
-    } catch {
-      // Fall through to text parser
+export function evaluateSnapshotConfidence(
+  snapshot: QuotaSnapshot | null,
+  now = new Date(),
+  staleMinutes = DEFAULT_STALE_SNAPSHOT_MINUTES,
+): QuotaConfidence {
+  if (!snapshot) return 'none';
+  if (snapshot.status === 'unknown' || snapshot.status === 'error') return 'none';
+  if (snapshot.primaryRemainingPct === null && snapshot.secondaryRemainingPct === null) {
+    return 'none';
+  }
+  if (snapshot.source === 'none' || snapshot.confidence === 'none') return 'none';
+
+  const observedMs = Date.parse(snapshot.observedAt || snapshot.capturedAt);
+  if (Number.isNaN(observedMs)) return 'low';
+  if (now.getTime() - observedMs > staleMinutes * 60_000) return 'low';
+
+  // If an observed window has already passed its resetsAt, data is stale/low-confidence
+  const windows = [snapshot.primary, snapshot.secondary].filter(
+    (w): w is QuotaWindow => w !== null,
+  );
+  for (const w of windows) {
+    if (w.resetsAt) {
+      const resetMs = Date.parse(w.resetsAt);
+      if (!Number.isNaN(resetMs) && resetMs <= now.getTime()) {
+        return 'low';
+      }
     }
   }
+  return snapshot.confidence === 'low' ? 'low' : 'high';
+}
 
+function buildSnapshotFromWindows(
+  agentId: string,
+  source: QuotaSource,
+  observedAt: string,
+  primary: QuotaWindow | null,
+  secondary: QuotaWindow | null,
+  tokenUsage: TokenUsage,
+  status: QuotaStatus,
+  rawOutput?: string,
+): QuotaSnapshot {
   const windows: QuotaWindow[] = [];
-  const lines = raw.split(/\r?\n/);
+  if (primary) windows.push(primary);
+  if (secondary) windows.push(secondary);
 
-  for (const line of lines) {
-    // e.g. "5h limit: 35% used (65% left) resets in 2h 15m" or "Weekly limit: 42% used"
-    const usedMatch = line.match(/([A-Za-z0-9\s_-]{2,24})[:\-]\s*(\d+(?:\.\d+)?)\s*%\s*(?:used|consumed)/i);
-    const remMatch = line.match(/([A-Za-z0-9\s_-]{2,24})[:\-]\s*(\d+(?:\.\d+)?)\s*%\s*(?:remaining|left)/i);
+  const primaryUsedPct = primary ? primary.usedPct : null;
+  const primaryRemainingPct = primary ? primary.remainingPct : null;
+  const secondaryUsedPct = secondary ? secondary.usedPct : null;
+  const secondaryRemainingPct = secondary ? secondary.remainingPct : null;
 
-    if (usedMatch) {
-      const label = usedMatch[1].trim();
-      const usedPct = clampPct(Number(usedMatch[2]));
-      const resetsAt = parseRelativeReset(line, now);
-      windows.push({
-        label,
-        usedPct,
-        remainingPct: clampPct(100 - usedPct),
-        resetsAt,
-      });
-    } else if (remMatch) {
-      const label = remMatch[1].trim();
-      const remainingPct = clampPct(Number(remMatch[2]));
-      const resetsAt = parseRelativeReset(line, now);
-      windows.push({
-        label,
-        usedPct: clampPct(100 - remainingPct),
-        remainingPct,
-        resetsAt,
-      });
-    }
-  }
-
-  const globalReset = parseRelativeReset(raw, now);
-  if (windows.length === 0) {
-    const anyPct = raw.match(/(\d+(?:\.\d+)?)\s*%\s*(used|remaining|left)?/i);
-    if (anyPct) {
-      const val = clampPct(Number(anyPct[1]));
-      const isRemaining = /remaining|left/i.test(anyPct[2] || '');
-      const usedPct = isRemaining ? clampPct(100 - val) : val;
-      windows.push({
-        label: 'primary',
-        usedPct,
-        remainingPct: clampPct(100 - usedPct),
-        resetsAt: globalReset,
-      });
-    }
-  }
-
-  const primary = windows[0];
-  const primaryUsedPct = primary ? primary.usedPct : 0;
-  const primaryRemainingPct = primary ? primary.remainingPct : 100;
-  const resetsAt = primary?.resetsAt ?? globalReset;
-  const status: QuotaStatus = detectRateLimit(raw)
+  const isExhausted =
+    (primaryUsedPct !== null && primaryUsedPct >= 100) ||
+    (secondaryUsedPct !== null && secondaryUsedPct >= 100);
+  const finalStatus: QuotaStatus = isExhausted
     ? 'rate_limited'
-    : windows.length > 0
-      ? 'ok'
-      : 'unknown';
+    : status === 'rate_limited'
+      ? 'rate_limited'
+      : windows.length > 0
+        ? 'ok'
+        : status;
+
+  const resetsAt =
+    (primary && primary.usedPct >= 100 ? primary.resetsAt : null) ??
+    (secondary && secondary.usedPct >= 100 ? secondary.resetsAt : null) ??
+    primary?.resetsAt ??
+    secondary?.resetsAt ??
+    null;
 
   return {
     agentId,
     source,
-    capturedAt,
+    confidence: windows.length > 0 || finalStatus === 'rate_limited' ? 'high' : 'none',
+    observedAt,
+    capturedAt: observedAt,
     windows,
+    primary,
+    secondary,
     primaryUsedPct,
     primaryRemainingPct,
+    secondaryUsedPct,
+    secondaryRemainingPct,
     resetsAt,
-    tokenUsage: emptyUsage(),
-    rawOutput: raw,
-    status,
+    tokenUsage,
+    rawOutput,
+    status: finalStatus,
   };
 }
 
-export function parseAgyStatusOutput(
-  agentId: string,
-  raw: string,
-  source: QuotaSource = 'pre_check',
-  now = new Date(),
-): QuotaSnapshot {
-  const base = parseCodexUsageOutput(agentId, raw, source, now);
-  const costMatch = raw.match(/\$\s*(\d+(?:\.\d+)?)/);
-  if (costMatch) {
-    base.tokenUsage.totalCostUsd = Number(costMatch[1]);
+function extractUsage(
+  usageObj: Record<string, unknown> | undefined,
+  previous: TokenUsage,
+  cumulative: boolean,
+): { usage: TokenUsage; matched: boolean } {
+  if (!usageObj || typeof usageObj !== 'object') return { usage: previous, matched: false };
+  const inTok = usageObj.input_tokens ?? usageObj.inputTokens;
+  const cacheTok =
+    usageObj.cached_input_tokens ??
+    usageObj.cache_read_input_tokens ??
+    usageObj.cacheReadInputTokens;
+  const outTok = usageObj.output_tokens ?? usageObj.outputTokens;
+  const costUsd = usageObj.total_cost_usd ?? usageObj.totalCostUsd;
+
+  if (
+    typeof inTok !== 'number' &&
+    typeof cacheTok !== 'number' &&
+    typeof outTok !== 'number' &&
+    typeof costUsd !== 'number'
+  ) {
+    return { usage: previous, matched: false };
   }
-  const tokensMatch = raw.match(/tokens?[:\s]+(\d[\d,]*)/i);
-  if (tokensMatch) {
-    base.tokenUsage.inputTokens = Number(tokensMatch[1].replace(/,/g, ''));
+
+  const next: TokenUsage = { ...previous };
+  if (typeof inTok === 'number' && Number.isFinite(inTok)) {
+    next.inputTokens = cumulative ? Math.max(next.inputTokens, inTok) : next.inputTokens + inTok;
   }
-  return base;
+  if (typeof cacheTok === 'number' && Number.isFinite(cacheTok)) {
+    next.cacheReadInputTokens = cumulative
+      ? Math.max(next.cacheReadInputTokens, cacheTok)
+      : next.cacheReadInputTokens + cacheTok;
+  }
+  if (typeof outTok === 'number' && Number.isFinite(outTok)) {
+    next.outputTokens = cumulative ? Math.max(next.outputTokens, outTok) : next.outputTokens + outTok;
+  }
+  if (typeof costUsd === 'number' && Number.isFinite(costUsd)) {
+    next.totalCostUsd =
+      Math.round(Math.max(next.totalCostUsd, costUsd) * 1_000_000) / 1_000_000;
+  }
+  return { usage: next, matched: true };
 }
 
-export function parseClaudeUsageOutput(
+/**
+ * Parses a real Codex rollout JSONL line:
+ *   {"timestamp":"...","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{...}},"rate_limits":{"primary":{...},"secondary":{...}}}}
+ * Returns null for all non-quota / unrelated events.
+ */
+export function parseCodexRolloutLine(
   agentId: string,
-  raw: string,
-  source: QuotaSource = 'pre_check',
+  line: string,
+  previous: QuotaSnapshot | null,
+  source: QuotaSource = 'rollout_file',
   now = new Date(),
-): QuotaSnapshot {
-  // Strip ANSI escape codes from PTY output
-  // eslint-disable-next-line no-control-regex
-  const clean = raw.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
-  const base = parseCodexUsageOutput(agentId, clean, source, now);
-  const costMatch = clean.match(/(?:total\s+cost|cost)[:\s]*\$\s*(\d+(?:\.\d+)?)/i);
-  if (costMatch) {
-    base.tokenUsage.totalCostUsd = Number(costMatch[1]);
+): QuotaSnapshot | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('{')) return null;
+
+  let obj: Record<string, unknown>;
+  try {
+    obj = JSON.parse(trimmed) as Record<string, unknown>;
+  } catch {
+    return null;
   }
-  return { ...base, rawOutput: clean };
+
+  let tokenPayload: Record<string, unknown> | null = null;
+  if (
+    obj.type === 'event_msg' &&
+    obj.payload &&
+    typeof obj.payload === 'object' &&
+    (obj.payload as Record<string, unknown>).type === 'token_count'
+  ) {
+    tokenPayload = obj.payload as Record<string, unknown>;
+  } else if (obj.type === 'token_count') {
+    tokenPayload = obj;
+  } else {
+    return null;
+  }
+
+  const rateLimits = tokenPayload.rate_limits as Record<string, unknown> | undefined;
+  const info = tokenPayload.info as Record<string, unknown> | undefined;
+  const totalUsageObj = info?.total_token_usage as Record<string, unknown> | undefined;
+
+  const primary =
+    rateLimits && typeof rateLimits === 'object'
+      ? parseWindowObj(rateLimits.primary, '5h')
+      : null;
+  const secondary =
+    rateLimits && typeof rateLimits === 'object'
+      ? parseWindowObj(rateLimits.secondary, '7d')
+      : null;
+
+  const prevUsage = previous ? { ...previous.tokenUsage } : emptyUsage();
+  const { usage, matched: usageMatched } = extractUsage(totalUsageObj, prevUsage, true);
+  const reachedType =
+    rateLimits && typeof rateLimits.rate_limit_reached_type === 'string'
+      ? rateLimits.rate_limit_reached_type
+      : null;
+
+  if (!primary && !secondary && !usageMatched && !reachedType) {
+    return null;
+  }
+
+  const observedAt =
+    typeof obj.timestamp === 'string' && !Number.isNaN(Date.parse(obj.timestamp))
+      ? new Date(obj.timestamp).toISOString()
+      : now.toISOString();
+
+  const mergedPrimary = primary ?? previous?.primary ?? null;
+  const mergedSecondary = secondary ?? previous?.secondary ?? null;
+  const status: QuotaStatus = reachedType
+    ? 'rate_limited'
+    : mergedPrimary || mergedSecondary
+      ? 'ok'
+      : 'unknown';
+
+  return buildSnapshotFromWindows(
+    agentId,
+    source,
+    observedAt,
+    mergedPrimary,
+    mergedSecondary,
+    usage,
+    status,
+    trimmed,
+  );
 }
 
-export function parseProviderProbeOutput(
-  provider: AgentProvider,
+/**
+ * Parses a structured Claude Code stream-json line (`rate_limit_event` or `result` usage).
+ */
+export function parseClaudeStreamLine(
   agentId: string,
-  raw: string,
-  source: QuotaSource = 'pre_check',
+  line: string,
+  previous: QuotaSnapshot | null,
+  source: QuotaSource = 'live_stream',
   now = new Date(),
-): QuotaSnapshot {
-  switch (provider) {
-    case 'codex':
-      return parseCodexUsageOutput(agentId, raw, source, now);
-    case 'agy':
-      return parseAgyStatusOutput(agentId, raw, source, now);
-    case 'claude':
-      return parseClaudeUsageOutput(agentId, raw, source, now);
-    default:
-      return parseCodexUsageOutput(agentId, raw, source, now);
+): QuotaSnapshot | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('{')) return null;
+
+  let obj: Record<string, unknown>;
+  try {
+    obj = JSON.parse(trimmed) as Record<string, unknown>;
+  } catch {
+    return null;
   }
+
+  const observedAt = now.toISOString();
+  const prevUsage = previous ? { ...previous.tokenUsage } : emptyUsage();
+  let primary = previous?.primary ? { ...previous.primary } : null;
+  let secondary = previous?.secondary ? { ...previous.secondary } : null;
+
+  if (obj.type === 'rate_limit_event' && obj.rate_limit_info && typeof obj.rate_limit_info === 'object') {
+    const info = obj.rate_limit_info as Record<string, unknown>;
+    const statusStr = typeof info.status === 'string' ? info.status : '';
+    const resetsAt = parseResetTimestamp(info.resetsAt ?? info.resets_at);
+    const utilization =
+      typeof info.utilization === 'number' && Number.isFinite(info.utilization)
+        ? clampPct(info.utilization <= 1 ? info.utilization * 100 : info.utilization)
+        : statusStr === 'rejected'
+          ? 100
+          : null;
+    const limitType = typeof info.rateLimitType === 'string' ? info.rateLimitType : '';
+
+    if (utilization !== null) {
+      const isWeekly = limitType.startsWith('seven_day');
+      const win: QuotaWindow = {
+        label: isWeekly ? '7d' : '5h',
+        usedPct: utilization,
+        remainingPct: clampPct(100 - utilization),
+        windowMinutes: isWeekly ? 10080 : 300,
+        resetsAt,
+      };
+      if (isWeekly) secondary = win;
+      else primary = win;
+    }
+
+    const status: QuotaStatus = statusStr === 'rejected' ? 'rate_limited' : 'ok';
+    return buildSnapshotFromWindows(
+      agentId,
+      source,
+      observedAt,
+      primary,
+      secondary,
+      prevUsage,
+      status,
+      trimmed,
+    );
+  }
+
+  if (obj.type === 'result') {
+    const usageObj = (obj.usage as Record<string, unknown> | undefined) ?? undefined;
+    const mergedUsageInput = usageObj
+      ? { ...usageObj, total_cost_usd: obj.total_cost_usd ?? usageObj.total_cost_usd }
+      : typeof obj.total_cost_usd === 'number'
+        ? { total_cost_usd: obj.total_cost_usd }
+        : undefined;
+    const { usage, matched } = extractUsage(mergedUsageInput, prevUsage, true);
+    if (!matched) return null;
+    return buildSnapshotFromWindows(
+      agentId,
+      source,
+      observedAt,
+      primary,
+      secondary,
+      usage,
+      primary || secondary ? 'ok' : 'unknown',
+      trimmed,
+    );
+  }
+
+  return null;
 }
 
+/**
+ * Unified structured JSONL/stream parser (zero broad regex on plain text).
+ */
 export function parseStreamOrJsonlLine(
   agentId: string,
   line: string,
   previous: QuotaSnapshot | null,
-  source: QuotaSource = 'watcher_stream',
+  source: QuotaSource = 'live_stream',
   now = new Date(),
 ): QuotaSnapshot | null {
+  const codex = parseCodexRolloutLine(agentId, line, previous, source, now);
+  if (codex) return codex;
+  return parseClaudeStreamLine(agentId, line, previous, source, now);
+}
+
+const STRUCTURED_RATE_LIMIT_CODES = new Set([
+  'rate_limit_exceeded',
+  'turn_rate_limit_exceeded',
+  'usage_limit_reached',
+  'too_many_requests',
+]);
+
+/**
+ * Strictly checks whether a single structured JSON event from a CLI reports rate limiting.
+ * Never triggers on ordinary text / code / test output containing "rate limiter" or "429".
+ */
+export function detectStructuredRateLimit(
+  provider: AgentProvider,
+  line: string,
+): { rateLimited: boolean; resetsAt: string | null; reason?: string } {
   const trimmed = line.trim();
-  if (!trimmed) return null;
+  if (!trimmed.startsWith('{')) return { rateLimited: false, resetsAt: null };
 
-  const baseUsage: TokenUsage = previous
-    ? { ...previous.tokenUsage }
-    : emptyUsage();
-  const baseWindows: QuotaWindow[] = previous
-    ? previous.windows.map((w) => ({ ...w }))
-    : [];
-  let primaryUsedPct = previous?.primaryUsedPct ?? 0;
-  let primaryRemainingPct = previous?.primaryRemainingPct ?? 100;
-  let resetsAt = previous?.resetsAt ?? null;
-  let status: QuotaStatus = previous?.status ?? 'ok';
-  let matched = false;
-
-  if (trimmed.startsWith('{')) {
-    try {
-      const obj = JSON.parse(trimmed) as Record<string, unknown>;
-
-      // Codex JSONL: { type: "token_count", rate_limits: { primary: { used_percent, resets_at } }, info: { total_token_usage: ... } }
-      const rateLimits = (obj.rate_limits ?? obj.rateLimits) as Record<string, unknown> | undefined;
-      if (rateLimits && typeof rateLimits === 'object') {
-        matched = true;
-        const primary = (rateLimits.primary ?? rateLimits['5h'] ?? rateLimits) as Record<string, unknown>;
-        const usedVal = primary.used_percent ?? primary.usedPct ?? primary.used_pct;
-        if (typeof usedVal === 'number') {
-          primaryUsedPct = clampPct(usedVal);
-          primaryRemainingPct = clampPct(100 - primaryUsedPct);
-        }
-        if (typeof primary.resets_at === 'string') {
-          resetsAt = primary.resets_at;
-        } else if (typeof primary.resets_at === 'number') {
-          resetsAt = new Date(primary.resets_at * 1000).toISOString();
-        } else if (typeof primary.resetsAt === 'string') {
-          resetsAt = primary.resetsAt;
-        }
-        const existingIdx = baseWindows.findIndex((w) => w.label === 'primary');
-        const nextWin: QuotaWindow = {
-          label: 'primary',
-          usedPct: primaryUsedPct,
-          remainingPct: primaryRemainingPct,
-          resetsAt,
-        };
-        if (existingIdx >= 0) baseWindows[existingIdx] = nextWin;
-        else baseWindows.unshift(nextWin);
-      }
-
-      // Claude stream-json or Codex token_count usage fields
-      const usageObj = (
-        obj.usage ??
-        (obj.message && typeof obj.message === 'object'
-          ? (obj.message as Record<string, unknown>).usage
-          : undefined) ??
-        (obj.info && typeof obj.info === 'object'
-          ? (obj.info as Record<string, unknown>).total_token_usage
-          : undefined) ??
-        obj
-      ) as Record<string, unknown>;
-
-      const inTok = usageObj.input_tokens ?? usageObj.inputTokens;
-      const cacheTok = usageObj.cache_read_input_tokens ?? usageObj.cacheReadInputTokens;
-      const outTok = usageObj.output_tokens ?? usageObj.outputTokens;
-      const costUsd = obj.total_cost_usd ?? usageObj.total_cost_usd ?? usageObj.totalCostUsd;
-
-      if (
-        typeof inTok === 'number' ||
-        typeof cacheTok === 'number' ||
-        typeof outTok === 'number' ||
-        typeof costUsd === 'number'
-      ) {
-        matched = true;
-        const isCumulative = obj.type === 'result' || obj.type === 'token_count' || Boolean(obj.total_cost_usd);
-        if (typeof inTok === 'number') {
-          baseUsage.inputTokens = isCumulative ? Math.max(baseUsage.inputTokens, inTok) : baseUsage.inputTokens + inTok;
-        }
-        if (typeof cacheTok === 'number') {
-          baseUsage.cacheReadInputTokens = isCumulative
-            ? Math.max(baseUsage.cacheReadInputTokens, cacheTok)
-            : baseUsage.cacheReadInputTokens + cacheTok;
-        }
-        if (typeof outTok === 'number') {
-          baseUsage.outputTokens = isCumulative ? Math.max(baseUsage.outputTokens, outTok) : baseUsage.outputTokens + outTok;
-        }
-        if (typeof costUsd === 'number') {
-          baseUsage.totalCostUsd = Math.round(Math.max(baseUsage.totalCostUsd, costUsd) * 1_000_000) / 1_000_000;
-        }
-      }
-
-      if (
-        obj.type === 'rate_limit' ||
-        obj.error === 'rate_limit_exceeded' ||
-        obj.status === 429
-      ) {
-        matched = true;
-        status = 'rate_limited';
-      }
-    } catch {
-      // Not valid JSON
-    }
-  } else if (detectRateLimit(trimmed)) {
-    matched = true;
-    status = 'rate_limited';
-    const parsedReset = parseRelativeReset(trimmed, now);
-    if (parsedReset) resetsAt = parsedReset;
+  let obj: Record<string, unknown>;
+  try {
+    obj = JSON.parse(trimmed) as Record<string, unknown>;
+  } catch {
+    return { rateLimited: false, resetsAt: null };
   }
 
-  if (!matched) return null;
+  // Claude Code structured rate_limit_event
+  if (
+    (provider === 'claude' || provider === 'custom') &&
+    obj.type === 'rate_limit_event' &&
+    obj.rate_limit_info &&
+    typeof obj.rate_limit_info === 'object'
+  ) {
+    const info = obj.rate_limit_info as Record<string, unknown>;
+    if (info.status === 'rejected') {
+      return {
+        rateLimited: true,
+        resetsAt: parseResetTimestamp(info.resetsAt ?? info.resets_at),
+        reason: `Claude rate_limit_event rejected (${String(info.rateLimitType ?? 'unknown')})`,
+      };
+    }
+  }
 
-  return {
-    agentId,
-    source,
-    capturedAt: now.toISOString(),
-    windows: baseWindows,
-    primaryUsedPct,
-    primaryRemainingPct,
-    resetsAt,
-    tokenUsage: baseUsage,
-    rawOutput: trimmed,
-    status,
-  };
+  // Codex rollout/stream token_count with rate_limit_reached_type or 100% used
+  if (
+    obj.type === 'event_msg' &&
+    obj.payload &&
+    typeof obj.payload === 'object' &&
+    (obj.payload as Record<string, unknown>).type === 'token_count'
+  ) {
+    const payload = obj.payload as Record<string, unknown>;
+    const rl = payload.rate_limits as Record<string, unknown> | undefined;
+    if (rl && typeof rl === 'object') {
+      const primary = parseWindowObj(rl.primary, '5h');
+      const secondary = parseWindowObj(rl.secondary, '7d');
+      if (
+        typeof rl.rate_limit_reached_type === 'string' ||
+        (primary && primary.usedPct >= 100) ||
+        (secondary && secondary.usedPct >= 100)
+      ) {
+        const resetsAt =
+          (primary && primary.usedPct >= 100 ? primary.resetsAt : null) ??
+          (secondary && secondary.usedPct >= 100 ? secondary.resetsAt : null) ??
+          primary?.resetsAt ??
+          secondary?.resetsAt ??
+          null;
+        return {
+          rateLimited: true,
+          resetsAt,
+          reason: `Codex token_count limit reached (${String(rl.rate_limit_reached_type ?? '100%')})`,
+        };
+      }
+    }
+  }
+
+  // Structured CLI error events: { type: "error" | "turn.failed", code?, error?: { code?, message? }, message? }
+  const isErrorEvent =
+    obj.type === 'error' ||
+    obj.type === 'turn.failed' ||
+    (obj.type === 'event_msg' &&
+      obj.payload &&
+      typeof obj.payload === 'object' &&
+      (obj.payload as Record<string, unknown>).type === 'error');
+
+  if (isErrorEvent) {
+    const nested =
+      (obj.error && typeof obj.error === 'object'
+        ? (obj.error as Record<string, unknown>)
+        : obj.payload && typeof obj.payload === 'object'
+          ? (obj.payload as Record<string, unknown>)
+          : obj) as Record<string, unknown>;
+    const code = String(nested.code ?? obj.code ?? '').toLowerCase();
+    const message = String(nested.message ?? obj.message ?? '');
+    if (
+      STRUCTURED_RATE_LIMIT_CODES.has(code) ||
+      /last status:\s*429\b|rate_limit_exceeded|usage_limit_reached|hit your usage limit/i.test(
+        message,
+      )
+    ) {
+      return {
+        rateLimited: true,
+        resetsAt: parseResetTimestamp(nested.resets_at ?? nested.resetsAt ?? obj.resets_at),
+        reason: message || code,
+      };
+    }
+  }
+
+  return { rateLimited: false, resetsAt: null };
+}
+
+/**
+ * Checks rate limit on process exit using ONLY:
+ *  (a) snapshot already showing used_percent >= 100 or status === 'rate_limited', OR
+ *  (b) non-zero exit code + verified provider CLI fatal error line at the tail of stderr.
+ */
+export function detectRateLimitOnExit(
+  provider: AgentProvider,
+  exitCode: number | null,
+  tailErrorLines: string[],
+  snapshot: QuotaSnapshot | null,
+): { rateLimited: boolean; resetsAt: string | null; reason?: string } {
+  if (snapshot) {
+    if (
+      snapshot.status === 'rate_limited' ||
+      (snapshot.primaryUsedPct !== null && snapshot.primaryUsedPct >= 100) ||
+      (snapshot.secondaryUsedPct !== null && snapshot.secondaryUsedPct >= 100)
+    ) {
+      return {
+        rateLimited: true,
+        resetsAt: snapshot.resetsAt,
+        reason: 'Snapshot quota đã đạt 100%',
+      };
+    }
+  }
+
+  if (exitCode === null || exitCode === 0) {
+    return { rateLimited: false, resetsAt: null };
+  }
+
+  const lastLines = tailErrorLines.slice(-5);
+  for (const raw of lastLines) {
+    const structured = detectStructuredRateLimit(provider, raw);
+    if (structured.rateLimited) return structured;
+
+    // Verified Codex CLI fatal stderr format: "ERROR: exceeded retry limit, last status: 429 Too Many Requests"
+    if (
+      provider === 'codex' &&
+      /^(?:ERROR:\s*)?exceeded retry limit,\s*last status:\s*429\b/i.test(raw.trim())
+    ) {
+      return { rateLimited: true, resetsAt: null, reason: raw.trim() };
+    }
+  }
+
+  return { rateLimited: false, resetsAt: null };
+}
+
+/**
+ * Explicit probe output parser: only parses valid structured JSON.
+ * Never uses loose "any NN%" regex that misclassifies errors as 0% used.
+ */
+export function parseProviderProbeOutput(
+  _provider: AgentProvider,
+  agentId: string,
+  raw: string,
+  source: QuotaSource = 'probe',
+  now = new Date(),
+): QuotaSnapshot {
+  const lines = raw.split(/\r?\n/);
+  let latest: QuotaSnapshot | null = null;
+  for (const line of lines) {
+    const parsed = parseStreamOrJsonlLine(agentId, line, latest, source, now);
+    if (parsed) latest = parsed;
+  }
+  return latest ?? createUnknownSnapshot(agentId, source, now);
 }
 
 export function computeQuotaDelta(
@@ -353,12 +592,17 @@ export function computeQuotaDelta(
   after: QuotaSnapshot,
   now = new Date(),
 ): QuotaDelta {
+  const deltaUsedPct =
+    before.primaryUsedPct !== null && after.primaryUsedPct !== null
+      ? Math.round((after.primaryUsedPct - before.primaryUsedPct) * 100) / 100
+      : null;
+
   return {
     taskId,
     agentId: after.agentId,
     before,
     after,
-    deltaUsedPct: Math.round((after.primaryUsedPct - before.primaryUsedPct) * 100) / 100,
+    deltaUsedPct,
     deltaInputTokens: Math.max(0, after.tokenUsage.inputTokens - before.tokenUsage.inputTokens),
     deltaCacheReadTokens: Math.max(
       0,

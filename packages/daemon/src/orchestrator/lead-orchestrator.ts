@@ -16,6 +16,7 @@ import { CodexPoolManager } from '../agents/codex-pool.js';
 import { AgentProcessRunner, LocalProcessRunner } from '../agents/process-runner.js';
 import { GitWorktreeManager } from '../git/worktree-manager.js';
 import { HybridQuotaEngine } from '../quota/quota-engine.js';
+import { detectRateLimitOnExit, detectStructuredRateLimit } from '../quota/parsers.js';
 import { clampHandoffLoops } from '../security/validation.js';
 import { validateWorkspaceRepoPath } from '../security/workspace-guard.js';
 
@@ -137,15 +138,16 @@ export class LeadOrchestrator {
     const settings = this.db.getSettings();
     if (target === 'codex-pool') {
       const snaps = await this.quota.preCheckAll(false);
-      const selected = this.pool.selectAccount(snaps, settings.codexPool);
-      if (!selected) {
+      const outcome = this.pool.selectAccountOrExplain(snaps, settings.codexPool);
+      if (!outcome.selected) {
         return {
           profile: null,
           snapshot: null,
-          error: 'Tất cả tài khoản trong Codex Pool đang ở trạng thái Cooldown hoặc bị vô hiệu hóa.',
+          error: outcome.error,
         };
       }
-      return { profile: selected.profile, snapshot: selected.snapshot };
+      this.pool.markUsed(outcome.selected.profile.id);
+      return { profile: outcome.selected.profile, snapshot: outcome.selected.snapshot };
     }
 
     const profile = this.db.getProfile(target);
@@ -286,11 +288,19 @@ export class LeadOrchestrator {
     const beforeSnapshot =
       resolved.snapshot ?? (await this.quota.preCheck(resolved.profile.id, { forceRefresh: false }));
 
-    // Quota ceiling guardrail
-    if (beforeSnapshot.primaryUsedPct >= settings.quotaCeilingPct) {
+    // Quota ceiling guardrail: never block when quota is unknown (Claude/agy/unobserved Codex)
+    const primaryHit =
+      beforeSnapshot.primaryUsedPct !== null &&
+      beforeSnapshot.primaryUsedPct >= settings.quotaCeilingPct;
+    const secondaryHit =
+      beforeSnapshot.secondaryUsedPct !== null &&
+      beforeSnapshot.secondaryUsedPct >= settings.quotaCeilingPct;
+    if (primaryHit || secondaryHit) {
+      const pct = secondaryHit ? beforeSnapshot.secondaryUsedPct : beforeSnapshot.primaryUsedPct;
+      const winLabel = secondaryHit ? 'tuần' : '5h';
       return {
         status: 'quota_exceeded',
-        message: `Đã chạm trần quota (${beforeSnapshot.primaryUsedPct}% >= ${settings.quotaCeilingPct}%) trên ${resolved.profile.id}. Dừng giao việc để bảo vệ tài khoản.`,
+        message: `Đã chạm trần quota ${winLabel} (${pct}% >= ${settings.quotaCeilingPct}%) trên ${resolved.profile.id}. Dừng giao việc để bảo vệ tài khoản.`,
       };
     }
 
@@ -366,7 +376,7 @@ export class LeadOrchestrator {
     task: TaskRecord,
     profile: AgentProfile,
     prompt: string,
-  ): Promise<{ exitCode: number | null; hit429: boolean }> {
+  ): Promise<{ exitCode: number | null; hit429: boolean; rateLimitReset: string | null }> {
     ensureProfileHome(profile);
     const cwd = task.worktreePath ?? task.repoPath;
     const invocation = buildTaskInvocation(profile, prompt, cwd);
@@ -376,7 +386,9 @@ export class LeadOrchestrator {
 
     return new Promise((resolve) => {
       let hit429 = false;
+      let rateLimitReset: string | null = null;
       let processError = false;
+      const tailStderr: string[] = [];
       this.runner.spawnTask(task.id, invocation, {
         onSpawn: (info) => {
           task.process = info;
@@ -389,16 +401,25 @@ export class LeadOrchestrator {
             task.quotaLive = live;
             this.db.upsertTask(task);
             this.broadcast({ type: 'task_updated', task });
-            if (live.status === 'rate_limited') hit429 = true;
+            if (live.status === 'rate_limited') {
+              hit429 = true;
+              if (live.resetsAt) rateLimitReset = live.resetsAt;
+            }
           }
-          if (/\b429\b|rate[\s_-]?limit/i.test(line)) {
+          const structuredRl = detectStructuredRateLimit(profile.provider, line);
+          if (structuredRl.rateLimited) {
             hit429 = true;
+            if (structuredRl.resetsAt) rateLimitReset = structuredRl.resetsAt;
           }
         },
         onStderr: (line) => {
           this.appendLog(task, 'stderr', line);
-          if (/\b429\b|rate[\s_-]?limit/i.test(line)) {
+          tailStderr.push(line);
+          if (tailStderr.length > 10) tailStderr.shift();
+          const structuredRl = detectStructuredRateLimit(profile.provider, line);
+          if (structuredRl.rateLimited) {
             hit429 = true;
+            if (structuredRl.resetsAt) rateLimitReset = structuredRl.resetsAt;
           }
         },
         onError: (err) => {
@@ -407,7 +428,20 @@ export class LeadOrchestrator {
         },
         onExit: (code) => {
           if (task.process) delete task.process.promptDirectory;
-          resolve({ exitCode: processError ? 1 : code, hit429 });
+          const exitCode = processError ? 1 : code;
+          if (!hit429) {
+            const exitRl = detectRateLimitOnExit(
+              profile.provider,
+              exitCode,
+              tailStderr,
+              task.quotaLive,
+            );
+            if (exitRl.rateLimited) {
+              hit429 = true;
+              if (exitRl.resetsAt) rateLimitReset = exitRl.resetsAt;
+            }
+          }
+          resolve({ exitCode, hit429, rateLimitReset });
         },
       });
     });
@@ -436,7 +470,7 @@ export class LeadOrchestrator {
         this.db.upsertTask(task);
         this.broadcast({ type: 'task_updated', task });
 
-        const { exitCode, hit429 } = await this.runSingleExecution(
+        const { exitCode, hit429, rateLimitReset } = await this.runSingleExecution(
           task,
           currentProfile,
           currentPrompt,
@@ -448,7 +482,7 @@ export class LeadOrchestrator {
         }
 
         if (hit429 && currentProfile.poolGroup === 'codex-pool') {
-          this.pool.handleRateLimit429(currentProfile.id);
+          this.pool.handleRateLimit429(currentProfile.id, rateLimitReset);
           this.appendLog(
             task,
             'system',
