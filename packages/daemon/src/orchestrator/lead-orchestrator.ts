@@ -374,6 +374,10 @@ export class LeadOrchestrator {
       let hit429 = false;
       let processError = false;
       this.runner.spawnTask(task.id, invocation, {
+        onSpawn: (info) => {
+          task.process = info;
+          this.db.upsertTask(task);
+        },
         onStdout: (line) => {
           this.appendLog(task, 'stdout', line);
           const live = this.quota.ingestLiveLine(profile.id, line);
@@ -421,6 +425,7 @@ export class LeadOrchestrator {
         }
 
         task.handoffLoop = loop;
+        delete task.process;
         task.status = loop === 1 ? 'running' : 'fixing';
         task.updatedAt = new Date().toISOString();
         this.db.upsertTask(task);

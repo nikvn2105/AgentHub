@@ -324,6 +324,11 @@ export class AgentHubDatabase {
     return rows.map((r) => JSON.parse(String(r.data_json)) as TaskRecord);
   }
 
+  listActiveTasks(): TaskRecord[] {
+    const rows = this.queryAll("SELECT data_json FROM tasks WHERE status IN ('running', 'fixing', 'reviewing')");
+    return rows.map((r) => JSON.parse(String(r.data_json)) as TaskRecord);
+  }
+
   upsertApproval(approval: ApprovalRequest): ApprovalRequest {
     this.db.run(
       'INSERT OR REPLACE INTO approvals (id, status, created_at, data_json) VALUES (?, ?, ?, ?)',

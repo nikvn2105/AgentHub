@@ -9,6 +9,7 @@ import { AgentProfile, HubSettings, WsEvent } from '@agenthub/shared';
 import { AgentHubDatabase } from '../db/database.js';
 import { CodexPoolManager } from '../agents/codex-pool.js';
 import { AgentProcessRunner, LocalProcessRunner } from '../agents/process-runner.js';
+import { recoverInterruptedTasks } from '../agents/recover-tasks.js';
 import { GitWorktreeManager } from '../git/worktree-manager.js';
 import { HybridQuotaEngine, ProbeCommandExecutor } from '../quota/quota-engine.js';
 import { CriticEvaluator, LeadOrchestrator } from '../orchestrator/lead-orchestrator.js';
@@ -68,6 +69,7 @@ export async function createAgentHubServer(
   options: CreateDaemonAppOptions = {},
 ): Promise<AgentHubServerContext> {
   const db = await AgentHubDatabase.create(options.dbPath ?? null);
+  await recoverInterruptedTasks(db);
   let ephemeralTokenDir: string | null = null;
   let localTokenPath: string;
   if (options.localTokenPath || process.env.AGENTHUB_LOCAL_TOKEN_PATH) {

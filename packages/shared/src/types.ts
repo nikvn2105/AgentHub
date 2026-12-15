@@ -85,6 +85,7 @@ export type TaskStatus =
   | 'fixing'
   | 'completed'
   | 'failed'
+  | 'interrupted'
   | 'killed'
   | 'rejected';
 
@@ -103,6 +104,12 @@ export interface CriticReview {
   reviewedAt: string;
 }
 
+export interface TaskProcessInfo {
+  pid: number;
+  startedAt: string;
+  identity?: string;
+}
+
 export interface TaskRecord {
   id: string;
   title: string;
@@ -114,6 +121,7 @@ export interface TaskRecord {
   executorAgentId: string;
   criticAgentId: string | null;
   status: TaskStatus;
+  process?: TaskProcessInfo;
   autonomyMode: AutonomyMode;
   handoffLoop: number;
   maxHandoffLoops: number;

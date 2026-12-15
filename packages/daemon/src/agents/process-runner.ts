@@ -5,11 +5,14 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { stripVTControlCharacters } from 'node:util';
+import type { TaskProcessInfo } from '@agenthub/shared';
+import { readProcessIdentity } from './process-identity.js';
 import { spawnExecutable } from './executable.js';
 import { terminateProcessTree } from './process-tree.js';
 import { CommandInvocation } from './adapters.js';
 
 export interface ProcessCallbacks {
+  onSpawn?: (info: TaskProcessInfo) => void;
   onStdout: (line: string) => void;
   onStderr: (line: string) => void;
   onExit: (code: number | null, signal: NodeJS.Signals | null) => void;
@@ -101,6 +104,15 @@ export class LocalProcessRunner implements AgentProcessRunner {
     const closed = new Promise<void>((resolve) => { markClosed = resolve; });
     const active: ActiveProcess = { child, closed, exitSeen: false };
     this.processes.set(taskId, active);
+
+    child.once('spawn', () => {
+      if (!child.pid || !callbacks.onSpawn) return;
+      const info = { pid: child.pid, startedAt: new Date().toISOString() };
+      callbacks.onSpawn(info);
+      void readProcessIdentity(child.pid).then((identity) => {
+        if (identity && !active.exitSeen) callbacks.onSpawn?.({ ...info, identity });
+      });
+    });
 
     child.once('exit', () => { active.exitSeen = true; });
 
