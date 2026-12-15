@@ -9,10 +9,30 @@ import {
   PairedDevice,
   QuotaDelta,
   QuotaSnapshot,
+  TaskLogEntry,
   TaskRecord,
   createDefaultProfiles,
   createDefaultSettings,
 } from '@agenthub/shared';
+
+export const CURRENT_SCHEMA_VERSION = 2;
+
+export interface TaskLogBatchItem {
+  taskId: string;
+  seq: number;
+  ts: string;
+  stream: TaskLogEntry['stream'];
+  text: string;
+}
+
+export interface WatcherOffsetRecord {
+  filePath: string;
+  offset: number;
+  size: number;
+  mtimeMs: number;
+  fileId: string | null;
+  updatedAt: string;
+}
 
 export interface ApprovalAuditEntry {
   id: string;
@@ -62,8 +82,10 @@ export class AgentHubDatabase {
   }
 
   static async create(filePath: string | null = null): Promise<AgentHubDatabase> {
+    const existedBeforeOpen = Boolean(filePath && fs.existsSync(filePath));
     const instance = new AgentHubDatabase(filePath);
     instance.migrate();
+    instance.migrateLegacyTaskLogs(existedBeforeOpen);
     instance.seedDefaultsIfEmpty();
     return instance;
   }
@@ -133,6 +155,25 @@ export class AgentHubDatabase {
         data_json TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS task_logs (
+        id INTEGER PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        ts TEXT NOT NULL,
+        stream TEXT NOT NULL,
+        text TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_task_logs_task_seq ON task_logs(task_id, seq);
+
+      CREATE TABLE IF NOT EXISTS watcher_offsets (
+        file_path TEXT PRIMARY KEY,
+        offset INTEGER NOT NULL,
+        size INTEGER NOT NULL,
+        mtime_ms REAL NOT NULL,
+        file_id TEXT,
+        updated_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS approvals (
         id TEXT PRIMARY KEY,
         status TEXT NOT NULL,
@@ -182,6 +223,65 @@ export class AgentHubDatabase {
       );
       CREATE INDEX IF NOT EXISTS idx_refresh_token_hash ON refresh_tokens(token_hash);
     `);
+  }
+
+  private migrateLegacyTaskLogs(existedBeforeOpen: boolean): void {
+    const currentVersion = this.getKv<number>('schema_version') ?? 1;
+    if (currentVersion >= CURRENT_SCHEMA_VERSION) return;
+
+    const legacyRows = this.queryAll('SELECT id, data_json FROM tasks');
+    const hasLegacyLogs = legacyRows.some((row) => {
+      try {
+        const parsed = JSON.parse(String(row.data_json)) as { logs?: unknown };
+        return Array.isArray(parsed.logs) && parsed.logs.length > 0;
+      } catch {
+        return false;
+      }
+    });
+
+    if (this.filePath && existedBeforeOpen && (legacyRows.length > 0 || hasLegacyLogs)) {
+      const dateStr = new Date().toISOString().slice(0, 10);
+      const backupPath = `${this.filePath}.bak-${dateStr}`;
+      if (!fs.existsSync(backupPath)) {
+        try {
+          this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        } catch {
+          // Best-effort checkpoint before copying backup
+        }
+        fs.copyFileSync(this.filePath, backupPath);
+      }
+    }
+
+    this.transaction(() => {
+      const insertLog = this.db.prepare(
+        'INSERT INTO task_logs (task_id, seq, ts, stream, text) VALUES (?, ?, ?, ?, ?)',
+      );
+      const updateTask = this.db.prepare('UPDATE tasks SET data_json = ? WHERE id = ?');
+
+      for (const row of legacyRows) {
+        const taskId = String(row.id);
+        const parsed = JSON.parse(String(row.data_json)) as Record<string, unknown>;
+        if (Array.isArray(parsed.logs) && parsed.logs.length > 0) {
+          let seq = this.getMaxTaskLogSeq(taskId);
+          for (const entry of parsed.logs as Array<Partial<TaskLogEntry>>) {
+            seq += 1;
+            insertLog.run(
+              taskId,
+              seq,
+              typeof entry.timestamp === 'string' ? entry.timestamp : new Date().toISOString(),
+              typeof entry.stream === 'string' ? entry.stream : 'stdout',
+              typeof entry.text === 'string' ? entry.text : '',
+            );
+          }
+        }
+        if ('logs' in parsed) {
+          delete parsed.logs;
+          updateTask.run(JSON.stringify(parsed), taskId);
+        }
+      }
+
+      this.setKv('schema_version', CURRENT_SCHEMA_VERSION);
+    });
   }
 
   private seedDefaultsIfEmpty(): void {
@@ -325,9 +425,10 @@ export class AgentHubDatabase {
   }
 
   upsertTask(task: TaskRecord): TaskRecord {
+    const { logs: _omittedLogs, ...metadata } = task;
     this.run(
       'INSERT OR REPLACE INTO tasks (id, status, created_at, updated_at, data_json) VALUES (?, ?, ?, ?, ?)',
-      [task.id, task.status, task.createdAt, task.updatedAt, JSON.stringify(task)],
+      [task.id, task.status, task.createdAt, task.updatedAt, JSON.stringify(metadata)],
     );
     return task;
   }
@@ -335,21 +436,136 @@ export class AgentHubDatabase {
   getTask(id: string): TaskRecord | null {
     const rows = this.queryAll('SELECT data_json FROM tasks WHERE id = ?', [id]);
     if (rows.length === 0) return null;
-    return JSON.parse(String(rows[0].data_json)) as TaskRecord;
+    return { ...(JSON.parse(String(rows[0].data_json)) as TaskRecord), logs: [] };
   }
 
   listTasks(limit = 100): TaskRecord[] {
     const rows = this.queryAll('SELECT data_json FROM tasks ORDER BY created_at DESC LIMIT ?', [
       limit,
     ]);
-    return rows.map((r) => JSON.parse(String(r.data_json)) as TaskRecord);
+    return rows.map((r) => ({ ...(JSON.parse(String(r.data_json)) as TaskRecord), logs: [] }));
   }
 
   listActiveTasks(): TaskRecord[] {
     const rows = this.queryAll(
       "SELECT data_json FROM tasks WHERE status IN ('running', 'fixing', 'reviewing')",
     );
-    return rows.map((r) => JSON.parse(String(r.data_json)) as TaskRecord);
+    return rows.map((r) => ({ ...(JSON.parse(String(r.data_json)) as TaskRecord), logs: [] }));
+  }
+
+  getMaxTaskLogSeq(taskId: string): number {
+    const rows = this.queryAll('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM task_logs WHERE task_id = ?', [
+      taskId,
+    ]);
+    return Number(rows[0]?.max_seq ?? 0);
+  }
+
+  appendTaskLog(
+    taskId: string,
+    stream: TaskLogEntry['stream'],
+    text: string,
+    ts = new Date().toISOString(),
+  ): TaskLogEntry {
+    const seq = this.getMaxTaskLogSeq(taskId) + 1;
+    this.run(
+      'INSERT INTO task_logs (task_id, seq, ts, stream, text) VALUES (?, ?, ?, ?, ?)',
+      [taskId, seq, ts, stream, text],
+    );
+    return { seq, timestamp: ts, stream, text };
+  }
+
+  appendTaskLogsBatch(items: TaskLogBatchItem[], maxLogsPerTask = 20_000): void {
+    if (items.length === 0) return;
+    this.transaction(() => {
+      const insert = this.db.prepare(
+        'INSERT INTO task_logs (task_id, seq, ts, stream, text) VALUES (?, ?, ?, ?, ?)',
+      );
+      const maxSeqByTask = new Map<string, number>();
+      for (const item of items) {
+        insert.run(item.taskId, item.seq, item.ts, item.stream, item.text);
+        const prev = maxSeqByTask.get(item.taskId) ?? 0;
+        if (item.seq > prev) maxSeqByTask.set(item.taskId, item.seq);
+      }
+
+      if (maxLogsPerTask > 0) {
+        const pruneStmt = this.db.prepare(
+          'DELETE FROM task_logs WHERE task_id = ? AND seq <= ?',
+        );
+        for (const [taskId, latestSeq] of maxSeqByTask.entries()) {
+          if (latestSeq > maxLogsPerTask) {
+            pruneStmt.run(taskId, latestSeq - maxLogsPerTask);
+          }
+        }
+      }
+    });
+  }
+
+  getTaskLogs(
+    taskId: string,
+    afterSeq = 0,
+    limit = 200,
+  ): { logs: TaskLogEntry[]; nextAfter: number; hasMore: boolean } {
+    const safeLimit = Math.max(1, Math.min(1000, Math.trunc(limit)));
+    const safeAfter = Math.max(0, Math.trunc(afterSeq));
+    const rows = this.queryAll(
+      'SELECT seq, ts, stream, text FROM task_logs WHERE task_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?',
+      [taskId, safeAfter, safeLimit + 1],
+    );
+    const hasMore = rows.length > safeLimit;
+    const slice = hasMore ? rows.slice(0, safeLimit) : rows;
+    const logs: TaskLogEntry[] = slice.map((r) => ({
+      seq: Number(r.seq),
+      timestamp: String(r.ts),
+      stream: String(r.stream) as TaskLogEntry['stream'],
+      text: String(r.text),
+    }));
+    const nextAfter = logs.length > 0 ? (logs[logs.length - 1].seq ?? safeAfter) : safeAfter;
+    return { logs, nextAfter, hasMore };
+  }
+
+  getRecentTaskLogs(taskId: string, limit = 100): TaskLogEntry[] {
+    const safeLimit = Math.max(1, Math.min(1000, Math.trunc(limit)));
+    const rows = this.queryAll(
+      'SELECT seq, ts, stream, text FROM task_logs WHERE task_id = ? ORDER BY seq DESC LIMIT ?',
+      [taskId, safeLimit],
+    );
+    return rows.reverse().map((r) => ({
+      seq: Number(r.seq),
+      timestamp: String(r.ts),
+      stream: String(r.stream) as TaskLogEntry['stream'],
+      text: String(r.text),
+    }));
+  }
+
+  getWatcherOffset(filePath: string): WatcherOffsetRecord | null {
+    const rows = this.queryAll(
+      'SELECT file_path, offset, size, mtime_ms, file_id, updated_at FROM watcher_offsets WHERE file_path = ?',
+      [filePath],
+    );
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    return {
+      filePath: String(r.file_path),
+      offset: Number(r.offset),
+      size: Number(r.size),
+      mtimeMs: Number(r.mtime_ms),
+      fileId: r.file_id === null || r.file_id === undefined ? null : String(r.file_id),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  upsertWatcherOffset(record: WatcherOffsetRecord): void {
+    this.run(
+      'INSERT OR REPLACE INTO watcher_offsets (file_path, offset, size, mtime_ms, file_id, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+      [
+        record.filePath,
+        record.offset,
+        record.size,
+        record.mtimeMs,
+        record.fileId,
+        record.updatedAt,
+      ],
+    );
   }
 
   upsertApproval(approval: ApprovalRequest): ApprovalRequest {

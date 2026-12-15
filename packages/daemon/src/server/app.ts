@@ -671,6 +671,7 @@ export async function createAgentHubServer(
   const close = async (): Promise<void> => {
     quota.stopWatcher();
     await orchestrator.triggerKillSwitch();
+    orchestrator.flushLogs();
     for (const ws of clients) {
       ws.close();
     }

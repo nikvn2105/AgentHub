@@ -213,8 +213,10 @@ describe('Local CLI process lifecycle', () => {
       const approval = await server.orchestrator.resolveApproval(dispatch.approval!.id, 'approved');
       const id = approval.task!.id;
       await vi.waitFor(() => {
+        server!.orchestrator.flushLogs();
         const task = server!.db.getTask(id)!;
-        const child = task.logs.find((log) => log.stream === 'stdout' && log.text.startsWith('{"childPid":'));
+        const { logs } = server!.db.getTaskLogs(id, 0, 50);
+        const child = logs.find((log) => log.stream === 'stdout' && log.text.startsWith('{"childPid":'));
         expect(child).toBeDefined();
         tasks.push({ id, pid: task.process!.pid, childPid: JSON.parse(child!.text).childPid });
       }, { timeout: 7000 });
