@@ -22,12 +22,25 @@ export function windowsSystemTool(...parts: string[]): string {
   return path.join(root, 'System32', ...parts);
 }
 
+function pidGone(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+}
+
 export async function terminateProcessTree(pid: number): Promise<void> {
   if (process.platform === 'win32') {
-    await runFile(windowsSystemTool('taskkill.exe'), ['/PID', String(pid), '/T', '/F'], {
-      timeout: GRACE_MS,
-      windowsHide: true,
-    });
+    try {
+      await runFile(windowsSystemTool('taskkill.exe'), ['/PID', String(pid), '/T', '/F'], {
+        timeout: GRACE_MS,
+        windowsHide: true,
+      });
+    } catch (error) {
+      if (!pidGone(pid)) throw error;
+    }
     return;
   }
 
