@@ -1,0 +1,19 @@
+[package]
+name = "agenthub-desktop"
+version = "1.0.0"
+description = "AgentHub — Multi-Account AI CLI Agent Command Center (Windows Desktop Shell)"
+authors = ["NiK"]
+edition = "2021"
+
+[lib]
+name = "agenthub_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-notification = "2"

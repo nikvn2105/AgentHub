@@ -1,0 +1,22 @@
+{
+  "name": "agenthub",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AgentHub — Multi-Account AI CLI Agent Command Center (Codex Pool, AGY, Claude) with Lead Agent MCP Orchestrator, 3-Layer Quota Engine, Tauri v2 Desktop & iPhone PWA",
+  "workspaces": [
+    "packages/shared",
+    "packages/daemon",
+    "packages/web-ui"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace=@agenthub/shared && npm run build --workspace=@agenthub/daemon && npm run build --workspace=@agenthub/web-ui",
+    "typecheck": "npm run build --workspace=@agenthub/shared && npm run typecheck --workspace=@agenthub/shared && npm run typecheck --workspace=@agenthub/daemon && npm run typecheck --workspace=@agenthub/web-ui",
+    "test": "npm run test --workspace=@agenthub/daemon",
+    "dev:daemon": "npm run dev --workspace=@agenthub/daemon",
+    "dev:web": "npm run dev --workspace=@agenthub/web-ui",
+    "start": "npm run start --workspace=@agenthub/daemon"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

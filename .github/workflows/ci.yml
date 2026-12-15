@@ -1,0 +1,78 @@
+name: AgentHub CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test-and-build-core:
+    name: Core Typecheck, Build & Tests (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Typecheck all packages
+        run: npm run typecheck
+
+      - name: Build shared, daemon, and web-ui
+        run: npm run build
+
+      - name: Run full automated test suite
+        run: npm test
+
+  build-desktop-windows:
+    name: Windows Tauri v2 Desktop Build
+    runs-on: windows-latest
+    needs: test-and-build-core
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install workspace dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build shared, daemon, and web-ui
+        run: npm run build
+
+      - name: Install desktop Tauri CLI
+        working-directory: packages/desktop
+        run: npm install --no-audit --no-fund
+
+      - name: Cargo check (zero warnings)
+        working-directory: packages/desktop/src-tauri
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check
+
+      - name: Build Windows Tauri v2 installer (.msi & .exe)
+        working-directory: packages/desktop
+        run: npx tauri build
+
+      - name: Upload Windows installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: agenthub-windows-installers
+          path: |
+            packages/desktop/src-tauri/target/release/bundle/msi/*.msi
+            packages/desktop/src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error

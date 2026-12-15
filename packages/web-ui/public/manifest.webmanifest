@@ -1,0 +1,18 @@
+{
+  "name": "AgentHub Command Center",
+  "short_name": "AgentHub",
+  "description": "Trung tâm điều phối đa tài khoản AI CLI Agent (Codex Pool, AGY, Claude) với Lead Agent MCP & Quota 3 tầng.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090d16",
+  "theme_color": "#090d16",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

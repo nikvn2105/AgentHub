@@ -1,0 +1,533 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import express, { NextFunction, Request, Response } from 'express';
+import cors from 'cors';
+import { WebSocket, WebSocketServer } from 'ws';
+import { AgentProfile, HubSettings, WsEvent } from '@agenthub/shared';
+import { AgentHubDatabase } from '../db/database.js';
+import { CodexPoolManager } from '../agents/codex-pool.js';
+import { AgentProcessRunner, LocalProcessRunner } from '../agents/process-runner.js';
+import { GitWorktreeManager } from '../git/worktree-manager.js';
+import { HybridQuotaEngine, ProbeCommandExecutor } from '../quota/quota-engine.js';
+import { CriticEvaluator, LeadOrchestrator } from '../orchestrator/lead-orchestrator.js';
+import { JsonRpcRequest, LocalMcpServer } from '../orchestrator/mcp-server.js';
+import { RemoteAuthManager } from '../security/remote-auth.js';
+
+export interface CreateDaemonAppOptions {
+  dbPath?: string | null;
+  webUiDistDir?: string;
+  probeExecutor?: ProbeCommandExecutor;
+  processRunner?: AgentProcessRunner;
+  criticEvaluator?: CriticEvaluator;
+  startWatcher?: boolean;
+  forceRemoteAuth?: boolean;
+}
+
+export interface AgentHubServerContext {
+  app: express.Express;
+  server: http.Server;
+  wss: WebSocketServer;
+  db: AgentHubDatabase;
+  pool: CodexPoolManager;
+  quota: HybridQuotaEngine;
+  worktrees: GitWorktreeManager;
+  orchestrator: LeadOrchestrator;
+  mcp: LocalMcpServer;
+  auth: RemoteAuthManager;
+  broadcast: (event: WsEvent) => void;
+  close: () => Promise<void>;
+}
+
+function isLocalAddress(req: http.IncomingMessage, forceRemoteAuth: boolean): boolean {
+  if (forceRemoteAuth) return false;
+  if (req.headers['x-forwarded-for']) return false;
+  const addr = req.socket.remoteAddress || '';
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+function getClientKey(req: Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) {
+    return fwd.split(',')[0].trim();
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
+
+function extractBearerToken(req: Request): string | undefined {
+  const header = req.headers.authorization;
+  if (header && header.startsWith('Bearer ')) {
+    return header.slice(7).trim();
+  }
+  return undefined;
+}
+
+export async function createAgentHubServer(
+  options: CreateDaemonAppOptions = {},
+): Promise<AgentHubServerContext> {
+  const db = await AgentHubDatabase.create(options.dbPath ?? null);
+  const pool = new CodexPoolManager(db);
+  const worktrees = new GitWorktreeManager();
+  const auth = new RemoteAuthManager(db);
+  const runner = options.processRunner ?? new LocalProcessRunner();
+
+  const clients = new Set<WebSocket>();
+  const broadcast = (event: WsEvent): void => {
+    const payload = JSON.stringify(event);
+    for (const ws of clients) {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(payload);
+      }
+    }
+  };
+
+  const quota = new HybridQuotaEngine(db, pool, options.probeExecutor);
+  quota.onQuotaUpdate((snapshot) => {
+    broadcast({ type: 'quota_updated', snapshot });
+  });
+  quota.onQuotaDelta((delta) => {
+    broadcast({ type: 'quota_delta', delta });
+  });
+  if (options.startWatcher !== false) {
+    quota.startWatcher();
+  }
+
+  const orchestrator = new LeadOrchestrator(
+    db,
+    pool,
+    quota,
+    worktrees,
+    runner,
+    broadcast,
+    options.criticEvaluator,
+  );
+  const mcp = new LocalMcpServer(orchestrator);
+
+  const app = express();
+  app.use(cors());
+  app.use(express.json({ limit: '5mb' }));
+
+  const forceRemoteAuth = Boolean(options.forceRemoteAuth);
+
+  // Public health check
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      service: 'agenthub-daemon',
+      version: '1.0.0',
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // Public pairing code exchange (rate-limited)
+  app.post('/api/remote/pair', (req, res) => {
+    const code = String(req.body?.code ?? '').trim();
+    const deviceName = String(req.body?.deviceName ?? 'iPhone Safari');
+    const ua = String(req.headers['user-agent'] ?? 'unknown');
+    const result = auth.exchangePairingCode(code, deviceName, ua, getClientKey(req));
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({
+      token: result.token,
+      device: result.device,
+    });
+  });
+
+  // Auth middleware for all other /api and /mcp endpoints
+  const requireAuth = (req: Request, res: Response, next: NextFunction): void => {
+    if (isLocalAddress(req, forceRemoteAuth)) {
+      next();
+      return;
+    }
+    const token = extractBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Yêu cầu đăng nhập qua QR Pairing.' });
+      return;
+    }
+    const payload = auth.verifyJwt(token, 'remote');
+    if (!payload) {
+      res.status(401).json({ error: 'Token từ xa không hợp lệ hoặc thiết bị đã bị thu hồi.' });
+      return;
+    }
+    next();
+  };
+
+  app.use('/api', requireAuth);
+  app.use('/mcp', requireAuth);
+
+  // Bootstrap state
+  app.get('/api/state', (_req, res) => {
+    res.json({
+      settings: db.getSettings(),
+      profiles: db.listProfiles(),
+      snapshots: quota.getLatestSnapshots(),
+      tasks: db.listTasks(50),
+      approvals: db.listApprovals(),
+      chat: db.listChatMessages(150),
+      devices: auth.listDevices(),
+      hasShellPin: auth.hasShellPin(),
+      deltas: db.listQuotaDeltas(30),
+    });
+  });
+
+  // Profiles CRUD
+  app.get('/api/profiles', (_req, res) => {
+    res.json({ profiles: db.listProfiles() });
+  });
+
+  app.post('/api/profiles', (req, res) => {
+    const body = req.body as Partial<AgentProfile>;
+    if (!body.id || !body.name || !body.cliCommand) {
+      res.status(400).json({ error: 'Thiếu trường bắt buộc: id, name, cliCommand.' });
+      return;
+    }
+    const profile: AgentProfile = {
+      id: body.id.trim(),
+      name: body.name.trim(),
+      provider: body.provider ?? 'custom',
+      enabled: body.enabled ?? true,
+      poolGroup: body.poolGroup ?? null,
+      codexHome: body.codexHome,
+      cliCommand: body.cliCommand.trim(),
+      cliArgs: Array.isArray(body.cliArgs) ? body.cliArgs : [],
+      quotaProbeCommand: body.quotaProbeCommand ?? `${body.cliCommand.trim()} status`,
+      env: body.env,
+      cooldownUntil: null,
+      cooldownReason: null,
+      lastError: null,
+    };
+    db.upsertProfile(profile);
+    quota.refreshWatcherTargets();
+    const profiles = db.listProfiles();
+    broadcast({ type: 'profiles_updated', profiles });
+    res.status(201).json({ profile });
+  });
+
+  app.put('/api/profiles/:id', (req, res) => {
+    const existing = db.getProfile(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Không tìm thấy agent profile.' });
+      return;
+    }
+    const updated: AgentProfile = {
+      ...existing,
+      ...(req.body as Partial<AgentProfile>),
+      id: existing.id,
+    };
+    db.upsertProfile(updated);
+    quota.refreshWatcherTargets();
+    const profiles = db.listProfiles();
+    broadcast({ type: 'profiles_updated', profiles });
+    res.json({ profile: updated });
+  });
+
+  app.delete('/api/profiles/:id', (req, res) => {
+    const deleted = db.deleteProfile(req.params.id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Không tìm thấy agent profile.' });
+      return;
+    }
+    quota.refreshWatcherTargets();
+    const profiles = db.listProfiles();
+    broadcast({ type: 'profiles_updated', profiles });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/profiles/:id/test-probe', async (req, res) => {
+    try {
+      const snapshot = await quota.preCheck(req.params.id, {
+        forceRefresh: true,
+        source: 'manual',
+      });
+      res.json({ snapshot });
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/profiles/:id/clear-cooldown', (req, res) => {
+    const existing = db.getProfile(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Không tìm thấy agent profile.' });
+      return;
+    }
+    const updated = db.upsertProfile({
+      ...existing,
+      cooldownUntil: null,
+      cooldownReason: null,
+    });
+    broadcast({ type: 'profiles_updated', profiles: db.listProfiles() });
+    res.json({ profile: updated });
+  });
+
+  // Quota endpoints
+  app.get('/api/quota', (_req, res) => {
+    res.json({
+      snapshots: quota.getLatestSnapshots(),
+      deltas: db.listQuotaDeltas(30),
+    });
+  });
+
+  app.post('/api/quota/refresh', async (_req, res) => {
+    const map = await quota.preCheckAll(true);
+    const snapshots: Record<string, unknown> = {};
+    for (const [k, v] of map.entries()) snapshots[k] = v;
+    res.json({ snapshots });
+  });
+
+  app.get('/api/quota/history', (req, res) => {
+    const agentId = typeof req.query.agentId === 'string' ? req.query.agentId : undefined;
+    res.json({ history: db.listQuotaHistory(agentId, 100) });
+  });
+
+  // Settings
+  app.get('/api/settings', (_req, res) => {
+    res.json({ settings: db.getSettings() });
+  });
+
+  app.put('/api/settings', (req, res) => {
+    const current = db.getSettings();
+    const body = req.body as Partial<HubSettings>;
+    const updated: HubSettings = {
+      ...current,
+      ...body,
+      codexPool: {
+        ...current.codexPool,
+        ...(body.codexPool ?? {}),
+      },
+    };
+    db.saveSettings(updated);
+    broadcast({ type: 'settings_updated', settings: updated });
+    res.json({ settings: updated });
+  });
+
+  // Tasks
+  app.get('/api/tasks', (_req, res) => {
+    res.json({ tasks: db.listTasks(100) });
+  });
+
+  app.post('/api/tasks/dispatch', async (req, res) => {
+    const { title, prompt, repoPath, executorTarget, criticAgentId } = req.body as Record<
+      string,
+      unknown
+    >;
+    if (!prompt || typeof prompt !== 'string') {
+      res.status(400).json({ error: 'Thiếu nội dung prompt cho task.' });
+      return;
+    }
+    const result = await orchestrator.dispatchTask({
+      title: typeof title === 'string' && title.trim() ? title.trim() : prompt.slice(0, 64),
+      prompt,
+      repoPath: typeof repoPath === 'string' ? repoPath : undefined,
+      executorTarget: typeof executorTarget === 'string' ? executorTarget : undefined,
+      criticAgentId: typeof criticAgentId === 'string' ? criticAgentId : undefined,
+    });
+    res.json(result);
+  });
+
+  app.get('/api/tasks/:id', (req, res) => {
+    const task = orchestrator.getTaskStatus(req.params.id);
+    if (!task) {
+      res.status(404).json({ error: 'Không tìm thấy task.' });
+      return;
+    }
+    res.json({ task });
+  });
+
+  app.get('/api/tasks/:id/diff', async (req, res) => {
+    try {
+      const diff = await orchestrator.readTaskDiff(req.params.id);
+      res.json({ taskId: req.params.id, diff });
+    } catch (err: unknown) {
+      res.status(404).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // Raw PTY / Stdin input — requires separate Shell PIN for remote clients!
+  app.post('/api/tasks/:id/input', (req, res) => {
+    if (!isLocalAddress(req, forceRemoteAuth)) {
+      const shellToken =
+        typeof req.headers['x-shell-token'] === 'string' ? req.headers['x-shell-token'] : undefined;
+      if (!auth.verifyShellAccess(shellToken)) {
+        res.status(403).json({
+          error: 'Yêu cầu mở khóa Shell PIN trước khi gửi lệnh trực tiếp vào Terminal từ xa.',
+          requiresShellPin: true,
+        });
+        return;
+      }
+    }
+    const input = String(req.body?.input ?? '');
+    const result = orchestrator.sendFollowup(req.params.id, input);
+    res.json(result);
+  });
+
+  app.post('/api/tasks/:id/kill', (req, res) => {
+    const killed = orchestrator.killTask(req.params.id);
+    res.json({ ok: true, killed });
+  });
+
+  app.post('/api/tasks/:id/critic', async (req, res) => {
+    try {
+      const review = await orchestrator.askCritic(
+        req.params.id,
+        typeof req.body?.criticAgentId === 'string' ? req.body.criticAgentId : undefined,
+      );
+      res.json({ review });
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/kill-switch', (_req, res) => {
+    const killedTaskIds = orchestrator.triggerKillSwitch();
+    res.json({ ok: true, killedTaskIds });
+  });
+
+  // Approvals
+  app.get('/api/approvals', (_req, res) => {
+    res.json({ approvals: db.listApprovals() });
+  });
+
+  app.post('/api/approvals/:id/resolve', async (req, res) => {
+    const decision = req.body?.decision === 'approved' ? 'approved' : 'rejected';
+    try {
+      const result = await orchestrator.resolveApproval(req.params.id, decision);
+      res.json(result);
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // Chat with Lead Agent
+  app.get('/api/chat', (_req, res) => {
+    res.json({ messages: db.listChatMessages(200) });
+  });
+
+  app.post('/api/chat', async (req, res) => {
+    const content = String(req.body?.content ?? '').trim();
+    if (!content) {
+      res.status(400).json({ error: 'Nội dung tin nhắn không được để trống.' });
+      return;
+    }
+    const result = await orchestrator.handleLeadChat(content);
+    res.json(result);
+  });
+
+  // Remote Pairing & Shell PIN management
+  app.post('/api/remote/pairing', async (req, res) => {
+    const settings = db.getSettings();
+    const baseUrl =
+      typeof req.body?.baseUrl === 'string' && req.body.baseUrl.trim()
+        ? req.body.baseUrl.trim()
+        : settings.remotePublicUrl || `http://localhost:${settings.remotePort}`;
+    const session = await auth.createPairingSession(baseUrl);
+    res.json(session);
+  });
+
+  app.get('/api/remote/devices', (_req, res) => {
+    res.json({ devices: auth.listDevices(), hasShellPin: auth.hasShellPin() });
+  });
+
+  app.post('/api/remote/devices/:id/revoke', (req, res) => {
+    const ok = auth.revokeDevice(req.params.id);
+    if (!ok) {
+      res.status(404).json({ error: 'Không tìm thấy thiết bị.' });
+      return;
+    }
+    res.json({ ok: true, devices: auth.listDevices() });
+  });
+
+  app.post('/api/remote/shell-pin', (req, res) => {
+    const pin = String(req.body?.pin ?? '');
+    try {
+      auth.setShellPin(pin);
+      res.json({ ok: true, hasShellPin: true });
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/remote/shell-unlock', (req, res) => {
+    const pin = String(req.body?.pin ?? '');
+    const token = extractBearerToken(req);
+    if (isLocalAddress(req, forceRemoteAuth) && !token) {
+      const check = auth.verifyShellPin(pin, getClientKey(req));
+      if (!check.ok) {
+        res.status(check.status).json({ error: check.error });
+        return;
+      }
+      res.json({ ok: true, shellToken: 'local-trusted', expiresAt: new Date(Date.now() + 900_000).toISOString() });
+      return;
+    }
+    if (!token) {
+      res.status(401).json({ error: 'Thiếu token phiên từ xa.' });
+      return;
+    }
+    const result = auth.unlockShellSession(token, pin, getClientKey(req));
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json(result);
+  });
+
+  // Local MCP Server JSON-RPC 2.0 endpoint
+  app.post('/mcp', async (req, res) => {
+    const rpcReq = req.body as JsonRpcRequest;
+    const response = await mcp.handleJsonRpc(rpcReq);
+    res.json(response);
+  });
+
+  // Static Web UI serving (for Tauri Desktop & iPhone PWA)
+  const webUiDir = options.webUiDistDir;
+  if (webUiDir && fs.existsSync(webUiDir)) {
+    app.use(express.static(webUiDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(webUiDir, 'index.html'));
+    });
+  }
+
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ server, path: '/ws' });
+
+  wss.on('connection', (ws, req) => {
+    if (!isLocalAddress(req, forceRemoteAuth)) {
+      const url = new URL(req.url || '/ws', 'http://localhost');
+      const token = url.searchParams.get('token') ?? '';
+      if (!auth.verifyJwt(token, 'remote')) {
+        ws.close(4401, 'Unauthorized');
+        return;
+      }
+    }
+    clients.add(ws);
+    ws.on('close', () => clients.delete(ws));
+  });
+
+  const close = async (): Promise<void> => {
+    quota.stopWatcher();
+    runner.killAll();
+    for (const ws of clients) {
+      ws.close();
+    }
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    db.close();
+  };
+
+  return {
+    app,
+    server,
+    wss,
+    db,
+    pool,
+    quota,
+    worktrees,
+    orchestrator,
+    mcp,
+    auth,
+    broadcast,
+    close,
+  };
+}
