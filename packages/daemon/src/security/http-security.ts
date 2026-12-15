@@ -127,7 +127,11 @@ export function createHostAndOriginMiddleware(
       res.setHeader('Access-Control-Allow-Origin', originHeader);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Shell-Token');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Authorization, Content-Type, X-Shell-Token, Mcp-Session-Id, MCP-Protocol-Version',
+      );
+      res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
 
       if (req.method === 'OPTIONS') {
         res.status(204).end();

@@ -209,12 +209,24 @@ export const ROUTE_POLICIES: ReadonlyArray<RoutePolicy> = [
     description: 'Unlock remote PTY shell session with Shell PIN',
   },
 
-  // Local MCP JSON-RPC endpoint (Admin + Agent only)
+  // Local MCP Streamable HTTP endpoint (Admin + Agent only)
   {
     method: 'POST',
     pattern: '/mcp',
     allowedScopes: ['admin', 'agent'],
-    description: 'MCP JSON-RPC 2.0 tool endpoint',
+    description: 'MCP Streamable HTTP JSON-RPC POST endpoint',
+  },
+  {
+    method: 'GET',
+    pattern: '/mcp',
+    allowedScopes: ['admin', 'agent'],
+    description: 'MCP Streamable HTTP SSE GET endpoint',
+  },
+  {
+    method: 'DELETE',
+    pattern: '/mcp',
+    allowedScopes: ['admin', 'agent'],
+    description: 'MCP Streamable HTTP session termination endpoint',
   },
 ];
 
