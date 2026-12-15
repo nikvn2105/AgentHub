@@ -25,6 +25,7 @@ export function getAllowedOrigins(port: number, publicUrl?: string): Set<string>
   const origins = new Set<string>([
     'http://tauri.localhost',
     'https://tauri.localhost',
+    'tauri://localhost',
     `http://127.0.0.1:${port}`,
     `http://localhost:${port}`,
     `http://[::1]:${port}`,
@@ -49,6 +50,8 @@ export function getAllowedOrigins(port: number, publicUrl?: string): Set<string>
 }
 
 export function isAllowedOrigin(origin: string, port: number, publicUrl?: string): boolean {
+  const trimmed = origin.trim().toLowerCase();
+  if (trimmed === 'tauri://localhost') return true;
   let normalized: string;
   try {
     const parsed = new URL(origin);
