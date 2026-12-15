@@ -1,11 +1,11 @@
 import { ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { stripVTControlCharacters } from 'node:util';
 import type { TaskProcessInfo } from '@agenthub/shared';
+import { createPromptDirectory, removePromptDirectory } from './prompt-file.js';
 import { readProcessIdentity } from './process-identity.js';
 import { spawnExecutable } from './executable.js';
 import { terminateProcessTree } from './process-tree.js';
@@ -71,7 +71,7 @@ export class LocalProcessRunner implements AgentProcessRunner {
     const cleanupPrompt = () => {
       if (!promptDir) return;
       try {
-        fs.rmSync(promptDir, { recursive: true, force: true });
+        removePromptDirectory(promptDir);
       } catch (error) {
         callbacks.onError(error as Error);
       }
@@ -81,7 +81,7 @@ export class LocalProcessRunner implements AgentProcessRunner {
     try {
       let args = invocation.args;
       if (invocation.promptFile !== undefined) {
-        promptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agenthub-prompt-'));
+        promptDir = createPromptDirectory();
         const promptPath = path.join(promptDir, 'prompt.txt');
         fs.writeFileSync(promptPath, invocation.promptFile, { encoding: 'utf8', mode: 0o600 });
         args = args.map((arg) => arg === '{promptFile}' ? promptPath : arg);
@@ -107,7 +107,11 @@ export class LocalProcessRunner implements AgentProcessRunner {
 
     child.once('spawn', () => {
       if (!child.pid || !callbacks.onSpawn) return;
-      const info = { pid: child.pid, startedAt: new Date().toISOString() };
+      const info: TaskProcessInfo = {
+        pid: child.pid,
+        startedAt: new Date().toISOString(),
+        ...(promptDir ? { promptDirectory: promptDir } : {}),
+      };
       callbacks.onSpawn(info);
       void readProcessIdentity(child.pid).then((identity) => {
         if (identity && !active.exitSeen) callbacks.onSpawn?.({ ...info, identity });

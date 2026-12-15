@@ -108,6 +108,7 @@ export interface TaskProcessInfo {
   pid: number;
   startedAt: string;
   identity?: string;
+  promptDirectory?: string;
 }
 
 export interface TaskRecord {

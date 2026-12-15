@@ -402,6 +402,7 @@ export class LeadOrchestrator {
           processError = true;
         },
         onExit: (code) => {
+          if (task.process) delete task.process.promptDirectory;
           resolve({ exitCode: processError ? 1 : code, hit429 });
         },
       });

@@ -1,4 +1,5 @@
 import { AgentHubDatabase } from '../db/database.js';
+import { removePromptDirectory } from './prompt-file.js';
 import { readProcessIdentity } from './process-identity.js';
 import { terminateProcessTree } from './process-tree.js';
 
@@ -19,6 +20,15 @@ export async function recoverInterruptedTasks(db: AgentHubDatabase): Promise<voi
       }
     } else if (saved) {
       message += ` Thiếu thông tin xác minh cho PID ${saved.pid}.`;
+    }
+
+    if (saved?.promptDirectory) {
+      try {
+        removePromptDirectory(saved.promptDirectory);
+        delete saved.promptDirectory;
+      } catch {
+        message += ' Không thể xóa file prompt tạm.';
+      }
     }
 
     const now = new Date().toISOString();
