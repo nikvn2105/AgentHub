@@ -84,6 +84,7 @@ export function createDefaultSettings(): HubSettings {
     enableRemoteBind: false,
     trustProxy: false,
     trustedProxies: ['127.0.0.1', '::1', '::ffff:127.0.0.1'],
+    allowedWorkspaceRoots: [],
     remotePort: 4789,
     remotePublicUrl: '',
     repos: [],

@@ -16,6 +16,7 @@ import { AgentProcessRunner, LocalProcessRunner } from '../agents/process-runner
 import { GitWorktreeManager } from '../git/worktree-manager.js';
 import { HybridQuotaEngine } from '../quota/quota-engine.js';
 import { clampHandoffLoops } from '../security/validation.js';
+import { validateWorkspaceRepoPath } from '../security/workspace-guard.js';
 
 export type WsBroadcaster = (event: WsEvent) => void;
 
@@ -102,14 +103,19 @@ export class LeadOrchestrator {
   }
 
   private resolveRepoPath(inputPath?: string): string {
-    if (inputPath && inputPath.trim()) return inputPath.trim();
     const settings = this.db.getSettings();
-    if (settings.activeRepoId) {
+    let candidate: string;
+    if (inputPath && inputPath.trim()) {
+      candidate = inputPath.trim();
+    } else if (settings.activeRepoId) {
       const repo = settings.repos.find((r) => r.id === settings.activeRepoId);
-      if (repo) return repo.path;
+      candidate = repo ? repo.path : settings.repos[0]?.path ?? process.cwd();
+    } else if (settings.repos.length > 0) {
+      candidate = settings.repos[0].path;
+    } else {
+      candidate = process.cwd();
     }
-    if (settings.repos.length > 0) return settings.repos[0].path;
-    return process.cwd();
+    return validateWorkspaceRepoPath(candidate, settings.allowedWorkspaceRoots);
   }
 
   private async resolveExecutor(target: string): Promise<{
@@ -149,7 +155,6 @@ export class LeadOrchestrator {
     const leadAgentId = input.requestedByAgentId || settings.leadAgentId;
     const executorTarget = input.executorTarget || settings.executorTarget;
     const criticAgentId = input.criticAgentId !== undefined ? input.criticAgentId : settings.criticAgentId;
-    const repoPath = this.resolveRepoPath(input.repoPath);
 
     // 1. Advisory mode strictly blocks dispatch_task
     if (mode === 'advisory') {
@@ -159,6 +164,8 @@ export class LeadOrchestrator {
           'Chế độ Chỉ Tư vấn (advisory) đang bật: dispatch_task bị chặn hoàn toàn (read-only). Hãy chuyển sang "Hỏi trước khi giao" hoặc "Tự lái có rào chắn" để thực thi.',
       };
     }
+
+    const repoPath = this.resolveRepoPath(input.repoPath);
 
     const nowIso = new Date().toISOString();
     const taskId = `task_${crypto.randomBytes(6).toString('hex')}`;

@@ -187,6 +187,7 @@ export interface HubSettings {
   enableRemoteBind: boolean;
   trustProxy: boolean;
   trustedProxies: string[];
+  allowedWorkspaceRoots: string[];
   remotePort: number;
   remotePublicUrl: string;
   repos: RepoEntry[];

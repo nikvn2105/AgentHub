@@ -138,7 +138,7 @@ describe('Lead Agent MCP Orchestrator & Autonomy Modes', () => {
 
   it('requires user approval in supervised mode before executing', async () => {
     const settings = db.getSettings();
-    db.saveSettings({ ...settings, autonomyMode: 'supervised' });
+    db.saveSettings({ ...settings, autonomyMode: 'supervised', allowedWorkspaceRoots: ['/tmp'] });
 
     const orchestrator = new LeadOrchestrator(db, pool, quota, worktrees, runner);
     const dispatch = await orchestrator.dispatchTask({
@@ -163,7 +163,7 @@ describe('Lead Agent MCP Orchestrator & Autonomy Modes', () => {
 
   it('enforces maxHandoffLoops ceiling in autonomous mode with Executor -> Critic -> Fix loop', async () => {
     const settings = db.getSettings();
-    db.saveSettings({ ...settings, autonomyMode: 'autonomous', maxHandoffLoops: 3 });
+    db.saveSettings({ ...settings, autonomyMode: 'autonomous', maxHandoffLoops: 3, allowedWorkspaceRoots: ['/tmp'] });
 
     let criticCalls = 0;
     const strictCritic: CriticEvaluator = async (criticProfile, task) => {

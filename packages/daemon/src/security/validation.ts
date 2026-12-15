@@ -36,6 +36,7 @@ const ALLOWED_SETTINGS_KEYS = new Set([
   'enableRemoteBind',
   'trustProxy',
   'trustedProxies',
+  'allowedWorkspaceRoots',
   'remotePort',
   'remotePublicUrl',
   'repos',
@@ -228,6 +229,16 @@ export function validateSettingsPatch(
       return { ok: false, error: 'trustedProxies phải là mảng chuỗi IP.' };
     }
     patch.trustedProxies = rawBody.trustedProxies.map((v) => v.trim());
+  }
+
+  if ('allowedWorkspaceRoots' in rawBody) {
+    if (
+      !Array.isArray(rawBody.allowedWorkspaceRoots) ||
+      !rawBody.allowedWorkspaceRoots.every((v) => typeof v === 'string' && v.trim().length > 0)
+    ) {
+      return { ok: false, error: 'allowedWorkspaceRoots phải là mảng đường dẫn chuỗi hợp lệ.' };
+    }
+    patch.allowedWorkspaceRoots = rawBody.allowedWorkspaceRoots.map((v) => v.trim());
   }
 
   if ('remotePort' in rawBody) {

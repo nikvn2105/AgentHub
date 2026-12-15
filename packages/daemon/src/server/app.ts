@@ -377,14 +377,18 @@ export async function createAgentHubServer(
       res.status(400).json({ error: 'Thiếu nội dung prompt cho task.' });
       return;
     }
-    const result = await orchestrator.dispatchTask({
-      title: typeof title === 'string' && title.trim() ? title.trim() : prompt.slice(0, 64),
-      prompt,
-      repoPath: typeof repoPath === 'string' ? repoPath : undefined,
-      executorTarget: typeof executorTarget === 'string' ? executorTarget : undefined,
-      criticAgentId: typeof criticAgentId === 'string' ? criticAgentId : undefined,
-    });
-    res.json(result);
+    try {
+      const result = await orchestrator.dispatchTask({
+        title: typeof title === 'string' && title.trim() ? title.trim() : prompt.slice(0, 64),
+        prompt,
+        repoPath: typeof repoPath === 'string' ? repoPath : undefined,
+        executorTarget: typeof executorTarget === 'string' ? executorTarget : undefined,
+        criticAgentId: typeof criticAgentId === 'string' ? criticAgentId : undefined,
+      });
+      res.json(result);
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   app.get('/api/tasks/:id', (req, res) => {
