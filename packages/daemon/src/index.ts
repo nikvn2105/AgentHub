@@ -5,8 +5,25 @@ import { fileURLToPath } from 'node:url';
 import { HubSettings } from '@agenthub/shared';
 import { createAgentHubServer } from './server/app.js';
 
-const __filename = fileURLToPath(import.meta.url);
+const __filename = import.meta.url ? fileURLToPath(import.meta.url) : process.execPath;
 const __dirname = path.dirname(__filename);
+
+async function isSeaBinary(): Promise<boolean> {
+  try {
+    const sea = await import('node:sea');
+    return sea.isSea();
+  } catch {
+    return false;
+  }
+}
+
+function parsePortArg(argv: string[]): string | undefined {
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--port' && argv[i + 1]) return argv[i + 1];
+    if (argv[i].startsWith('--port=')) return argv[i].slice('--port='.length);
+  }
+  return undefined;
+}
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 
@@ -57,12 +74,30 @@ async function main(): Promise<void> {
   });
 
   const settings = ctx.db.getSettings();
-  const port = Number(process.env.AGENTHUB_PORT || process.env.PORT || settings.remotePort || 4789);
+  const port = Number(
+    parsePortArg(process.argv.slice(2)) ||
+      process.env.AGENTHUB_PORT ||
+      process.env.PORT ||
+      settings.remotePort ||
+      4789,
+  );
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Cổng daemon không hợp lệ: ${port}`);
+  }
   const { host, warning } = resolveBindHost(settings, process.env.AGENTHUB_HOST);
 
   if (warning) {
     console.warn(warning);
   }
+
+  ctx.server.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`[AgentHub Daemon] Cổng ${host}:${port} đã có tiến trình khác sử dụng.`);
+    } else {
+      console.error(`[AgentHub Daemon] Lỗi khởi động server: ${err.message}`);
+    }
+    process.exit(1);
+  });
 
   ctx.server.listen(port, host, () => {
     console.log(`[AgentHub Daemon] Listening on http://${host}:${port}`);
@@ -83,6 +118,8 @@ async function main(): Promise<void> {
 
 const isDirectRun =
   process.argv[1] !== undefined && path.resolve(process.argv[1]) === __filename;
-if (isDirectRun) {
-  void main();
-}
+void isSeaBinary().then((sea) => {
+  if (sea || isDirectRun) {
+    return main();
+  }
+});

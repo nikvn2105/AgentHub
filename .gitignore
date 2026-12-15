@@ -14,3 +14,4 @@ local.token
 *.sqlite-journal
 packages/desktop/src-tauri/target/
 packages/desktop/src-tauri/gen/
+packages/desktop/src-tauri/binaries/agenthub-daemon*
