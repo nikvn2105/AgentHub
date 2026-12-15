@@ -10,23 +10,26 @@ export interface CommandInvocation {
   promptFile?: string;
 }
 
+const INHERITED_ENV = new Set([
+  'PATH', 'PATHEXT', 'SystemRoot', 'COMSPEC', 'TEMP', 'TMP', 'USERPROFILE',
+  'APPDATA', 'LOCALAPPDATA', 'HOME', 'LANG', 'AGENTHUB_AGENT_TOKEN',
+].map((key) => process.platform === 'win32' ? key.toUpperCase() : key));
+
 export function buildIsolatedEnv(
   profile: AgentProfile,
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(baseEnv)) {
-    if (typeof v === 'string') {
-      env[k] = v;
-    }
+  const env: Record<string, string> = Object.create(null);
+  const envKey = (key: string) => process.platform === 'win32' ? key.toUpperCase() : key;
+  for (const [key, value] of Object.entries(baseEnv)) {
+    const name = envKey(key);
+    if (typeof value === 'string' && INHERITED_ENV.has(name)) env[name] = value;
   }
   if (profile.provider === 'codex' && profile.codexHome) {
     env.CODEX_HOME = profile.codexHome;
   }
-  if (profile.env) {
-    for (const [k, v] of Object.entries(profile.env)) {
-      env[k] = v;
-    }
+  for (const [key, value] of Object.entries(profile.env ?? {})) {
+    env[envKey(key)] = value;
   }
   env.NO_COLOR = '1';
   env.FORCE_COLOR = '0';
