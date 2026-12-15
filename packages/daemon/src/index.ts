@@ -67,11 +67,25 @@ async function main(): Promise<void> {
   const dbPath = path.join(dataDir, 'agenthub.sqlite');
   const webUiDistDir = path.resolve(__dirname, '../../web-ui/dist');
 
+  let ctxRef: Awaited<ReturnType<typeof createAgentHubServer>> | null = null;
+  let shutdownPromise: Promise<void> | null = null;
+  const shutdown = (): Promise<void> => {
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = (async () => {
+      console.log('\n[AgentHub Daemon] Shutting down cleanly...');
+      if (ctxRef) await ctxRef.close();
+      process.exit(0);
+    })();
+    return shutdownPromise;
+  };
+
   const ctx = await createAgentHubServer({
     dbPath,
     webUiDistDir,
     startWatcher: true,
+    onShutdown: shutdown,
   });
+  ctxRef = ctx;
 
   const settings = ctx.db.getSettings();
   const port = Number(
@@ -105,12 +119,6 @@ async function main(): Promise<void> {
     console.log(`[AgentHub Daemon] SQLite DB: ${dbPath}`);
     console.log(`[AgentHub Daemon] Local Admin Token file: ${ctx.localTokenPath}`);
   });
-
-  const shutdown = async () => {
-    console.log('\n[AgentHub Daemon] Shutting down cleanly...');
-    await ctx.close();
-    process.exit(0);
-  };
 
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());

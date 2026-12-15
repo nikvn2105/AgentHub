@@ -45,6 +45,7 @@ export interface CreateDaemonAppOptions {
   startWatcher?: boolean;
   forceRemoteAuth?: boolean;
   localTokenPath?: string;
+  onShutdown?: () => Promise<void> | void;
 }
 
 export interface AgentHubServerContext {
@@ -151,6 +152,20 @@ export async function createAgentHubServer(
       version: '1.0.0',
       timestamp: new Date().toISOString(),
     });
+  });
+
+  // Local admin-only graceful shutdown (used by Tauri desktop shell)
+  let shuttingDown = false;
+  app.post('/api/shutdown', (_req, res) => {
+    const firstCall = !shuttingDown;
+    shuttingDown = true;
+    res.status(200).json({ ok: true, shuttingDown: true });
+    if (firstCall) {
+      res.once('finish', () => {
+        const handler = options.onShutdown ?? close;
+        void Promise.resolve(handler()).catch(() => {});
+      });
+    }
   });
 
   // Public pairing code exchange (rate-limited)
