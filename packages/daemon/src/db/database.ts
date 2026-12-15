@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import initSqlJs, { Database as SqlJsDatabase, SqlValue } from 'sql.js';
+import type { DatabaseSync as NodeDatabaseSync, SQLInputValue } from 'node:sqlite';
 import {
   AgentProfile,
   ApprovalRequest,
@@ -41,44 +41,62 @@ export interface AuthLockoutRecord {
   updatedAt: string;
 }
 
-async function loadSqlJsConfig(): Promise<Parameters<typeof initSqlJs>[0]> {
-  try {
-    const sea = await import('node:sea');
-    if (sea.isSea()) {
-      const raw = sea.getRawAsset('sql-wasm.wasm');
-      if (raw instanceof ArrayBuffer) return { wasmBinary: raw };
-    }
-  } catch {
-    // Running outside Node SEA
-  }
-  return undefined;
-}
+type RowRecord = Record<string, unknown>;
+
+const { DatabaseSync } = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite');
 
 export class AgentHubDatabase {
-  private db!: SqlJsDatabase;
-  private filePath: string | null;
+  protected db: NodeDatabaseSync;
+  protected readonly filePath: string | null;
+  private closed = false;
 
   private constructor(filePath: string | null) {
     this.filePath = filePath;
+    if (filePath) {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      this.db = new DatabaseSync(filePath);
+    } else {
+      this.db = new DatabaseSync(':memory:');
+    }
+    this.configurePragmas();
   }
 
   static async create(filePath: string | null = null): Promise<AgentHubDatabase> {
     const instance = new AgentHubDatabase(filePath);
-    const SQL = await initSqlJs(await loadSqlJsConfig());
-    if (filePath && fs.existsSync(filePath)) {
-      const data = fs.readFileSync(filePath);
-      instance.db = new SQL.Database(data);
-    } else {
-      instance.db = new SQL.Database();
-    }
     instance.migrate();
     instance.seedDefaultsIfEmpty();
-    instance.persist();
     return instance;
   }
 
+  private configurePragmas(): void {
+    if (this.filePath) {
+      this.db.exec('PRAGMA journal_mode = WAL;');
+    }
+    this.db.exec(`
+      PRAGMA synchronous = NORMAL;
+      PRAGMA busy_timeout = 5000;
+      PRAGMA foreign_keys = ON;
+    `);
+  }
+
+  transaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback failure if transaction already aborted
+      }
+      throw error;
+    }
+  }
+
   private migrate(): void {
-    this.db.run(`
+    this.db.exec(`
       CREATE TABLE IF NOT EXISTS kv_store (
         key TEXT PRIMARY KEY,
         value_json TEXT NOT NULL,
@@ -167,42 +185,37 @@ export class AgentHubDatabase {
   }
 
   private seedDefaultsIfEmpty(): void {
-    const existingProfiles = this.listProfiles();
-    if (existingProfiles.length === 0) {
-      for (const profile of createDefaultProfiles()) {
-        this.upsertProfile(profile);
+    this.transaction(() => {
+      if (this.listProfiles().length === 0) {
+        for (const profile of createDefaultProfiles()) {
+          this.upsertProfile(profile);
+        }
       }
-    }
-    const existingSettings = this.getKv<HubSettings>('hub_settings');
-    if (!existingSettings) {
-      this.setKv('hub_settings', createDefaultSettings());
-    }
-  }
-
-  persist(): void {
-    if (!this.filePath) return;
-    const dir = path.dirname(this.filePath);
-    fs.mkdirSync(dir, { recursive: true });
-    const data = this.db.export();
-    const tmpPath = `${this.filePath}.tmp`;
-    fs.writeFileSync(tmpPath, Buffer.from(data));
-    fs.renameSync(tmpPath, this.filePath);
+      if (!this.getKv<HubSettings>('hub_settings')) {
+        this.setKv('hub_settings', createDefaultSettings());
+      }
+    });
   }
 
   close(): void {
-    this.persist();
+    if (this.closed) return;
+    this.closed = true;
+    if (this.filePath) {
+      try {
+        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      } catch {
+        // Ignore checkpoint error if DB is closing under contention
+      }
+    }
     this.db.close();
   }
 
-  private queryAll(sql: string, params: SqlValue[] = []): Record<string, SqlValue>[] {
-    const stmt = this.db.prepare(sql);
-    stmt.bind(params);
-    const rows: Record<string, SqlValue>[] = [];
-    while (stmt.step()) {
-      rows.push(stmt.getAsObject());
-    }
-    stmt.free();
-    return rows;
+  protected queryAll(sql: string, params: SQLInputValue[] = []): RowRecord[] {
+    return this.db.prepare(sql).all(...params) as RowRecord[];
+  }
+
+  protected run(sql: string, params: SQLInputValue[] = []): void {
+    this.db.prepare(sql).run(...params);
   }
 
   getKv<T>(key: string): T | null {
@@ -212,11 +225,11 @@ export class AgentHubDatabase {
   }
 
   setKv<T>(key: string, value: T): void {
-    this.db.run(
-      'INSERT OR REPLACE INTO kv_store (key, value_json, updated_at) VALUES (?, ?, ?)',
-      [key, JSON.stringify(value), new Date().toISOString()],
-    );
-    this.persist();
+    this.run('INSERT OR REPLACE INTO kv_store (key, value_json, updated_at) VALUES (?, ?, ?)', [
+      key,
+      JSON.stringify(value),
+      new Date().toISOString(),
+    ]);
   }
 
   getSettings(): HubSettings {
@@ -250,29 +263,27 @@ export class AgentHubDatabase {
   }
 
   upsertProfile(profile: AgentProfile): AgentProfile {
-    this.db.run(
-      'INSERT OR REPLACE INTO agent_profiles (id, data_json, updated_at) VALUES (?, ?, ?)',
-      [profile.id, JSON.stringify(profile), new Date().toISOString()],
-    );
-    this.persist();
+    this.run('INSERT OR REPLACE INTO agent_profiles (id, data_json, updated_at) VALUES (?, ?, ?)', [
+      profile.id,
+      JSON.stringify(profile),
+      new Date().toISOString(),
+    ]);
     return profile;
   }
 
   deleteProfile(id: string): boolean {
     const existed = this.getProfile(id) !== null;
-    this.db.run('DELETE FROM agent_profiles WHERE id = ?', [id]);
-    this.persist();
+    this.run('DELETE FROM agent_profiles WHERE id = ?', [id]);
     return existed;
   }
 
   saveQuotaSnapshot(snapshot: QuotaSnapshot): QuotaSnapshot {
     const id = snapshot.id ?? `qs_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const record: QuotaSnapshot = { ...snapshot, id };
-    this.db.run(
+    this.run(
       'INSERT OR REPLACE INTO quota_snapshots (id, agent_id, source, captured_at, data_json) VALUES (?, ?, ?, ?, ?)',
       [id, record.agentId, record.source, record.capturedAt, JSON.stringify(record)],
     );
-    this.persist();
     return record;
   }
 
@@ -291,19 +302,17 @@ export class AgentHubDatabase {
           'SELECT data_json FROM quota_snapshots WHERE agent_id = ? ORDER BY captured_at DESC LIMIT ?',
           [agentId, limit],
         )
-      : this.queryAll(
-          'SELECT data_json FROM quota_snapshots ORDER BY captured_at DESC LIMIT ?',
-          [limit],
-        );
+      : this.queryAll('SELECT data_json FROM quota_snapshots ORDER BY captured_at DESC LIMIT ?', [
+          limit,
+        ]);
     return rows.map((r) => JSON.parse(String(r.data_json)) as QuotaSnapshot);
   }
 
   saveQuotaDelta(delta: QuotaDelta): QuotaDelta {
-    this.db.run(
+    this.run(
       'INSERT OR REPLACE INTO quota_deltas (task_id, agent_id, computed_at, data_json) VALUES (?, ?, ?, ?)',
       [delta.taskId, delta.agentId, delta.computedAt, JSON.stringify(delta)],
     );
-    this.persist();
     return delta;
   }
 
@@ -316,11 +325,10 @@ export class AgentHubDatabase {
   }
 
   upsertTask(task: TaskRecord): TaskRecord {
-    this.db.run(
+    this.run(
       'INSERT OR REPLACE INTO tasks (id, status, created_at, updated_at, data_json) VALUES (?, ?, ?, ?, ?)',
       [task.id, task.status, task.createdAt, task.updatedAt, JSON.stringify(task)],
     );
-    this.persist();
     return task;
   }
 
@@ -338,16 +346,17 @@ export class AgentHubDatabase {
   }
 
   listActiveTasks(): TaskRecord[] {
-    const rows = this.queryAll("SELECT data_json FROM tasks WHERE status IN ('running', 'fixing', 'reviewing')");
+    const rows = this.queryAll(
+      "SELECT data_json FROM tasks WHERE status IN ('running', 'fixing', 'reviewing')",
+    );
     return rows.map((r) => JSON.parse(String(r.data_json)) as TaskRecord);
   }
 
   upsertApproval(approval: ApprovalRequest): ApprovalRequest {
-    this.db.run(
+    this.run(
       'INSERT OR REPLACE INTO approvals (id, status, created_at, data_json) VALUES (?, ?, ?, ?)',
       [approval.id, approval.status, approval.createdAt, JSON.stringify(approval)],
     );
-    this.persist();
     return approval;
   }
 
@@ -367,7 +376,7 @@ export class AgentHubDatabase {
   }
 
   recordApprovalAudit(entry: ApprovalAuditEntry): ApprovalAuditEntry {
-    this.db.run(
+    this.run(
       'INSERT INTO approval_audit_log (id, approval_id, decision, resolved_by, resolved_scope, resolved_device_id, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
       [
         entry.id,
@@ -379,7 +388,6 @@ export class AgentHubDatabase {
         entry.resolvedAt,
       ],
     );
-    this.persist();
     return entry;
   }
 
@@ -404,11 +412,11 @@ export class AgentHubDatabase {
   }
 
   addChatMessage(msg: ChatMessage): ChatMessage {
-    this.db.run(
-      'INSERT OR REPLACE INTO chat_messages (id, created_at, data_json) VALUES (?, ?, ?)',
-      [msg.id, msg.createdAt, JSON.stringify(msg)],
-    );
-    this.persist();
+    this.run('INSERT OR REPLACE INTO chat_messages (id, created_at, data_json) VALUES (?, ?, ?)', [
+      msg.id,
+      msg.createdAt,
+      JSON.stringify(msg),
+    ]);
     return msg;
   }
 
@@ -421,11 +429,10 @@ export class AgentHubDatabase {
   }
 
   upsertPairedDevice(device: PairedDevice): PairedDevice {
-    this.db.run(
+    this.run(
       'INSERT OR REPLACE INTO paired_devices (id, revoked, created_at, data_json) VALUES (?, ?, ?, ?)',
       [device.id, device.revoked ? 1 : 0, device.createdAt, JSON.stringify(device)],
     );
-    this.persist();
     return device;
   }
 
@@ -458,7 +465,7 @@ export class AgentHubDatabase {
   }
 
   upsertAuthLockout(record: AuthLockoutRecord): AuthLockoutRecord {
-    this.db.run(
+    this.run(
       'INSERT OR REPLACE INTO auth_lockouts (lock_key, failures, lockout_level, locked_until_ms, window_start_ms, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
       [
         record.lockKey,
@@ -469,17 +476,15 @@ export class AgentHubDatabase {
         record.updatedAt,
       ],
     );
-    this.persist();
     return record;
   }
 
   deleteAuthLockout(lockKey: string): void {
-    this.db.run('DELETE FROM auth_lockouts WHERE lock_key = ?', [lockKey]);
-    this.persist();
+    this.run('DELETE FROM auth_lockouts WHERE lock_key = ?', [lockKey]);
   }
 
   upsertRefreshToken(record: RefreshTokenRecord): RefreshTokenRecord {
-    this.db.run(
+    this.run(
       'INSERT OR REPLACE INTO refresh_tokens (device_id, token_hash, created_at, expires_at, revoked) VALUES (?, ?, ?, ?, ?)',
       [
         record.deviceId,
@@ -489,7 +494,6 @@ export class AgentHubDatabase {
         record.revoked ? 1 : 0,
       ],
     );
-    this.persist();
     return record;
   }
 
@@ -510,7 +514,6 @@ export class AgentHubDatabase {
   }
 
   revokeRefreshTokensForDevice(deviceId: string): void {
-    this.db.run('UPDATE refresh_tokens SET revoked = 1 WHERE device_id = ?', [deviceId]);
-    this.persist();
+    this.run('UPDATE refresh_tokens SET revoked = 1 WHERE device_id = ?', [deviceId]);
   }
 }
