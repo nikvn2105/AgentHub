@@ -1,3 +1,4 @@
+import os from 'node:os';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { AgentHubDatabase } from '../src/db/database.js';
 import { CodexPoolManager } from '../src/agents/codex-pool.js';
@@ -34,8 +35,9 @@ class MockProcessRunner implements AgentProcessRunner {
         this.inputs.push({ taskId, input });
         return true;
       },
-      kill: () => {
+      kill: async () => {
         this.killed.push(taskId);
+        return null;
       },
     };
   }
@@ -45,13 +47,9 @@ class MockProcessRunner implements AgentProcessRunner {
     return true;
   }
 
-  killTask(taskId: string): boolean {
+  async killTask(taskId: string): Promise<number | null> {
     this.killed.push(taskId);
-    return true;
-  }
-
-  killAll(): string[] {
-    return [];
+    return null;
   }
 
   hasRunning(): boolean {
@@ -138,13 +136,13 @@ describe('Lead Agent MCP Orchestrator & Autonomy Modes', () => {
 
   it('requires user approval in supervised mode before executing', async () => {
     const settings = db.getSettings();
-    db.saveSettings({ ...settings, autonomyMode: 'supervised', allowedWorkspaceRoots: ['/tmp'] });
+    db.saveSettings({ ...settings, autonomyMode: 'supervised', allowedWorkspaceRoots: [os.tmpdir()] });
 
     const orchestrator = new LeadOrchestrator(db, pool, quota, worktrees, runner);
     const dispatch = await orchestrator.dispatchTask({
       title: 'Fix CSS layout',
       prompt: 'Fix mobile nav spacing',
-      repoPath: '/tmp',
+      repoPath: os.tmpdir(),
     });
 
     expect(dispatch.status).toBe('pending_approval');
@@ -163,7 +161,7 @@ describe('Lead Agent MCP Orchestrator & Autonomy Modes', () => {
 
   it('enforces maxHandoffLoops ceiling in autonomous mode with Executor -> Critic -> Fix loop', async () => {
     const settings = db.getSettings();
-    db.saveSettings({ ...settings, autonomyMode: 'autonomous', maxHandoffLoops: 3, allowedWorkspaceRoots: ['/tmp'] });
+    db.saveSettings({ ...settings, autonomyMode: 'autonomous', maxHandoffLoops: 3, allowedWorkspaceRoots: [os.tmpdir()] });
 
     let criticCalls = 0;
     const strictCritic: CriticEvaluator = async (criticProfile, task) => {
@@ -191,7 +189,7 @@ describe('Lead Agent MCP Orchestrator & Autonomy Modes', () => {
     const dispatch = await orchestrator.dispatchTask({
       title: 'Autonomous loop test',
       prompt: 'Implement feature X',
-      repoPath: '/tmp',
+      repoPath: os.tmpdir(),
     });
     expect(dispatch.status).toBe('dispatched');
 

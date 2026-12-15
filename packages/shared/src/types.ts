@@ -22,6 +22,7 @@ export interface AgentProfile {
   codexHome?: string;
   cliCommand: string;
   cliArgs: string[];
+  promptInput?: 'stdin' | 'file';
   quotaProbeCommand: string;
   env?: Record<string, string>;
   cooldownUntil?: string | null;
@@ -84,6 +85,7 @@ export type TaskStatus =
   | 'fixing'
   | 'completed'
   | 'failed'
+  | 'interrupted'
   | 'killed'
   | 'rejected';
 
@@ -102,6 +104,13 @@ export interface CriticReview {
   reviewedAt: string;
 }
 
+export interface TaskProcessInfo {
+  pid: number;
+  startedAt: string;
+  identity?: string;
+  promptDirectory?: string;
+}
+
 export interface TaskRecord {
   id: string;
   title: string;
@@ -113,6 +122,7 @@ export interface TaskRecord {
   executorAgentId: string;
   criticAgentId: string | null;
   status: TaskStatus;
+  process?: TaskProcessInfo;
   autonomyMode: AutonomyMode;
   handoffLoop: number;
   maxHandoffLoops: number;
@@ -211,4 +221,4 @@ export type WsEvent =
   | { type: 'chat_message'; message: ChatMessage }
   | { type: 'settings_updated'; settings: HubSettings }
   | { type: 'profiles_updated'; profiles: AgentProfile[] }
-  | { type: 'kill_switch'; triggeredAt: string; killedTaskIds: string[] };
+  | { type: 'kill_switch'; triggeredAt: string; killedTaskIds: string[]; killedPids?: number[] };

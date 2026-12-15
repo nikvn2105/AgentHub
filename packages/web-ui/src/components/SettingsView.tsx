@@ -76,7 +76,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         name: newName.trim(),
         provider: newProvider,
         cliCommand: newCli.trim(),
-        quotaProbeCommand: newProbe.trim() || `${newCli.trim()} status`,
+        quotaProbeCommand: newProbe.trim() || undefined,
         poolGroup: newProvider === 'codex' ? 'codex-pool' : null,
       }),
     });

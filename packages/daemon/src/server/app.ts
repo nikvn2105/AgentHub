@@ -9,6 +9,7 @@ import { AgentProfile, HubSettings, WsEvent } from '@agenthub/shared';
 import { AgentHubDatabase } from '../db/database.js';
 import { CodexPoolManager } from '../agents/codex-pool.js';
 import { AgentProcessRunner, LocalProcessRunner } from '../agents/process-runner.js';
+import { recoverInterruptedTasks } from '../agents/recover-tasks.js';
 import { GitWorktreeManager } from '../git/worktree-manager.js';
 import { HybridQuotaEngine, ProbeCommandExecutor } from '../quota/quota-engine.js';
 import { CriticEvaluator, LeadOrchestrator } from '../orchestrator/lead-orchestrator.js';
@@ -68,6 +69,7 @@ export async function createAgentHubServer(
   options: CreateDaemonAppOptions = {},
 ): Promise<AgentHubServerContext> {
   const db = await AgentHubDatabase.create(options.dbPath ?? null);
+  await recoverInterruptedTasks(db);
   let ephemeralTokenDir: string | null = null;
   let localTokenPath: string;
   if (options.localTokenPath || process.env.AGENTHUB_LOCAL_TOKEN_PATH) {
@@ -232,6 +234,7 @@ export async function createAgentHubServer(
     }
     const body = checked.data;
     const cliCommand = body.cliCommand!;
+    const probeCommand = /\s/.test(cliCommand) ? `"${cliCommand}"` : cliCommand;
     const profile: AgentProfile = {
       id: body.id!,
       name: body.name!,
@@ -241,7 +244,8 @@ export async function createAgentHubServer(
       codexHome: body.codexHome,
       cliCommand,
       cliArgs: body.cliArgs ?? [],
-      quotaProbeCommand: body.quotaProbeCommand ?? `${cliCommand} status`,
+      promptInput: body.promptInput,
+      quotaProbeCommand: body.quotaProbeCommand ?? `${probeCommand} status`,
       env: body.env,
       cooldownUntil: null,
       cooldownReason: null,
@@ -428,9 +432,13 @@ export async function createAgentHubServer(
     res.json(result);
   });
 
-  app.post('/api/tasks/:id/kill', (req, res) => {
-    const killed = orchestrator.killTask(req.params.id);
-    res.json({ ok: true, killed });
+  app.post('/api/tasks/:id/kill', async (req, res) => {
+    try {
+      const result = await orchestrator.killTask(req.params.id);
+      res.json({ ok: true, ...result });
+    } catch {
+      res.status(500).json({ ok: false, error: 'Không thể xác nhận cây tiến trình đã dừng.' });
+    }
   });
 
   app.post('/api/tasks/:id/critic', async (req, res) => {
@@ -445,9 +453,13 @@ export async function createAgentHubServer(
     }
   });
 
-  app.post('/api/kill-switch', (_req, res) => {
-    const killedTaskIds = orchestrator.triggerKillSwitch();
-    res.json({ ok: true, killedTaskIds });
+  app.post('/api/kill-switch', async (_req, res) => {
+    const result = await orchestrator.triggerKillSwitch();
+    res.status(result.failedTaskIds.length ? 500 : 200).json({
+      ok: result.failedTaskIds.length === 0,
+      ...result,
+      ...(result.failedTaskIds.length ? { error: 'Không thể xác nhận mọi cây tiến trình đã dừng.' } : {}),
+    });
   });
 
   // Approvals
@@ -643,7 +655,7 @@ export async function createAgentHubServer(
 
   const close = async (): Promise<void> => {
     quota.stopWatcher();
-    runner.killAll();
+    await orchestrator.triggerKillSwitch();
     for (const ws of clients) {
       ws.close();
     }

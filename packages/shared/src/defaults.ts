@@ -1,3 +1,5 @@
+import os from 'node:os';
+import path from 'node:path';
 import { AgentProfile, HubSettings } from './types.js';
 
 export function resolveCodexHomePath(
@@ -5,12 +7,23 @@ export function resolveCodexHomePath(
   platform: NodeJS.Platform = process.platform,
   env: Record<string, string | undefined> = process.env,
 ): string {
+  const paths = platform === 'win32' ? path.win32 : path.posix;
+  const home = () => {
+    const directory = (platform === 'win32' ? env.USERPROFILE : env.HOME)?.trim() || os.homedir();
+    if (!directory || !paths.isAbsolute(directory)) {
+      throw new Error('Không tìm thấy thư mục người dùng tuyệt đối để đặt CODEX_HOME.');
+    }
+    return directory;
+  };
+
   if (platform === 'win32') {
-    const localAppData = env.LOCALAPPDATA || 'C:\\Users\\User\\AppData\\Local';
-    return `${localAppData}\\AgentHub\\profiles\\${accountId}`;
+    const localAppData = env.LOCALAPPDATA?.trim() || paths.join(home(), 'AppData', 'Local');
+    if (!paths.isAbsolute(localAppData)) {
+      throw new Error('LOCALAPPDATA phải là đường dẫn tuyệt đối để đặt CODEX_HOME.');
+    }
+    return paths.join(localAppData, 'AgentHub', 'profiles', accountId);
   }
-  const home = env.HOME || '~';
-  return `${home}/.local/share/agenthub/profiles/${accountId}`;
+  return paths.join(home(), '.local', 'share', 'agenthub', 'profiles', accountId);
 }
 
 export function createDefaultProfiles(
@@ -27,7 +40,7 @@ export function createDefaultProfiles(
       poolGroup: 'codex-pool',
       codexHome: resolveCodexHomePath(id, platform, env),
       cliCommand: 'codex',
-      cliArgs: ['exec', '--full-auto'],
+      cliArgs: ['exec', '--json', '--sandbox', 'workspace-write'],
       quotaProbeCommand: 'codex usage',
       cooldownUntil: null,
       cooldownReason: null,
@@ -42,7 +55,8 @@ export function createDefaultProfiles(
     enabled: true,
     poolGroup: null,
     cliCommand: 'agy',
-    cliArgs: ['run'],
+    // TODO: Xác minh cú pháp headless của agy. Cấu hình cliArgs và promptInput trong profile.
+    cliArgs: [],
     quotaProbeCommand: 'agy status',
     cooldownUntil: null,
     cooldownReason: null,
@@ -56,7 +70,7 @@ export function createDefaultProfiles(
     enabled: true,
     poolGroup: null,
     cliCommand: 'claude',
-    cliArgs: ['--print', '--output-format', 'stream-json'],
+    cliArgs: ['-p', '--output-format', 'stream-json', '--verbose'],
     quotaProbeCommand: 'claude /usage',
     cooldownUntil: null,
     cooldownReason: null,
