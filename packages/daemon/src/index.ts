@@ -81,4 +81,8 @@ async function main(): Promise<void> {
   process.on('SIGTERM', () => void shutdown());
 }
 
-void main();
+const isDirectRun =
+  process.argv[1] !== undefined && path.resolve(process.argv[1]) === __filename;
+if (isDirectRun) {
+  void main();
+}
