@@ -1,11 +1,34 @@
 #!/usr/bin/env node
+import { readLocalToken, resolveLocalTokenPath } from '../security/local-token.js';
 
 const BASE_URL = process.env.AGENTHUB_URL || 'http://127.0.0.1:4789';
 
+function resolveCliToken(): string | null {
+  if (process.env.AGENTHUB_AGENT_TOKEN && process.env.AGENTHUB_AGENT_TOKEN.trim()) {
+    return process.env.AGENTHUB_AGENT_TOKEN.trim();
+  }
+  if (process.env.AGENTHUB_LOCAL_TOKEN && process.env.AGENTHUB_LOCAL_TOKEN.trim()) {
+    return process.env.AGENTHUB_LOCAL_TOKEN.trim();
+  }
+  return readLocalToken();
+}
+
 async function callMcpTool(toolName: string, args: Record<string, unknown>): Promise<void> {
+  const token = resolveCliToken();
+  if (!token) {
+    console.error(
+      `Error: Không tìm thấy local.token tại ${resolveLocalTokenPath()} (hoặc AGENTHUB_AGENT_TOKEN). Hãy chắc chắn AgentHub daemon đang chạy.`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+
   const res = await fetch(`${BASE_URL}/mcp`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
     body: JSON.stringify({
       jsonrpc: '2.0',
       id: Date.now(),
@@ -13,6 +36,12 @@ async function callMcpTool(toolName: string, args: Record<string, unknown>): Pro
       params: { name: toolName, arguments: args },
     }),
   });
+  if (!res.ok) {
+    const errBody = await res.text().catch(() => '');
+    console.error(`Error: HTTP ${res.status} ${errBody}`);
+    process.exitCode = 1;
+    return;
+  }
   const json = (await res.json()) as {
     result?: { structuredContent?: unknown; content?: Array<{ text: string }> };
     error?: { message: string };

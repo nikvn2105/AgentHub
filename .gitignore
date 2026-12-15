@@ -8,6 +8,8 @@ Thumbs.db
 .env
 .env.local
 .agenthub/
+*.token
+local.token
 *.sqlite
 *.sqlite-journal
 packages/desktop/src-tauri/target/

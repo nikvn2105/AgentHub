@@ -1,4 +1,6 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import http from 'node:http';
 import path from 'node:path';
 import express, { NextFunction, Request, Response } from 'express';
@@ -13,6 +15,11 @@ import { CriticEvaluator, LeadOrchestrator } from '../orchestrator/lead-orchestr
 import { JsonRpcRequest, LocalMcpServer } from '../orchestrator/mcp-server.js';
 import { RemoteAuthManager } from '../security/remote-auth.js';
 import { createHostAndOriginMiddleware } from '../security/http-security.js';
+import {
+  generateAndWriteLocalToken,
+  resolveLocalTokenPath,
+  verifyTokenConstantTime,
+} from '../security/local-token.js';
 
 export interface CreateDaemonAppOptions {
   dbPath?: string | null;
@@ -22,6 +29,7 @@ export interface CreateDaemonAppOptions {
   criticEvaluator?: CriticEvaluator;
   startWatcher?: boolean;
   forceRemoteAuth?: boolean;
+  localTokenPath?: string;
 }
 
 export interface AgentHubServerContext {
@@ -35,15 +43,10 @@ export interface AgentHubServerContext {
   orchestrator: LeadOrchestrator;
   mcp: LocalMcpServer;
   auth: RemoteAuthManager;
+  localAdminToken: string;
+  localTokenPath: string;
   broadcast: (event: WsEvent) => void;
   close: () => Promise<void>;
-}
-
-function isLocalAddress(req: http.IncomingMessage, forceRemoteAuth: boolean): boolean {
-  if (forceRemoteAuth) return false;
-  if (req.headers['x-forwarded-for']) return false;
-  const addr = req.socket.remoteAddress || '';
-  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 }
 
 function getClientKey(req: Request): string {
@@ -66,6 +69,17 @@ export async function createAgentHubServer(
   options: CreateDaemonAppOptions = {},
 ): Promise<AgentHubServerContext> {
   const db = await AgentHubDatabase.create(options.dbPath ?? null);
+  let ephemeralTokenDir: string | null = null;
+  let localTokenPath: string;
+  if (options.localTokenPath || process.env.AGENTHUB_LOCAL_TOKEN_PATH) {
+    localTokenPath = resolveLocalTokenPath(options.localTokenPath);
+  } else if (options.dbPath === null || options.dbPath === undefined) {
+    ephemeralTokenDir = path.join(os.tmpdir(), `agenthub-token-${crypto.randomBytes(8).toString('hex')}`);
+    localTokenPath = path.join(ephemeralTokenDir, 'local.token');
+  } else {
+    localTokenPath = resolveLocalTokenPath();
+  }
+  const localAdminToken = generateAndWriteLocalToken(localTokenPath);
   const pool = new CodexPoolManager(db);
   const worktrees = new GitWorktreeManager();
   const auth = new RemoteAuthManager(db);
@@ -107,8 +121,6 @@ export async function createAgentHubServer(
   app.use(createHostAndOriginMiddleware(() => db.getSettings()));
   app.use(express.json({ limit: '5mb' }));
 
-  const forceRemoteAuth = Boolean(options.forceRemoteAuth);
-
   // Public health check
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -135,22 +147,24 @@ export async function createAgentHubServer(
     });
   });
 
-  // Auth middleware for all other /api and /mcp endpoints
+  // Auth middleware for all other /api and /mcp endpoints (no loopback bypass)
   const requireAuth = (req: Request, res: Response, next: NextFunction): void => {
-    if (isLocalAddress(req, forceRemoteAuth)) {
-      next();
-      return;
-    }
     const token = extractBearerToken(req);
     if (!token) {
-      res.status(401).json({ error: 'Yêu cầu đăng nhập qua QR Pairing.' });
+      res.status(401).json({ error: 'Yêu cầu xác thực Bearer token (local.token hoặc QR Pairing).' });
+      return;
+    }
+    if (verifyTokenConstantTime(token, localAdminToken)) {
+      (req as Request & { isAdmin?: boolean }).isAdmin = true;
+      next();
       return;
     }
     const payload = auth.verifyJwt(token, 'remote');
     if (!payload) {
-      res.status(401).json({ error: 'Token từ xa không hợp lệ hoặc thiết bị đã bị thu hồi.' });
+      res.status(401).json({ error: 'Token không hợp lệ hoặc thiết bị đã bị thu hồi.' });
       return;
     }
+    (req as Request & { isAdmin?: boolean }).isAdmin = false;
     next();
   };
 
@@ -347,7 +361,8 @@ export async function createAgentHubServer(
 
   // Raw PTY / Stdin input — requires separate Shell PIN for remote clients!
   app.post('/api/tasks/:id/input', (req, res) => {
-    if (!isLocalAddress(req, forceRemoteAuth)) {
+    const isAdmin = Boolean((req as Request & { isAdmin?: boolean }).isAdmin);
+    if (!isAdmin) {
       const shellToken =
         typeof req.headers['x-shell-token'] === 'string' ? req.headers['x-shell-token'] : undefined;
       if (!auth.verifyShellAccess(shellToken)) {
@@ -452,17 +467,17 @@ export async function createAgentHubServer(
   app.post('/api/remote/shell-unlock', (req, res) => {
     const pin = String(req.body?.pin ?? '');
     const token = extractBearerToken(req);
-    if (isLocalAddress(req, forceRemoteAuth) && !token) {
+    if (!token) {
+      res.status(401).json({ error: 'Thiếu Bearer token xác thực.' });
+      return;
+    }
+    if (verifyTokenConstantTime(token, localAdminToken)) {
       const check = auth.verifyShellPin(pin, getClientKey(req));
       if (!check.ok) {
         res.status(check.status).json({ error: check.error });
         return;
       }
-      res.json({ ok: true, shellToken: 'local-trusted', expiresAt: new Date(Date.now() + 900_000).toISOString() });
-      return;
-    }
-    if (!token) {
-      res.status(401).json({ error: 'Thiếu token phiên từ xa.' });
+      res.json({ ok: true, shellToken: 'admin-unlocked', expiresAt: new Date(Date.now() + 900_000).toISOString() });
       return;
     }
     const result = auth.unlockShellSession(token, pin, getClientKey(req));
@@ -493,13 +508,13 @@ export async function createAgentHubServer(
   const wss = new WebSocketServer({ server, path: '/ws' });
 
   wss.on('connection', (ws, req) => {
-    if (!isLocalAddress(req, forceRemoteAuth)) {
-      const url = new URL(req.url || '/ws', 'http://localhost');
-      const token = url.searchParams.get('token') ?? '';
-      if (!auth.verifyJwt(token, 'remote')) {
-        ws.close(4401, 'Unauthorized');
-        return;
-      }
+    const url = new URL(req.url || '/ws', 'http://localhost');
+    const token = url.searchParams.get('token') ?? '';
+    const ok =
+      verifyTokenConstantTime(token, localAdminToken) || auth.verifyJwt(token, 'remote') !== null;
+    if (!ok) {
+      ws.close(4401, 'Unauthorized');
+      return;
     }
     clients.add(ws);
     ws.on('close', () => clients.delete(ws));
@@ -514,6 +529,13 @@ export async function createAgentHubServer(
     await new Promise<void>((resolve) => wss.close(() => resolve()));
     await new Promise<void>((resolve) => server.close(() => resolve()));
     db.close();
+    if (ephemeralTokenDir) {
+      try {
+        fs.rmSync(ephemeralTokenDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup error
+      }
+    }
   };
 
   return {
@@ -527,6 +549,8 @@ export async function createAgentHubServer(
     orchestrator,
     mcp,
     auth,
+    localAdminToken,
+    localTokenPath,
     broadcast,
     close,
   };

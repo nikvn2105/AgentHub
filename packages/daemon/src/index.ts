@@ -68,6 +68,7 @@ async function main(): Promise<void> {
     console.log(`[AgentHub Daemon] Listening on http://${host}:${port}`);
     console.log(`[AgentHub Daemon] Local MCP endpoint: http://127.0.0.1:${port}/mcp`);
     console.log(`[AgentHub Daemon] SQLite DB: ${dbPath}`);
+    console.log(`[AgentHub Daemon] Local Admin Token file: ${ctx.localTokenPath}`);
   });
 
   const shutdown = async () => {

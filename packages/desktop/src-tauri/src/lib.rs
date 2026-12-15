@@ -116,6 +116,47 @@ impl DaemonManager {
     }
 }
 
+fn resolve_local_token_path() -> Result<PathBuf, String> {
+    if let Ok(explicit) = std::env::var("AGENTHUB_LOCAL_TOKEN_PATH") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let local_app_data = std::env::var("LOCALAPPDATA")
+            .map_err(|_| "Không xác định được biến môi trường LOCALAPPDATA.".to_string())?;
+        Ok(PathBuf::from(local_app_data)
+            .join("AgentHub")
+            .join("local.token"))
+    }
+
+    #[cfg(not(windows))]
+    {
+        let home = std::env::var("HOME")
+            .map_err(|_| "Không xác định được biến môi trường HOME.".to_string())?;
+        Ok(PathBuf::from(home).join(".agenthub").join("local.token"))
+    }
+}
+
+#[tauri::command]
+fn get_local_admin_token() -> Result<String, String> {
+    let token_path = resolve_local_token_path()?;
+    let raw = std::fs::read_to_string(&token_path).map_err(|e| {
+        format!(
+            "Không thể đọc local.token tại {}: {e}",
+            token_path.display()
+        )
+    })?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("File local.token đang trống.".to_string());
+    }
+    Ok(trimmed)
+}
+
 #[tauri::command]
 fn daemon_status(manager: State<'_, DaemonManager>) -> DaemonStatus {
     manager.status()
@@ -166,6 +207,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .manage(DaemonManager::new(port))
         .invoke_handler(tauri::generate_handler![
+            get_local_admin_token,
             daemon_status,
             start_daemon,
             stop_daemon,
