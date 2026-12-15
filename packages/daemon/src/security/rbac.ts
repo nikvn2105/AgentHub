@@ -146,6 +146,12 @@ export const ROUTE_POLICIES: ReadonlyArray<RoutePolicy> = [
     allowedScopes: ['admin', 'remote'],
     description: 'Emergency kill switch for all running tasks',
   },
+  {
+    method: 'POST',
+    pattern: '/api/shutdown',
+    allowedScopes: ['admin'],
+    description: 'Graceful daemon shutdown (local admin token only)',
+  },
 
   // Approvals (agent strictly forbidden from resolving approvals)
   {

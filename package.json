@@ -10,6 +10,7 @@
   ],
   "scripts": {
     "build": "npm run build --workspace=@agenthub/shared && npm run build --workspace=@agenthub/daemon && npm run build --workspace=@agenthub/web-ui",
+    "build:sidecar": "npm run build --workspace=@agenthub/shared && npm run build:sidecar --workspace=@agenthub/daemon",
     "typecheck": "npm run build --workspace=@agenthub/shared && npm run typecheck --workspace=@agenthub/shared && npm run typecheck --workspace=@agenthub/daemon && npm run typecheck --workspace=@agenthub/web-ui",
     "test": "npm run test --workspace=@agenthub/daemon",
     "dev:daemon": "npm run dev --workspace=@agenthub/daemon",

@@ -54,6 +54,9 @@ jobs:
       - name: Build shared, daemon, and web-ui
         run: npm run build
 
+      - name: Build standalone Node SEA daemon sidecar
+        run: npm run build:sidecar
+
       - name: Install desktop Tauri CLI
         working-directory: packages/desktop
         run: npm install --no-audit --no-fund

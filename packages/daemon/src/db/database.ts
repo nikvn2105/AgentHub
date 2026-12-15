@@ -41,6 +41,19 @@ export interface AuthLockoutRecord {
   updatedAt: string;
 }
 
+async function loadSqlJsConfig(): Promise<Parameters<typeof initSqlJs>[0]> {
+  try {
+    const sea = await import('node:sea');
+    if (sea.isSea()) {
+      const raw = sea.getRawAsset('sql-wasm.wasm');
+      if (raw instanceof ArrayBuffer) return { wasmBinary: raw };
+    }
+  } catch {
+    // Running outside Node SEA
+  }
+  return undefined;
+}
+
 export class AgentHubDatabase {
   private db!: SqlJsDatabase;
   private filePath: string | null;
@@ -51,7 +64,7 @@ export class AgentHubDatabase {
 
   static async create(filePath: string | null = null): Promise<AgentHubDatabase> {
     const instance = new AgentHubDatabase(filePath);
-    const SQL = await initSqlJs();
+    const SQL = await initSqlJs(await loadSqlJsConfig());
     if (filePath && fs.existsSync(filePath)) {
       const data = fs.readFileSync(filePath);
       instance.db = new SQL.Database(data);

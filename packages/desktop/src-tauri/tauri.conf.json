@@ -21,12 +21,15 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:4789 ws://127.0.0.1:4789 ipc: http://ipc.localhost; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'"
     }
   },
   "bundle": {
     "active": true,
     "targets": ["msi", "nsis"],
+    "externalBin": [
+      "binaries/agenthub-daemon"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
