@@ -433,10 +433,18 @@ export async function createAgentHubServer(
     res.json({ approvals: db.listApprovals() });
   });
 
-  app.post('/api/approvals/:id/resolve', async (req, res) => {
+  app.post('/api/approvals/:id/resolve', async (req: AuthenticatedRequest, res) => {
+    if (!req.auth || (req.auth.scope !== 'admin' && req.auth.scope !== 'remote')) {
+      res.status(403).json({ error: 'Chỉ admin hoặc remote mới có quyền phê duyệt.' });
+      return;
+    }
     const decision = req.body?.decision === 'approved' ? 'approved' : 'rejected';
     try {
-      const result = await orchestrator.resolveApproval(req.params.id, decision);
+      const result = await orchestrator.resolveApproval(req.params.id, decision, {
+        resolvedBy: req.auth.actor,
+        resolvedScope: req.auth.scope,
+        resolvedDeviceId: req.auth.deviceId ?? null,
+      });
       res.json(result);
     } catch (err: unknown) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });

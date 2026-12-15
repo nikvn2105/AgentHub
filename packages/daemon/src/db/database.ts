@@ -14,6 +14,16 @@ import {
   createDefaultSettings,
 } from '@agenthub/shared';
 
+export interface ApprovalAuditEntry {
+  id: string;
+  approvalId: string;
+  decision: 'approved' | 'rejected';
+  resolvedBy: string;
+  resolvedScope: 'admin' | 'remote';
+  resolvedDeviceId: string | null;
+  resolvedAt: string;
+}
+
 export interface RefreshTokenRecord {
   deviceId: string;
   tokenHash: string;
@@ -98,6 +108,17 @@ export class AgentHubDatabase {
         created_at TEXT NOT NULL,
         data_json TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS approval_audit_log (
+        id TEXT PRIMARY KEY,
+        approval_id TEXT NOT NULL,
+        decision TEXT NOT NULL,
+        resolved_by TEXT NOT NULL,
+        resolved_scope TEXT NOT NULL,
+        resolved_device_id TEXT,
+        resolved_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_approval_audit_approval_id ON approval_audit_log(approval_id);
 
       CREATE TABLE IF NOT EXISTS chat_messages (
         id TEXT PRIMARY KEY,
@@ -325,6 +346,43 @@ export class AgentHubDatabase {
         ])
       : this.queryAll('SELECT data_json FROM approvals ORDER BY created_at DESC');
     return rows.map((r) => JSON.parse(String(r.data_json)) as ApprovalRequest);
+  }
+
+  recordApprovalAudit(entry: ApprovalAuditEntry): ApprovalAuditEntry {
+    this.db.run(
+      'INSERT INTO approval_audit_log (id, approval_id, decision, resolved_by, resolved_scope, resolved_device_id, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [
+        entry.id,
+        entry.approvalId,
+        entry.decision,
+        entry.resolvedBy,
+        entry.resolvedScope,
+        entry.resolvedDeviceId,
+        entry.resolvedAt,
+      ],
+    );
+    this.persist();
+    return entry;
+  }
+
+  listApprovalAudits(approvalId?: string): ApprovalAuditEntry[] {
+    const rows = approvalId
+      ? this.queryAll(
+          'SELECT id, approval_id, decision, resolved_by, resolved_scope, resolved_device_id, resolved_at FROM approval_audit_log WHERE approval_id = ? ORDER BY resolved_at DESC',
+          [approvalId],
+        )
+      : this.queryAll(
+          'SELECT id, approval_id, decision, resolved_by, resolved_scope, resolved_device_id, resolved_at FROM approval_audit_log ORDER BY resolved_at DESC',
+        );
+    return rows.map((r) => ({
+      id: String(r.id),
+      approvalId: String(r.approval_id),
+      decision: String(r.decision) as 'approved' | 'rejected',
+      resolvedBy: String(r.resolved_by),
+      resolvedScope: String(r.resolved_scope) as 'admin' | 'remote',
+      resolvedDeviceId: r.resolved_device_id ? String(r.resolved_device_id) : null,
+      resolvedAt: String(r.resolved_at),
+    }));
   }
 
   addChatMessage(msg: ChatMessage): ChatMessage {

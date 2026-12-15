@@ -144,6 +144,8 @@ export interface ApprovalRequest {
   createdAt: string;
   resolvedAt: string | null;
   resolvedBy: string | null;
+  resolvedScope?: 'admin' | 'remote' | null;
+  resolvedDeviceId?: string | null;
 }
 
 export interface ChatMessage {

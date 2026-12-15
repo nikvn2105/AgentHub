@@ -218,6 +218,8 @@ export class LeadOrchestrator {
         createdAt: nowIso,
         resolvedAt: null,
         resolvedBy: null,
+        resolvedScope: null,
+        resolvedDeviceId: null,
       };
       this.db.upsertApproval(approval);
       this.broadcast({ type: 'approval_created', approval });
@@ -517,7 +519,13 @@ export class LeadOrchestrator {
   async resolveApproval(
     approvalId: string,
     decision: 'approved' | 'rejected',
-    resolvedBy = 'user',
+    audit:
+      | string
+      | {
+          resolvedBy?: string;
+          resolvedScope?: 'admin' | 'remote';
+          resolvedDeviceId?: string | null;
+        } = {},
   ): Promise<{ approval: ApprovalRequest; task?: TaskRecord }> {
     const approval = this.db.getApproval(approvalId);
     if (!approval) {
@@ -527,13 +535,32 @@ export class LeadOrchestrator {
       throw new Error(`Approval ${approvalId} is already ${approval.status}`);
     }
 
+    const resolvedBy =
+      typeof audit === 'string' ? audit : (audit.resolvedBy?.trim() || 'local-admin');
+    const resolvedScope: 'admin' | 'remote' =
+      typeof audit === 'string' ? 'admin' : (audit.resolvedScope ?? 'admin');
+    const resolvedDeviceId =
+      typeof audit === 'string' ? null : (audit.resolvedDeviceId ?? null);
+    const resolvedAt = new Date().toISOString();
+
     const updated: ApprovalRequest = {
       ...approval,
       status: decision,
-      resolvedAt: new Date().toISOString(),
+      resolvedAt,
       resolvedBy,
+      resolvedScope,
+      resolvedDeviceId,
     };
     this.db.upsertApproval(updated);
+    this.db.recordApprovalAudit({
+      id: `aud_${crypto.randomBytes(6).toString('hex')}`,
+      approvalId: updated.id,
+      decision,
+      resolvedBy,
+      resolvedScope,
+      resolvedDeviceId,
+      resolvedAt,
+    });
     this.broadcast({ type: 'approval_resolved', approval: updated });
 
     if (approval.kind === 'dispatch_task' && approval.taskId) {
@@ -634,6 +661,8 @@ export class LeadOrchestrator {
       createdAt: new Date().toISOString(),
       resolvedAt: null,
       resolvedBy: null,
+      resolvedScope: null,
+      resolvedDeviceId: null,
     };
     this.db.upsertApproval(approval);
     this.broadcast({ type: 'approval_created', approval });
