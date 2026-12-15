@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import http from 'node:http';
 import path from 'node:path';
-import express, { Request } from 'express';
+import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AgentProfile, HubSettings, WsEvent } from '@agenthub/shared';
 import { AgentHubDatabase } from '../db/database.js';
@@ -14,7 +14,7 @@ import { HybridQuotaEngine, ProbeCommandExecutor } from '../quota/quota-engine.j
 import { CriticEvaluator, LeadOrchestrator } from '../orchestrator/lead-orchestrator.js';
 import { JsonRpcRequest, LocalMcpServer } from '../orchestrator/mcp-server.js';
 import { RemoteAuthManager } from '../security/remote-auth.js';
-import { createHostAndOriginMiddleware } from '../security/http-security.js';
+import { createHostAndOriginMiddleware, extractClientIp } from '../security/http-security.js';
 import {
   generateAndWriteLocalToken,
   resolveLocalTokenPath,
@@ -52,14 +52,6 @@ export interface AgentHubServerContext {
   agentToken: string;
   broadcast: (event: WsEvent) => void;
   close: () => Promise<void>;
-}
-
-function getClientKey(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.trim()) {
-    return fwd.split(',')[0].trim();
-  }
-  return req.socket.remoteAddress || 'unknown';
 }
 
 export async function createAgentHubServer(
@@ -153,7 +145,7 @@ export async function createAgentHubServer(
     const code = String(req.body?.code ?? '').trim();
     const deviceName = String(req.body?.deviceName ?? 'iPhone Safari');
     const ua = String(req.headers['user-agent'] ?? 'unknown');
-    const result = auth.exchangePairingCode(code, deviceName, ua, getClientKey(req));
+    const result = auth.exchangePairingCode(code, deviceName, ua, extractClientIp(req, db.getSettings()));
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
       return;
@@ -471,7 +463,7 @@ export async function createAgentHubServer(
       return;
     }
     if (req.auth.scope === 'admin') {
-      const check = auth.verifyShellPin(pin, 'admin', getClientKey(req));
+      const check = auth.verifyShellPin(pin, 'admin', extractClientIp(req, db.getSettings()));
       if (!check.ok) {
         res.status(check.status).json({ error: check.error });
         return;
@@ -479,7 +471,7 @@ export async function createAgentHubServer(
       res.json({ ok: true, shellToken: 'admin-unlocked', expiresAt: new Date(Date.now() + 900_000).toISOString() });
       return;
     }
-    const result = auth.unlockShellSession(req.auth.rawToken, pin, getClientKey(req));
+    const result = auth.unlockShellSession(req.auth.rawToken, pin, extractClientIp(req, db.getSettings()));
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
       return;

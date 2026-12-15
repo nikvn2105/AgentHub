@@ -183,6 +183,8 @@ export interface HubSettings {
   codexPool: CodexPoolConfig;
   bindHost: string;
   enableRemoteBind: boolean;
+  trustProxy: boolean;
+  trustedProxies: string[];
   remotePort: number;
   remotePublicUrl: string;
   repos: RepoEntry[];

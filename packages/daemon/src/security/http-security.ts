@@ -138,3 +138,55 @@ export function createHostAndOriginMiddleware(
     next();
   };
 }
+
+function normalizeIp(ip: string): string {
+  return ip.trim().toLowerCase();
+}
+
+function isTrustedProxyIp(ip: string, trustedProxies: string[]): boolean {
+  const norm = normalizeIp(ip);
+  const trustedSet = new Set(trustedProxies.map(normalizeIp));
+  if (trustedSet.has(norm)) return true;
+  // Also match IPv4-mapped IPv6 form (::ffff:a.b.c.d <-> a.b.c.d)
+  if (norm.startsWith('::ffff:')) {
+    const v4 = norm.slice(7);
+    if (trustedSet.has(v4)) return true;
+  } else if (trustedSet.has(`::ffff:${norm}`)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Extracts client IP safely.
+ * - Ignores X-Forwarded-For unless settings.trustProxy === true AND direct socket.remoteAddress is in settings.trustedProxies.
+ * - When trusted, walks X-Forwarded-For right-to-left and returns the rightmost untrusted IP (never the leftmost spoofable entry).
+ */
+export function extractClientIp(
+  req: http.IncomingMessage,
+  settings: Pick<HubSettings, 'trustProxy' | 'trustedProxies'>,
+): string {
+  const directIp = req.socket?.remoteAddress || 'unknown';
+  if (!settings.trustProxy) {
+    return directIp;
+  }
+  const trustedList = Array.isArray(settings.trustedProxies) ? settings.trustedProxies : [];
+  if (!isTrustedProxyIp(directIp, trustedList)) {
+    return directIp;
+  }
+  const xff = req.headers['x-forwarded-for'];
+  const raw = Array.isArray(xff) ? xff.join(',') : xff;
+  if (!raw || !raw.trim()) {
+    return directIp;
+  }
+  const chain = raw
+    .split(',')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  for (let i = chain.length - 1; i >= 0; i--) {
+    if (!isTrustedProxyIp(chain[i], trustedList)) {
+      return chain[i];
+    }
+  }
+  return directIp;
+}
