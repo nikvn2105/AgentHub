@@ -14,11 +14,16 @@ import { HybridQuotaEngine, ProbeCommandExecutor } from '../quota/quota-engine.j
 import { CriticEvaluator, LeadOrchestrator } from '../orchestrator/lead-orchestrator.js';
 import { JsonRpcRequest, LocalMcpServer } from '../orchestrator/mcp-server.js';
 import { RemoteAuthManager } from '../security/remote-auth.js';
-import { createHostAndOriginMiddleware, extractClientIp } from '../security/http-security.js';
+import {
+  createHostAndOriginMiddleware,
+  extractClientIp,
+  isAllowedHost,
+  isAllowedOrigin,
+  resolveRequestPort,
+} from '../security/http-security.js';
 import {
   generateAndWriteLocalToken,
   resolveLocalTokenPath,
-  verifyTokenConstantTime,
 } from '../security/local-token.js';
 import {
   AuthenticatedRequest,
@@ -179,6 +184,20 @@ export async function createAgentHubServer(
   });
 
 
+
+  // Single-use 30s WebSocket ticket
+  app.post('/api/ws-ticket', (req: AuthenticatedRequest, res) => {
+    if (!req.auth || (req.auth.scope !== 'admin' && req.auth.scope !== 'remote')) {
+      res.status(403).json({ error: 'Không có quyền cấp WebSocket ticket.' });
+      return;
+    }
+    const issued = auth.issueWsTicket({
+      scope: req.auth.scope,
+      actor: req.auth.actor,
+      deviceId: req.auth.deviceId,
+    });
+    res.json(issued);
+  });
 
   // Bootstrap state
   app.get('/api/state', (_req, res) => {
@@ -518,17 +537,76 @@ export async function createAgentHubServer(
   }
 
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({
+    noServer: true,
+    handleProtocols: (protocols) => {
+      if (protocols.has('agenthub-v1')) return 'agenthub-v1';
+      return false;
+    },
+  });
 
-  wss.on('connection', (ws, req) => {
-    const url = new URL(req.url || '/ws', 'http://localhost');
-    const token = url.searchParams.get('token') ?? '';
-    const ok =
-      verifyTokenConstantTime(token, localAdminToken) || auth.verifyJwt(token, 'remote') !== null;
-    if (!ok) {
-      ws.close(4401, 'Unauthorized');
+  server.on('upgrade', (req, socket, head) => {
+    const settings = db.getSettings();
+    const activePort = resolveRequestPort(req, settings.remotePort);
+    const parsedUrl = new URL(req.url || '/', `http://127.0.0.1:${activePort}`);
+
+    if (parsedUrl.pathname !== '/ws') {
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
       return;
     }
+
+    // 1. Validate Host header (anti-DNS-rebinding)
+    if (!isAllowedHost(req.headers.host, activePort, settings.remotePublicUrl)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    // 2. Validate Origin header against allowlist
+    const originHeader = req.headers.origin;
+    if (typeof originHeader === 'string' && originHeader.length > 0) {
+      if (!isAllowedOrigin(originHeader, activePort, settings.remotePublicUrl)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+    }
+
+    // 3. Strictly reject legacy ?token=... query string
+    if (parsedUrl.searchParams.has('token')) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    // 4. Extract single-use 30s ticket from Sec-WebSocket-Protocol or ?ticket=
+    let ticket = '';
+    const protoHeader = req.headers['sec-websocket-protocol'];
+    if (typeof protoHeader === 'string' && protoHeader.trim()) {
+      const parts = protoHeader.split(',').map((p) => p.trim());
+      const ticketProto = parts.find((p) => p.startsWith('agenthub-ticket.'));
+      if (ticketProto) {
+        ticket = ticketProto.slice('agenthub-ticket.'.length);
+      }
+    }
+    if (!ticket) {
+      ticket = parsedUrl.searchParams.get('ticket') ?? '';
+    }
+
+    const verified = auth.consumeWsTicket(ticket);
+    if (!verified) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req);
+    });
+  });
+
+  wss.on('connection', (ws) => {
     clients.add(ws);
     ws.on('close', () => clients.delete(ws));
   });

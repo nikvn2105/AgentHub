@@ -208,10 +208,31 @@ export function connectWebSocket(
 
   const connect = async () => {
     if (closed) return;
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const token = await getActiveAuthToken();
-    const qs = token ? `?token=${encodeURIComponent(token)}` : '';
-    ws = new WebSocket(`${proto}//${window.location.host}/ws${qs}`);
+    if (!token) {
+      onStatus(false);
+      timer = window.setTimeout(() => void connect(), 2500);
+      return;
+    }
+
+    let ticket: string;
+    try {
+      const res = await apiRequest<{ ticket: string }>('/api/ws-ticket', { method: 'POST' });
+      ticket = res.ticket;
+    } catch {
+      onStatus(false);
+      if (!closed) {
+        timer = window.setTimeout(() => void connect(), 2500);
+      }
+      return;
+    }
+
+    if (closed) return;
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    ws = new WebSocket(`${proto}//${window.location.host}/ws`, [
+      'agenthub-v1',
+      `agenthub-ticket.${ticket}`,
+    ]);
 
     ws.onopen = () => onStatus(true);
     ws.onclose = () => {

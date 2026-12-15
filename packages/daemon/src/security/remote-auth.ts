@@ -26,6 +26,15 @@ const MAX_LOCKOUT_MS = 24 * 60 * 60_000; // 24 hours cap
 export const REMOTE_ACCESS_TTL_SEC = 24 * 3600; // 24 hours
 export const REMOTE_REFRESH_TTL_SEC = 30 * 24 * 3600; // 30 days
 
+export interface WsTicketRecord {
+  scope: 'admin' | 'remote';
+  actor: string;
+  deviceId?: string;
+  expiresAtMs: number;
+}
+
+export const WS_TICKET_TTL_SEC = 30;
+
 function base64UrlEncode(input: string | Buffer): string {
   return Buffer.from(input)
     .toString('base64')
@@ -46,6 +55,7 @@ function hashToken(rawToken: string): string {
 
 export class RemoteAuthManager {
   private pairingCodes = new Map<string, PairingCodeRecord>();
+  private wsTickets = new Map<string, WsTicketRecord>();
   private readonly maxFailures: number;
   private readonly lockoutMs: number;
   private readonly windowMs: number;
@@ -481,5 +491,47 @@ export class RemoteAuthManager {
   verifyShellAccess(shellToken: string | undefined): boolean {
     if (!shellToken) return false;
     return this.verifyJwt(shellToken, 'shell') !== null;
+  }
+
+  // Single-use 30-second WebSocket tickets
+  issueWsTicket(
+    actor: { scope: 'admin' | 'remote'; actor: string; deviceId?: string },
+    ttlSec = WS_TICKET_TTL_SEC,
+  ): { ticket: string; expiresAt: string } {
+    const now = Date.now();
+    for (const [k, rec] of this.wsTickets.entries()) {
+      if (rec.expiresAtMs <= now) {
+        this.wsTickets.delete(k);
+      }
+    }
+    const ticket = base64UrlEncode(crypto.randomBytes(32));
+    const expiresAtMs = now + ttlSec * 1000;
+    this.wsTickets.set(ticket, {
+      scope: actor.scope,
+      actor: actor.actor,
+      deviceId: actor.deviceId,
+      expiresAtMs,
+    });
+    return {
+      ticket,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+    };
+  }
+
+  consumeWsTicket(ticket: string): WsTicketRecord | null {
+    const trimmed = ticket.trim();
+    if (!trimmed) return null;
+    const record = this.wsTickets.get(trimmed);
+    if (!record) return null;
+    // Always delete immediately (single-use)
+    this.wsTickets.delete(trimmed);
+    if (Date.now() > record.expiresAtMs) {
+      return null;
+    }
+    if (record.scope === 'remote' && record.deviceId) {
+      const device = this.db.getPairedDevice(record.deviceId);
+      if (!device || device.revoked) return null;
+    }
+    return record;
   }
 }
