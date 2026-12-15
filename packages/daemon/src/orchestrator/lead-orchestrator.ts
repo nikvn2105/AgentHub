@@ -15,6 +15,7 @@ import { CodexPoolManager } from '../agents/codex-pool.js';
 import { AgentProcessRunner, LocalProcessRunner } from '../agents/process-runner.js';
 import { GitWorktreeManager } from '../git/worktree-manager.js';
 import { HybridQuotaEngine } from '../quota/quota-engine.js';
+import { clampHandoffLoops } from '../security/validation.js';
 
 export type WsBroadcaster = (event: WsEvent) => void;
 
@@ -177,7 +178,7 @@ export class LeadOrchestrator {
         status: 'pending_approval',
         autonomyMode: mode,
         handoffLoop: 0,
-        maxHandoffLoops: settings.maxHandoffLoops,
+        maxHandoffLoops: clampHandoffLoops(settings.maxHandoffLoops),
         logs: [
           {
             timestamp: nowIso,
@@ -301,7 +302,7 @@ export class LeadOrchestrator {
       status: 'running',
       autonomyMode: params.autonomyMode,
       handoffLoop: 1,
-      maxHandoffLoops: settings.maxHandoffLoops,
+      maxHandoffLoops: clampHandoffLoops(settings.maxHandoffLoops),
       logs: [
         ...(existing?.logs ?? []),
         {

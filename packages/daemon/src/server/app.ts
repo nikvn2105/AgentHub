@@ -29,6 +29,11 @@ import {
   AuthenticatedRequest,
   createAuthorizationMiddleware,
 } from '../security/rbac.js';
+import {
+  clampHandoffLoops,
+  validateProfilePayload,
+  validateSettingsPatch,
+} from '../security/validation.js';
 
 export interface CreateDaemonAppOptions {
   dbPath?: string | null;
@@ -220,21 +225,23 @@ export async function createAgentHubServer(
   });
 
   app.post('/api/profiles', (req, res) => {
-    const body = req.body as Partial<AgentProfile>;
-    if (!body.id || !body.name || !body.cliCommand) {
-      res.status(400).json({ error: 'Thiếu trường bắt buộc: id, name, cliCommand.' });
+    const checked = validateProfilePayload(req.body, true);
+    if (!checked.ok) {
+      res.status(400).json({ error: checked.error });
       return;
     }
+    const body = checked.data;
+    const cliCommand = body.cliCommand!;
     const profile: AgentProfile = {
-      id: body.id.trim(),
-      name: body.name.trim(),
+      id: body.id!,
+      name: body.name!,
       provider: body.provider ?? 'custom',
       enabled: body.enabled ?? true,
       poolGroup: body.poolGroup ?? null,
       codexHome: body.codexHome,
-      cliCommand: body.cliCommand.trim(),
-      cliArgs: Array.isArray(body.cliArgs) ? body.cliArgs : [],
-      quotaProbeCommand: body.quotaProbeCommand ?? `${body.cliCommand.trim()} status`,
+      cliCommand,
+      cliArgs: body.cliArgs ?? [],
+      quotaProbeCommand: body.quotaProbeCommand ?? `${cliCommand} status`,
       env: body.env,
       cooldownUntil: null,
       cooldownReason: null,
@@ -253,9 +260,14 @@ export async function createAgentHubServer(
       res.status(404).json({ error: 'Không tìm thấy agent profile.' });
       return;
     }
+    const checked = validateProfilePayload(req.body, false);
+    if (!checked.ok) {
+      res.status(400).json({ error: checked.error });
+      return;
+    }
     const updated: AgentProfile = {
       ...existing,
-      ...(req.body as Partial<AgentProfile>),
+      ...checked.data,
       id: existing.id,
     };
     db.upsertProfile(updated);
@@ -330,11 +342,17 @@ export async function createAgentHubServer(
   });
 
   app.put('/api/settings', (req, res) => {
+    const checked = validateSettingsPatch(req.body);
+    if (!checked.ok) {
+      res.status(400).json({ error: checked.error });
+      return;
+    }
     const current = db.getSettings();
-    const body = req.body as Partial<HubSettings>;
+    const body = checked.patch;
     const updated: HubSettings = {
       ...current,
       ...body,
+      maxHandoffLoops: clampHandoffLoops(body.maxHandoffLoops ?? current.maxHandoffLoops),
       codexPool: {
         ...current.codexPool,
         ...(body.codexPool ?? {}),
