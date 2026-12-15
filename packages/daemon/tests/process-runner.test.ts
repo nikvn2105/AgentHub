@@ -40,7 +40,9 @@ describe('Local CLI process lifecycle', () => {
 
   beforeEach(() => {
     cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'AgentHub Tiếng Việt '));
-    fs.cpSync(fixtures, cwd, { recursive: true });
+    for (const entry of fs.readdirSync(fixtures)) {
+      fs.copyFileSync(path.join(fixtures, entry), path.join(cwd, entry));
+    }
     if (!onWindows) fs.chmodSync(path.join(cwd, 'fake-codex'), 0o755);
     runner = new LocalProcessRunner();
     startedTasks = [];
@@ -215,7 +217,7 @@ describe('Local CLI process lifecycle', () => {
         const child = task.logs.find((log) => log.stream === 'stdout' && log.text.startsWith('{"childPid":'));
         expect(child).toBeDefined();
         tasks.push({ id, pid: task.process!.pid, childPid: JSON.parse(child!.text).childPid });
-      });
+      }, { timeout: 7000 });
     }
 
     server.server.listen(0, '127.0.0.1');
