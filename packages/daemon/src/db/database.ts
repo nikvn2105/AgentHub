@@ -436,21 +436,21 @@ export class AgentHubDatabase {
   getTask(id: string): TaskRecord | null {
     const rows = this.queryAll('SELECT data_json FROM tasks WHERE id = ?', [id]);
     if (rows.length === 0) return null;
-    return { ...(JSON.parse(String(rows[0].data_json)) as TaskRecord), logs: [] };
+    return JSON.parse(String(rows[0].data_json)) as TaskRecord;
   }
 
   listTasks(limit = 100): TaskRecord[] {
     const rows = this.queryAll('SELECT data_json FROM tasks ORDER BY created_at DESC LIMIT ?', [
       limit,
     ]);
-    return rows.map((r) => ({ ...(JSON.parse(String(r.data_json)) as TaskRecord), logs: [] }));
+    return rows.map((r) => JSON.parse(String(r.data_json)) as TaskRecord);
   }
 
   listActiveTasks(): TaskRecord[] {
     const rows = this.queryAll(
       "SELECT data_json FROM tasks WHERE status IN ('running', 'fixing', 'reviewing')",
     );
-    return rows.map((r) => ({ ...(JSON.parse(String(r.data_json)) as TaskRecord), logs: [] }));
+    return rows.map((r) => JSON.parse(String(r.data_json)) as TaskRecord);
   }
 
   getMaxTaskLogSeq(taskId: string): number {

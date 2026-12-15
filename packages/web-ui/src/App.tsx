@@ -94,16 +94,26 @@ export const App: React.FC = () => {
             case 'task_updated': {
               const exists = prev.tasks.some((t) => t.id === ev.task.id);
               const nextTasks = exists
-                ? prev.tasks.map((t) => (t.id === ev.task.id ? ev.task : t))
-                : [ev.task, ...prev.tasks];
+                ? prev.tasks.map((t) =>
+                    t.id === ev.task.id ? { ...ev.task, logs: t.logs ?? [] } : t,
+                  )
+                : [{ ...ev.task, logs: [] }, ...prev.tasks];
               return { ...prev, tasks: nextTasks };
             }
             case 'task_log':
               return {
                 ...prev,
-                tasks: prev.tasks.map((t) =>
-                  t.id === ev.taskId ? { ...t, logs: [...t.logs, ev.entry] } : t,
-                ),
+                tasks: prev.tasks.map((t) => {
+                  if (t.id !== ev.taskId) return t;
+                  const prevLogs = t.logs ?? [];
+                  if (
+                    ev.entry.seq !== undefined &&
+                    prevLogs.some((item) => item.seq === ev.entry.seq)
+                  ) {
+                    return t;
+                  }
+                  return { ...t, logs: [...prevLogs, ev.entry] };
+                }),
               };
             case 'approval_created':
               return { ...prev, approvals: [ev.approval, ...prev.approvals] };

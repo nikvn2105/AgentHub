@@ -49,7 +49,9 @@ async function defaultCriticEvaluator(
   diffText: string,
 ): Promise<CriticReview> {
   const hasDiff = diffText.trim().length > 0;
-  const hasErrors = task.logs.some((l) => l.stream === 'stderr' && /error|failed|exception/i.test(l.text));
+  const hasErrors = (task.logs ?? []).some(
+    (l) => l.stream === 'stderr' && /error|failed|exception/i.test(l.text),
+  );
   const verdict: CriticReview['verdict'] = hasErrors
     ? 'request_changes'
     : hasDiff

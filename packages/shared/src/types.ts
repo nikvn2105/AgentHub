@@ -135,7 +135,7 @@ export interface TaskRecord {
   autonomyMode: AutonomyMode;
   handoffLoop: number;
   maxHandoffLoops: number;
-  logs: TaskLogEntry[];
+  logs?: TaskLogEntry[];
   diffText: string;
   criticReviews: CriticReview[];
   quotaBefore: QuotaSnapshot | null;
