@@ -151,7 +151,17 @@ export class AgentHubDatabase {
   }
 
   getSettings(): HubSettings {
-    return this.getKv<HubSettings>('hub_settings') ?? createDefaultSettings();
+    const defaults = createDefaultSettings();
+    const stored = this.getKv<Partial<HubSettings>>('hub_settings');
+    if (!stored) return defaults;
+    return {
+      ...defaults,
+      ...stored,
+      codexPool: {
+        ...defaults.codexPool,
+        ...(stored.codexPool ?? {}),
+      },
+    };
   }
 
   saveSettings(settings: HubSettings): HubSettings {

@@ -181,6 +181,8 @@ export interface HubSettings {
   quotaCeilingPct: number;
   quotaCacheTtlSec: number;
   codexPool: CodexPoolConfig;
+  bindHost: string;
+  enableRemoteBind: boolean;
   remotePort: number;
   remotePublicUrl: string;
   repos: RepoEntry[];

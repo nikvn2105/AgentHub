@@ -80,6 +80,8 @@ export function createDefaultSettings(): HubSettings {
       quotaThresholdPct: 90,
       autoCooldownOn429: true,
     },
+    bindHost: '127.0.0.1',
+    enableRemoteBind: false,
     remotePort: 4789,
     remotePublicUrl: '',
     repos: [],
