@@ -1,0 +1,24 @@
+name: AgentHub Process CI
+
+on:
+  pull_request:
+    branches: [main, fix/p0-security-lockdown]
+  workflow_dispatch:
+
+jobs:
+  process-tests:
+    name: Typecheck and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
