@@ -1,0 +1,366 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { z } from 'zod';
+import {
+  AgentProfile,
+  CriticIssue,
+  CriticReview,
+  TaskLogEntry,
+  TaskRecord,
+} from '@agenthub/shared';
+import { buildTaskInvocation, ensureProfileHome } from '../agents/adapters.js';
+import { AgentProcessRunner } from '../agents/process-runner.js';
+
+export const LEAD_SYSTEM_PROMPT_VI =
+  'Bạn là Lead Agent điều phối của AgentHub. Vai trò của bạn: tư vấn kỹ thuật, phân tích và chia nhỏ công việc, và CHỈ giao việc thực thi code thông qua các công cụ MCP của AgentHub (list_agents_and_quota, dispatch_task, get_task_status, read_task_diff, send_followup, ask_critic, request_approval). Không tự sửa file trực tiếp ngoài phạm vi tư vấn. Trả lời ngắn gọn, rõ ràng bằng tiếng Việt.';
+
+export const CriticOutputSchema = z.object({
+  verdict: z.enum(['approve', 'request_changes', 'comment']),
+  summary: z.string().min(1),
+  issues: z.array(
+    z.object({
+      file: z.string().optional(),
+      line: z.number().int().positive().optional(),
+      severity: z.enum(['low', 'medium', 'high', 'critical']),
+      message: z.string().min(1),
+    }),
+  ),
+});
+
+export type ParsedCriticOutput = z.infer<typeof CriticOutputSchema>;
+
+const CRITIC_JSON_SCHEMA = {
+  type: 'object',
+  required: ['verdict', 'summary', 'issues'],
+  additionalProperties: false,
+  properties: {
+    verdict: { type: 'string', enum: ['approve', 'request_changes', 'comment'] },
+    summary: { type: 'string', minLength: 1 },
+    issues: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: ['severity', 'message'],
+        additionalProperties: false,
+        properties: {
+          file: { type: 'string' },
+          line: { type: 'integer', minimum: 1 },
+          severity: { type: 'string', enum: ['low', 'medium', 'high', 'critical'] },
+          message: { type: 'string', minLength: 1 },
+        },
+      },
+    },
+  },
+};
+
+export function extractTextAndSessionFromCliLine(line: string): {
+  text?: string;
+  sessionId?: string;
+} {
+  const trimmed = line.trim();
+  if (!trimmed) return {};
+  if (!trimmed.startsWith('{')) return { text: trimmed };
+
+  try {
+    const obj = JSON.parse(trimmed) as Record<string, unknown>;
+    let sessionId: string | undefined;
+    if (typeof obj.session_id === 'string' && obj.session_id.trim()) {
+      sessionId = obj.session_id.trim();
+    } else if (typeof obj.thread_id === 'string' && obj.thread_id.trim()) {
+      sessionId = obj.thread_id.trim();
+    }
+
+    // Claude stream-json result event
+    if (obj.type === 'result' && typeof obj.result === 'string') {
+      return { text: obj.result, sessionId };
+    }
+    // Claude stream-json assistant message
+    if (obj.type === 'assistant' && obj.message && typeof obj.message === 'object') {
+      const content = (obj.message as Record<string, unknown>).content;
+      if (Array.isArray(content)) {
+        const parts = content
+          .filter(
+            (c): c is { type: string; text: string } =>
+              typeof c === 'object' &&
+              c !== null &&
+              (c as Record<string, unknown>).type === 'text' &&
+              typeof (c as Record<string, unknown>).text === 'string',
+          )
+          .map((c) => c.text);
+        if (parts.length > 0) return { text: parts.join(''), sessionId };
+      }
+    }
+    // Codex exec --json item.completed / agent_message
+    if (obj.type === 'item.completed' && obj.item && typeof obj.item === 'object') {
+      const item = obj.item as Record<string, unknown>;
+      if (typeof item.text === 'string') return { text: item.text, sessionId };
+      if (typeof item.content === 'string') return { text: item.content, sessionId };
+    }
+    if (typeof obj.text === 'string' && obj.type !== 'system') {
+      return { text: obj.text, sessionId };
+    }
+    return { sessionId };
+  } catch {
+    return { text: trimmed };
+  }
+}
+
+function tryParseCriticJson(rawText: string): { ok: true; data: ParsedCriticOutput } | { ok: false; error: string } {
+  const trimmed = rawText.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  const firstBrace = candidate.indexOf('{');
+  const lastBrace = candidate.lastIndexOf('}');
+  const jsonSlice =
+    firstBrace !== -1 && lastBrace > firstBrace ? candidate.slice(firstBrace, lastBrace + 1) : candidate;
+
+  try {
+    const parsed = JSON.parse(jsonSlice);
+    const validated = CriticOutputSchema.safeParse(parsed);
+    if (!validated.success) {
+      return { ok: false, error: validated.error.issues.map((i) => i.message).join('; ') };
+    }
+    return { ok: true, data: validated.data };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'JSON không hợp lệ' };
+  }
+}
+
+export function buildCriticPrompt(
+  task: TaskRecord,
+  diffText: string,
+  recentLogs: TaskLogEntry[],
+  retryReason?: string,
+): string {
+  const cappedDiff =
+    diffText.length > 24_000 ? `${diffText.slice(0, 24_000)}\n... [diff đã cắt bớt]` : diffText;
+  const errorLogs = recentLogs
+    .filter((l) => l.stream === 'stderr' || l.stream === 'system')
+    .slice(-60)
+    .map((l) => `[${l.stream}] ${l.text}`)
+    .join('\n')
+    .slice(0, 8_000);
+
+  return [
+    'Bạn là Critic Agent kiểm duyệt code cho AgentHub.',
+    'Hãy đánh giá thay đổi dưới đây theo rubric: (1) đúng mục tiêu task gốc, (2) không lỗi logic/biên, (3) không lỗ hổng bảo mật, (4) không lỗi build/test trong log.',
+    'CHỈ trả về duy nhất một đối tượng JSON đúng schema:',
+    '{"verdict":"approve"|"request_changes"|"comment","summary":"...","issues":[{"file":"...","line":1,"severity":"low"|"medium"|"high"|"critical","message":"..."}]}',
+    retryReason ? `LƯU Ý THỬ LẠI: Lần trước JSON bị lỗi (${retryReason}). Hãy xuất JSON thuần hợp lệ.` : '',
+    '',
+    `## Mục tiêu task gốc (${task.title})`,
+    task.prompt,
+    '',
+    '## Git Diff hiện tại',
+    cappedDiff || '(Không có thay đổi git diff)',
+    '',
+    '## Đuôi log lỗi / hệ thống',
+    errorLogs || '(Không có log lỗi)',
+  ]
+    .filter((line) => line !== '')
+    .join('\n');
+}
+
+export async function runCriticViaCli(params: {
+  criticProfile: AgentProfile;
+  task: TaskRecord;
+  diffText: string;
+  recentLogs: TaskLogEntry[];
+  runner: AgentProcessRunner;
+  cwd: string;
+  agentToken?: string;
+}): Promise<CriticReview> {
+  const { criticProfile, task, diffText, recentLogs, runner, cwd, agentToken } = params;
+  let lastError = '';
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const prompt = buildCriticPrompt(
+      task,
+      diffText,
+      recentLogs,
+      attempt === 1 ? lastError : undefined,
+    );
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agenthub-critic-'));
+    try {
+      ensureProfileHome(criticProfile);
+      const extraArgs: string[] = [];
+      if (criticProfile.provider === 'claude') {
+        extraArgs.push('--json-schema', JSON.stringify(CRITIC_JSON_SCHEMA));
+      } else if (criticProfile.provider === 'codex') {
+        const schemaFile = path.join(tmpDir, 'critic-schema.json');
+        fs.writeFileSync(schemaFile, JSON.stringify(CRITIC_JSON_SCHEMA), 'utf8');
+        extraArgs.push('--output-schema', schemaFile);
+      }
+
+      const profileForCall: AgentProfile = {
+        ...criticProfile,
+        cliArgs: [...criticProfile.cliArgs, ...extraArgs],
+      };
+      const invocation = buildTaskInvocation(profileForCall, prompt, cwd);
+      if (agentToken) invocation.env.AGENTHUB_AGENT_TOKEN = agentToken;
+
+      const outputChunks: string[] = [];
+      const runId = `critic_${task.id}_${task.handoffLoop}_${attempt}_${crypto.randomBytes(3).toString('hex')}`;
+      await new Promise<void>((resolve) => {
+        runner.spawnTask(runId, invocation, {
+          onStdout: (line) => {
+            const extracted = extractTextAndSessionFromCliLine(line);
+            if (extracted.text) outputChunks.push(extracted.text);
+          },
+          onStderr: () => {},
+          onError: () => {},
+          onExit: () => resolve(),
+        });
+      });
+
+      const combined = outputChunks.join('\n');
+      const parsed = tryParseCriticJson(combined);
+      if (parsed.ok) {
+        return {
+          criticAgentId: criticProfile.id,
+          verdict: parsed.data.verdict,
+          summary: parsed.data.summary,
+          issues: parsed.data.issues as CriticIssue[],
+          loopNumber: task.handoffLoop,
+          reviewedAt: new Date().toISOString(),
+        };
+      }
+      lastError = parsed.error;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  return {
+    criticAgentId: criticProfile.id,
+    verdict: 'comment',
+    summary: `Critic không trả về JSON hợp lệ sau 2 lần gọi (${lastError}). Dừng vòng tự động.`,
+    issues: [{ severity: 'low', message: `Lỗi parse JSON Critic: ${lastError}` }],
+    loopNumber: task.handoffLoop,
+    reviewedAt: new Date().toISOString(),
+  };
+}
+
+export async function runLeadChatViaCli(params: {
+  leadProfile: AgentProfile;
+  userMessage: string;
+  sessionId: string | null;
+  mcpUrl: string;
+  agentToken?: string;
+  cwd: string;
+  runner: AgentProcessRunner;
+  onQuotaLine?: (line: string) => void;
+  onStreamChunk?: (chunk: string) => void;
+}): Promise<{ reply: string; sessionId: string | null }> {
+  const {
+    leadProfile,
+    userMessage,
+    sessionId,
+    mcpUrl,
+    agentToken,
+    cwd,
+    runner,
+    onQuotaLine,
+    onStreamChunk,
+  } = params;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agenthub-lead-'));
+  try {
+    ensureProfileHome(leadProfile);
+    const extraArgs: string[] = [];
+
+    if (leadProfile.provider === 'claude') {
+      // Token is passed via AGENTHUB_AGENT_TOKEN env var; config file uses env expansion and lives in private temp dir
+      const mcpConfigPath = path.join(tmpDir, 'mcp-config.json');
+      fs.writeFileSync(
+        mcpConfigPath,
+        JSON.stringify({
+          mcpServers: {
+            agenthub: {
+              type: 'http',
+              url: mcpUrl,
+              headers: {
+                Authorization: 'Bearer ${AGENTHUB_AGENT_TOKEN}',
+              },
+            },
+          },
+        }),
+        { encoding: 'utf8', mode: 0o600 },
+      );
+      extraArgs.push('--mcp-config', mcpConfigPath, '--strict-mcp-config');
+      extraArgs.push('--append-system-prompt', LEAD_SYSTEM_PROMPT_VI);
+      if (sessionId) {
+        extraArgs.push('--resume', sessionId);
+      }
+    } else if (leadProfile.provider === 'codex') {
+      extraArgs.push(
+        '-c',
+        `mcp_servers.agenthub.url=${JSON.stringify(mcpUrl)}`,
+        '-c',
+        'mcp_servers.agenthub.bearer_token_env_var="AGENTHUB_AGENT_TOKEN"',
+      );
+    }
+
+    const effectivePrompt =
+      leadProfile.provider === 'codex' && !sessionId
+        ? `${LEAD_SYSTEM_PROMPT_VI}\n\nNgười dùng: ${userMessage}`
+        : userMessage;
+
+    const profileForCall: AgentProfile = {
+      ...leadProfile,
+      cliArgs: [...leadProfile.cliArgs, ...extraArgs],
+    };
+    const invocation = buildTaskInvocation(profileForCall, effectivePrompt, cwd);
+    if (leadProfile.provider === 'codex' && sessionId) {
+      // `codex exec resume <session_id> --json ... -`
+      const execIdx = invocation.args.indexOf('exec');
+      if (execIdx !== -1) {
+        invocation.args.splice(execIdx + 1, 0, 'resume', sessionId);
+      }
+    }
+    if (agentToken) {
+      invocation.env.AGENTHUB_AGENT_TOKEN = agentToken;
+    }
+
+    const chunks: string[] = [];
+    let capturedSessionId = sessionId;
+    const errLines: string[] = [];
+    const runId = `lead_chat_${crypto.randomBytes(4).toString('hex')}`;
+
+    await new Promise<void>((resolve) => {
+      runner.spawnTask(runId, invocation, {
+        onStdout: (line) => {
+          onQuotaLine?.(line);
+          const extracted = extractTextAndSessionFromCliLine(line);
+          if (extracted.sessionId) capturedSessionId = extracted.sessionId;
+          if (extracted.text) {
+            chunks.push(extracted.text);
+            onStreamChunk?.(extracted.text);
+          }
+        },
+        onStderr: (line) => {
+          errLines.push(line);
+        },
+        onError: (err) => {
+          errLines.push(err.message);
+        },
+        onExit: () => resolve(),
+      });
+    });
+
+    const reply =
+      chunks.length > 0
+        ? chunks[chunks.length - 1]
+        : errLines.length > 0
+          ? `Lead CLI (${leadProfile.id}) không trả về phản hồi: ${errLines.slice(-3).join(' | ')}`
+          : `Lead CLI (${leadProfile.id}) đã hoàn tất nhưng không có nội dung trả về.`;
+
+    return { reply, sessionId: capturedSessionId };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}

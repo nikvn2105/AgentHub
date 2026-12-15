@@ -19,6 +19,8 @@ import { HybridQuotaEngine } from '../quota/quota-engine.js';
 import { detectRateLimitOnExit, detectStructuredRateLimit } from '../quota/parsers.js';
 import { clampHandoffLoops } from '../security/validation.js';
 import { validateWorkspaceRepoPath } from '../security/workspace-guard.js';
+import { runCriticViaCli, runLeadChatViaCli } from './lead-critic-cli.js';
+import { TaskSemaphore } from './task-semaphore.js';
 
 export type WsBroadcaster = (event: WsEvent) => void;
 
@@ -44,38 +46,25 @@ export type CriticEvaluator = (
   diffText: string,
 ) => Promise<CriticReview>;
 
-async function defaultCriticEvaluator(
-  criticProfile: AgentProfile,
-  task: TaskRecord,
-  diffText: string,
-): Promise<CriticReview> {
-  const hasDiff = diffText.trim().length > 0;
-  const hasErrors = (task.logs ?? []).some(
-    (l) => l.stream === 'stderr' && /error|failed|exception/i.test(l.text),
-  );
-  const verdict: CriticReview['verdict'] = hasErrors
-    ? 'request_changes'
-    : hasDiff
-      ? 'approve'
-      : 'comment';
-  return {
-    criticAgentId: criticProfile.id,
-    verdict,
-    summary: hasErrors
-      ? `Phát hiện lỗi trong output của task "${task.title}", cần Executor sửa lại.`
-      : hasDiff
-        ? `Diff hợp lệ (${diffText.split('\n').length} dòng). Sẵn sàng hoàn tất.`
-        : `Task "${task.title}" đã chạy xong nhưng chưa có thay đổi git diff.`,
-    issues: hasErrors ? ['Stderr chứa thông báo lỗi chưa được xử lý'] : [],
-    loopNumber: task.handoffLoop,
-    reviewedAt: new Date().toISOString(),
-  };
+function formatIssueLine(issue: CriticReview['issues'][number]): string {
+  if (typeof issue === 'string') return issue;
+  const loc = issue.file ? `${issue.file}${issue.line ? `:${issue.line}` : ''}: ` : '';
+  return `[${issue.severity}] ${loc}${issue.message}`;
+}
+
+function issueSignature(issues: CriticReview['issues']): string {
+  return issues
+    .map((i) => (typeof i === 'string' ? i.trim().toLowerCase() : `${i.file ?? ''}:${i.line ?? ''}:${i.message.trim().toLowerCase()}`))
+    .sort()
+    .join('|');
 }
 
 export class LeadOrchestrator {
   private activeTasks = new Map<string, Promise<void>>();
   private killedTaskIds = new Set<string>();
   private readonly logBuffer: TaskLogBuffer;
+  private readonly semaphore = new TaskSemaphore();
+  private readonly criticEvaluator: CriticEvaluator;
 
   constructor(
     private readonly db: AgentHubDatabase,
@@ -84,10 +73,24 @@ export class LeadOrchestrator {
     private readonly worktrees: GitWorktreeManager,
     private readonly runner: AgentProcessRunner = new LocalProcessRunner(),
     private readonly broadcast: WsBroadcaster = () => {},
-    private readonly criticEvaluator: CriticEvaluator = defaultCriticEvaluator,
+    criticEvaluator?: CriticEvaluator,
     private readonly agentToken?: string,
+    private readonly getMcpUrl: () => string = () =>
+      `http://127.0.0.1:${this.db.getSettings().remotePort}/mcp`,
   ) {
     this.logBuffer = new TaskLogBuffer(db);
+    this.criticEvaluator =
+      criticEvaluator ??
+      ((criticProfile, task, diffText) =>
+        runCriticViaCli({
+          criticProfile,
+          task,
+          diffText,
+          recentLogs: task.logs ?? this.db.getRecentTaskLogs(task.id, 200),
+          runner: this.runner,
+          cwd: task.worktreePath ?? task.repoPath,
+          agentToken: this.agentToken,
+        }));
   }
 
   flushLogs(): void {
@@ -169,22 +172,13 @@ export class LeadOrchestrator {
     const executorTarget = input.executorTarget || settings.executorTarget;
     const criticAgentId = input.criticAgentId !== undefined ? input.criticAgentId : settings.criticAgentId;
 
-    // 1. Advisory mode strictly blocks dispatch_task
-    if (mode === 'advisory') {
-      return {
-        status: 'blocked',
-        message:
-          'Chế độ Chỉ Tư vấn (advisory) đang bật: dispatch_task bị chặn hoàn toàn (read-only). Hãy chuyển sang "Hỏi trước khi giao" hoặc "Tự lái có rào chắn" để thực thi.',
-      };
-    }
-
     const repoPath = this.resolveRepoPath(input.repoPath);
 
     const nowIso = new Date().toISOString();
     const taskId = `task_${crypto.randomBytes(6).toString('hex')}`;
 
-    // 2. Supervised mode creates ApprovalRequest and waits for user approval
-    if (mode === 'supervised') {
+    // 1 & 2. Advisory & Supervised modes require user approval before executing
+    if (mode === 'advisory' || mode === 'supervised') {
       const task: TaskRecord = {
         id: taskId,
         title: input.title,
@@ -199,13 +193,6 @@ export class LeadOrchestrator {
         autonomyMode: mode,
         handoffLoop: 0,
         maxHandoffLoops: clampHandoffLoops(settings.maxHandoffLoops),
-        logs: [
-          {
-            timestamp: nowIso,
-            stream: 'system',
-            text: `Đang chờ người dùng duyệt giao việc cho ${executorTarget}...`,
-          },
-        ],
         diffText: '',
         criticReviews: [],
         quotaBefore: null,
@@ -217,6 +204,14 @@ export class LeadOrchestrator {
         completedAt: null,
       };
       this.db.upsertTask(task);
+      this.db.appendTaskLog(
+        taskId,
+        'system',
+        mode === 'advisory'
+          ? `Chế độ advisory: cần người dùng duyệt trước khi chạy cho ${executorTarget}.`
+          : `Đang chờ người dùng duyệt giao việc cho ${executorTarget}...`,
+        nowIso,
+      );
       this.broadcast({ type: 'task_updated', task });
 
       const approval: ApprovalRequest = {
@@ -226,7 +221,10 @@ export class LeadOrchestrator {
         requestedByAgentId: leadAgentId,
         targetAgentId: executorTarget,
         title: `Duyệt giao task: ${input.title}`,
-        summary: `Lead (${leadAgentId}) muốn giao cho ${executorTarget} thực hiện trong ${repoPath}.`,
+        summary:
+          mode === 'advisory'
+            ? `[Advisory] Cần duyệt trước khi thực thi: Lead (${leadAgentId}) đề xuất giao cho ${executorTarget} trong ${repoPath}.`
+            : `Lead (${leadAgentId}) muốn giao cho ${executorTarget} thực hiện trong ${repoPath}.`,
         payload: {
           taskId,
           title: input.title,
@@ -247,7 +245,10 @@ export class LeadOrchestrator {
 
       return {
         status: 'pending_approval',
-        message: 'Đã tạo thẻ yêu cầu phê duyệt (ApprovalRequest). Đang chờ người dùng bấm Duyệt.',
+        message:
+          mode === 'advisory'
+            ? 'Chế độ Chỉ Tư vấn (advisory): đã tạo yêu cầu phê duyệt (cần duyệt), không tự động thực thi.'
+            : 'Đã tạo thẻ yêu cầu phê duyệt (ApprovalRequest). Đang chờ người dùng bấm Duyệt.',
         task,
         approval,
       };
@@ -455,26 +456,59 @@ export class LeadOrchestrator {
     let currentPrompt = task.prompt;
     let currentProfile = executorProfile;
     let finalStatus: TaskRecord['status'] = 'completed';
+    let lastIssueSig = '';
+    const maxLoops = clampHandoffLoops(task.maxHandoffLoops);
 
     try {
-      for (let loop = 1; loop <= task.maxHandoffLoops; loop++) {
+      for (let loop = 1; loop <= maxLoops; loop++) {
         if (this.killedTaskIds.has(task.id)) {
           finalStatus = 'killed';
           break;
         }
 
-        task.handoffLoop = loop;
-        delete task.process;
-        task.status = loop === 1 ? 'running' : 'fixing';
-        task.updatedAt = new Date().toISOString();
-        this.db.upsertTask(task);
-        this.broadcast({ type: 'task_updated', task });
+        // Re-check quota BEFORE every loop
+        const settings = this.db.getSettings();
+        const loopSnap = await this.quota.preCheck(currentProfile.id, { forceRefresh: false });
+        const hitCeiling =
+          (loopSnap.primaryUsedPct !== null && loopSnap.primaryUsedPct >= settings.quotaCeilingPct) ||
+          (loopSnap.secondaryUsedPct !== null && loopSnap.secondaryUsedPct >= settings.quotaCeilingPct);
+        if (hitCeiling) {
+          this.appendLog(
+            task,
+            'system',
+            `Tài khoản ${currentProfile.id} đã chạm trần quota trước vòng ${loop}; dừng vòng tự động.`,
+          );
+          finalStatus = loop === 1 ? 'failed' : 'completed';
+          break;
+        }
 
-        const { exitCode, hit429, rateLimitReset } = await this.runSingleExecution(
-          task,
-          currentProfile,
-          currentPrompt,
-        );
+        const releaseSlot = await this.semaphore.acquire(currentProfile.id, {
+          maxGlobal: settings.maxConcurrentTasks ?? 3,
+          maxPerAccount: settings.maxConcurrentPerAccount ?? 1,
+        });
+
+        let exitCode: number | null;
+        let hit429: boolean;
+        let rateLimitReset: string | null;
+        try {
+          if (this.killedTaskIds.has(task.id)) {
+            finalStatus = 'killed';
+            break;
+          }
+          task.handoffLoop = loop;
+          delete task.process;
+          task.status = loop === 1 ? 'running' : 'fixing';
+          task.updatedAt = new Date().toISOString();
+          this.db.upsertTask(task);
+          this.broadcast({ type: 'task_updated', task });
+
+          const execRes = await this.runSingleExecution(task, currentProfile, currentPrompt);
+          exitCode = execRes.exitCode;
+          hit429 = execRes.hit429;
+          rateLimitReset = execRes.rateLimitReset;
+        } finally {
+          releaseSlot();
+        }
 
         if (this.killedTaskIds.has(task.id)) {
           finalStatus = 'killed';
@@ -491,6 +525,7 @@ export class LeadOrchestrator {
           const next = this.pool.selectAccount(new Map());
           if (next) {
             currentProfile = next.profile;
+            this.pool.markUsed(currentProfile.id);
             task.executorAgentId = currentProfile.id;
             continue;
           }
@@ -526,22 +561,53 @@ export class LeadOrchestrator {
             this.appendLog(
               task,
               'system',
-              `Critic (${critic.id}) vòng ${loop}/${task.maxHandoffLoops}: [${review.verdict}] ${review.summary}`,
+              `Critic (${critic.id}) vòng ${loop}/${maxLoops}: [${review.verdict}] ${review.summary}`,
             );
 
-            if (review.verdict === 'approve') {
-              finalStatus = 'completed';
+            if (review.verdict === 'approve' || review.verdict === 'comment') {
+              finalStatus = exitCode === 0 ? 'completed' : 'failed';
               break;
             }
 
-            if (loop < task.maxHandoffLoops) {
-              currentPrompt = `Sửa các vấn đề từ Critic (${critic.id}): ${review.summary}\n${review.issues.join('\n')}`;
+            const sig = issueSignature(review.issues);
+            if (sig && sig === lastIssueSig) {
+              this.appendLog(
+                task,
+                'system',
+                'Critic báo cùng một lỗi 2 vòng liên tiếp — dừng vòng sửa tự động để tránh đốt quota.',
+              );
+              finalStatus = exitCode === 0 ? 'completed' : 'failed';
+              break;
+            }
+            lastIssueSig = sig;
+
+            if (loop < maxLoops) {
+              const cappedDiff =
+                task.diffText.length > 16_000
+                  ? `${task.diffText.slice(0, 16_000)}\n... [diff đã cắt bớt]`
+                  : task.diffText;
+              const formattedIssues = review.issues.map(formatIssueLine).join('\n- ');
+              currentPrompt = [
+                '## Mục tiêu gốc của task',
+                task.prompt,
+                '',
+                `## Phản hồi Critic (${critic.id}) vòng ${loop}`,
+                review.summary,
+                formattedIssues ? `- ${formattedIssues}` : '',
+                '',
+                '## Git Diff hiện tại',
+                cappedDiff || '(Chưa có diff)',
+                '',
+                'Hãy sửa triệt để các lỗi trên trong khi vẫn giữ đúng mục tiêu gốc.',
+              ]
+                .filter((s) => s !== '')
+                .join('\n');
               continue;
             } else {
               this.appendLog(
                 task,
                 'system',
-                `Đã đạt giới hạn vòng lặp tối đa (${task.maxHandoffLoops}). Dừng tự động để người dùng kiểm tra.`,
+                `Đã đạt giới hạn vòng lặp tối đa (${maxLoops}). Dừng tự động để người dùng kiểm tra.`,
               );
               finalStatus = exitCode === 0 ? 'completed' : 'failed';
               break;
@@ -680,9 +746,29 @@ export class LeadOrchestrator {
     return task.diffText;
   }
 
-  sendFollowup(taskId: string, input: string): { sent: boolean; message: string } {
+  sendFollowup(
+    taskId: string,
+    input: string,
+  ): { sent: boolean; message: string; approval?: ApprovalRequest } {
+    const settings = this.db.getSettings();
     const task = this.db.getTask(taskId);
     if (!task) return { sent: false, message: `Không tìm thấy task ${taskId}.` };
+
+    if (settings.autonomyMode === 'advisory') {
+      const approval = this.requestApproval({
+        title: `Duyệt gửi lệnh bổ sung cho ${task.title}`,
+        summary: `[Advisory] Cần duyệt trước khi gửi chỉ thị vào tiến trình ${taskId}: "${input.slice(0, 120)}"`,
+        taskId,
+        targetAgentId: task.executorAgentId,
+        payload: { kind: 'send_followup', taskId, input },
+      });
+      return {
+        sent: false,
+        approval,
+        message: 'Chế độ Chỉ Tư vấn (advisory): đã tạo yêu cầu phê duyệt (cần duyệt), không gửi trực tiếp.',
+      };
+    }
+
     const payload = input.endsWith('\n') ? input : `${input}\n`;
     const sent = this.runner.sendInput(taskId, payload);
     if (sent) {
@@ -815,25 +901,46 @@ export class LeadOrchestrator {
         requestedByAgentId: settings.leadAgentId,
       });
       replyContent = dispatchResult.message;
-    } else {
-      const snaps = this.quota.getLatestSnapshots();
-      const poolProfiles = this.pool.getPoolProfiles();
-      const activeCount = poolProfiles.filter((p) => !this.pool.isInCooldown(p)).length;
-      const modeLabel =
-        settings.autonomyMode === 'advisory'
-          ? 'Chỉ Tư vấn (read-only)'
-          : settings.autonomyMode === 'supervised'
-            ? 'Hỏi trước khi giao'
-            : `Tự lái có rào chắn (tối đa ${settings.maxHandoffLoops} vòng)`;
+    } else if (leadProfile && leadProfile.enabled) {
+      const sessionKey = `lead_session_id:${leadProfile.id}`;
+      const existingSessionId = this.db.getKv<string>(sessionKey);
+      const cwd =
+        settings.repos.find((r) => r.id === settings.activeRepoId)?.path ??
+        settings.repos[0]?.path ??
+        settings.allowedWorkspaceRoots[0] ??
+        process.cwd();
 
-      replyContent = [
-        `[${leadProfile?.name ?? settings.leadAgentId} • Chế độ: ${modeLabel}]`,
-        `Đã ghi nhận yêu cầu: "${userMessage}".`,
-        `Trạng thái hiện tại: Codex Pool còn ${activeCount}/${poolProfiles.length} tài khoản sẵn sàng (${Object.keys(snaps).length} snapshot quota đã cập nhật).`,
-        settings.autonomyMode === 'advisory'
-          ? 'Tôi đang ở chế độ Chỉ Tư vấn nên sẽ không tự động giao việc. Nếu bạn muốn triển khai, hãy chuyển chế độ và gõ `/dispatch <yêu cầu>` hoặc dùng công cụ MCP `dispatch_task`.'
-          : 'Bạn có thể gõ `/dispatch <mô tả task>` hoặc gọi MCP tool `dispatch_task` để tôi tạo worktree riêng và điều phối Executor + Critic.',
-      ].join('\n');
+      const leadMsgId = `msg_${crypto.randomBytes(6).toString('hex')}`;
+      const { reply, sessionId } = await runLeadChatViaCli({
+        leadProfile,
+        userMessage,
+        sessionId: existingSessionId,
+        mcpUrl: this.getMcpUrl(),
+        agentToken: this.agentToken,
+        cwd,
+        runner: this.runner,
+        onQuotaLine: (line) => {
+          this.quota.ingestLiveLine(leadProfile.id, line);
+        },
+        onStreamChunk: (chunk) => {
+          this.broadcast({
+            type: 'chat_message',
+            message: {
+              id: leadMsgId,
+              role: 'lead',
+              agentId: leadProfile.id,
+              content: chunk,
+              createdAt: new Date().toISOString(),
+            },
+          });
+        },
+      });
+      if (sessionId) {
+        this.db.setKv(sessionKey, sessionId);
+      }
+      replyContent = reply;
+    } else {
+      replyContent = `Không tìm thấy Lead profile "${settings.leadAgentId}" đang hoạt động. Hãy kiểm tra Cài đặt.`;
     }
 
     const leadMsg: ChatMessage = {
