@@ -10,6 +10,7 @@ import {
   WsEvent,
 } from '@agenthub/shared';
 import { AgentHubDatabase } from '../db/database.js';
+import { TaskLogBuffer } from '../db/task-log-buffer.js';
 import { buildTaskInvocation, ensureProfileHome } from '../agents/adapters.js';
 import { CodexPoolManager } from '../agents/codex-pool.js';
 import { AgentProcessRunner, LocalProcessRunner } from '../agents/process-runner.js';
@@ -48,7 +49,9 @@ async function defaultCriticEvaluator(
   diffText: string,
 ): Promise<CriticReview> {
   const hasDiff = diffText.trim().length > 0;
-  const hasErrors = task.logs.some((l) => l.stream === 'stderr' && /error|failed|exception/i.test(l.text));
+  const hasErrors = (task.logs ?? []).some(
+    (l) => l.stream === 'stderr' && /error|failed|exception/i.test(l.text),
+  );
   const verdict: CriticReview['verdict'] = hasErrors
     ? 'request_changes'
     : hasDiff
@@ -71,6 +74,7 @@ async function defaultCriticEvaluator(
 export class LeadOrchestrator {
   private activeTasks = new Map<string, Promise<void>>();
   private killedTaskIds = new Set<string>();
+  private readonly logBuffer: TaskLogBuffer;
 
   constructor(
     private readonly db: AgentHubDatabase,
@@ -81,7 +85,13 @@ export class LeadOrchestrator {
     private readonly broadcast: WsBroadcaster = () => {},
     private readonly criticEvaluator: CriticEvaluator = defaultCriticEvaluator,
     private readonly agentToken?: string,
-  ) {}
+  ) {
+    this.logBuffer = new TaskLogBuffer(db);
+  }
+
+  flushLogs(): void {
+    this.logBuffer.flush();
+  }
 
   async listAgentsAndQuota(forceRefresh = false): Promise<{
     profiles: AgentProfile[];
@@ -347,14 +357,8 @@ export class LeadOrchestrator {
   }
 
   private appendLog(task: TaskRecord, stream: TaskLogEntry['stream'], text: string): void {
-    const entry: TaskLogEntry = {
-      timestamp: new Date().toISOString(),
-      stream,
-      text,
-    };
-    task.logs.push(entry);
+    const entry = this.logBuffer.enqueue(task.id, stream, text);
     task.updatedAt = entry.timestamp;
-    this.db.upsertTask(task);
     this.broadcast({ type: 'task_log', taskId: task.id, entry });
   }
 
@@ -478,7 +482,12 @@ export class LeadOrchestrator {
             this.db.upsertTask(task);
             this.broadcast({ type: 'task_updated', task });
 
-            const review = await this.criticEvaluator(critic, task, task.diffText);
+            this.logBuffer.flush();
+            const taskForCritic: TaskRecord = {
+              ...task,
+              logs: this.db.getRecentTaskLogs(task.id, 200),
+            };
+            const review = await this.criticEvaluator(critic, taskForCritic, task.diffText);
             task.criticReviews.push(review);
             this.appendLog(
               task,
@@ -533,6 +542,7 @@ export class LeadOrchestrator {
         finalStatus = 'killed';
         this.appendLog(task, 'system', 'Kill Switch: Đã dừng task.');
       }
+      this.logBuffer.flush();
       task.status = finalStatus;
       task.completedAt = new Date().toISOString();
       task.updatedAt = task.completedAt;
@@ -657,7 +667,12 @@ export class LeadOrchestrator {
     if (!critic) throw new Error(`Critic agent not found: ${targetCriticId}`);
 
     const diff = await this.readTaskDiff(taskId);
-    const review = await this.criticEvaluator(critic, task, diff);
+    this.logBuffer.flush();
+    const taskForCritic: TaskRecord = {
+      ...task,
+      logs: this.db.getRecentTaskLogs(task.id, 200),
+    };
+    const review = await this.criticEvaluator(critic, taskForCritic, diff);
     task.criticReviews.push(review);
     this.appendLog(task, 'system', `Critic (${critic.id}): [${review.verdict}] ${review.summary}`);
     this.db.upsertTask(task);
@@ -697,10 +712,14 @@ export class LeadOrchestrator {
 
   async killTask(taskId: string): Promise<{ killed: boolean; pid: number | null }> {
     const execution = this.activeTasks.get(taskId);
-    if (!execution) return { killed: false, pid: null };
+    if (!execution) {
+      this.logBuffer.flush();
+      return { killed: false, pid: null };
+    }
     this.killedTaskIds.add(taskId);
     const pid = await this.runner.killTask(taskId);
     await execution;
+    this.logBuffer.flush();
     return { killed: true, pid };
   }
 
@@ -711,6 +730,7 @@ export class LeadOrchestrator {
   }> {
     const taskIds = [...this.activeTasks.keys()];
     const results = await Promise.allSettled(taskIds.map((id) => this.killTask(id)));
+    this.logBuffer.flush();
     const killedTaskIds: string[] = [];
     const killedPids: number[] = [];
     const failedTaskIds: string[] = [];

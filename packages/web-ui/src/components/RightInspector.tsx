@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Terminal,
   GitCompare,
@@ -9,7 +9,7 @@ import {
   Send,
   RefreshCw,
 } from 'lucide-react';
-import { TaskRecord } from '@agenthub/shared';
+import { PaginatedTaskLogs, TaskLogEntry, TaskRecord } from '@agenthub/shared';
 import { apiRequest, setShellToken } from '../api/client';
 
 interface RightInspectorProps {
@@ -32,6 +32,69 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [needsPin, setNeedsPin] = useState(false);
   const [pinValue, setPinValue] = useState('');
+  const [pagedLogs, setPagedLogs] = useState<TaskLogEntry[]>([]);
+  const [nextAfter, setNextAfter] = useState(0);
+  const [hasMoreLogs, setHasMoreLogs] = useState(false);
+  const [loadingLogs, setLoadingLogs] = useState(false);
+
+  const taskId = task?.id ?? null;
+
+  useEffect(() => {
+    if (!taskId) {
+      setPagedLogs([]);
+      setNextAfter(0);
+      setHasMoreLogs(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingLogs(true);
+    void apiRequest<PaginatedTaskLogs>(`/api/tasks/${taskId}/logs?after=0&limit=200`)
+      .then((page) => {
+        if (cancelled) return;
+        setPagedLogs(page.logs);
+        setNextAfter(page.nextAfter);
+        setHasMoreLogs(page.hasMore);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setPagedLogs([]);
+          setHasMoreLogs(false);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingLogs(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [taskId]);
+
+  const handleLoadMoreLogs = async () => {
+    if (!taskId || loadingLogs) return;
+    setLoadingLogs(true);
+    try {
+      const page = await apiRequest<PaginatedTaskLogs>(
+        `/api/tasks/${taskId}/logs?after=${nextAfter}&limit=200`,
+      );
+      setPagedLogs((prev) => {
+        const seen = new Set(prev.map((e) => e.seq).filter((s): s is number => s !== undefined));
+        const fresh = page.logs.filter((e) => e.seq === undefined || !seen.has(e.seq));
+        return [...prev, ...fresh];
+      });
+      setNextAfter(page.nextAfter);
+      setHasMoreLogs(page.hasMore);
+    } finally {
+      setLoadingLogs(false);
+    }
+  };
+
+  const mergedLogs = useMemo(() => {
+    const liveLogs = task?.logs ?? [];
+    if (liveLogs.length === 0) return pagedLogs;
+    const seen = new Set(pagedLogs.map((e) => e.seq).filter((s): s is number => s !== undefined));
+    const tail = liveLogs.filter((e) => e.seq === undefined || !seen.has(e.seq));
+    return [...pagedLogs, ...tail];
+  }, [pagedLogs, task?.logs]);
 
   if (!task) {
     return (
@@ -130,9 +193,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
         {tab === 'stream' && (
           <div className="flex flex-col h-full space-y-2">
             <div className="flex-1 rounded-xl bg-black/70 border border-hub-border p-2.5 font-mono text-[11px] overflow-y-auto space-y-1">
-              {task.logs.map((entry, idx) => (
+              {mergedLogs.map((entry, idx) => (
                 <div
-                  key={idx}
+                  key={entry.seq ?? idx}
                   className={
                     entry.stream === 'stderr'
                       ? 'text-rose-400'
@@ -150,6 +213,16 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   {entry.text}
                 </div>
               ))}
+              {hasMoreLogs && (
+                <button
+                  type="button"
+                  disabled={loadingLogs}
+                  onClick={() => void handleLoadMoreLogs()}
+                  className="mt-2 px-2.5 py-1 rounded bg-hub-card border border-hub-border text-blue-300 hover:bg-blue-500/20 text-[11px]"
+                >
+                  {loadingLogs ? 'Đang tải...' : 'Tải thêm log'}
+                </button>
+              )}
             </div>
 
             {needsPin && (

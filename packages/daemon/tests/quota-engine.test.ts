@@ -88,7 +88,7 @@ describe('3-Layer Hybrid Quota Engine & Parsers', () => {
     expect(third.primaryUsedPct).toBe(20);
   });
 
-  it('Layer 2 watcher reads $CODEX_HOME/sessions/*.jsonl and live stream usage lines', () => {
+  it('Layer 2 watcher reads $CODEX_HOME/sessions/*.jsonl and live stream usage lines', async () => {
     const codexHome = path.join(tmpDir, 'codex-1');
     const sessionsDir = path.join(codexHome, 'sessions', '2026');
     fs.mkdirSync(sessionsDir, { recursive: true });
@@ -117,7 +117,7 @@ describe('3-Layer Hybrid Quota Engine & Parsers', () => {
       }) + '\n',
     );
 
-    const emitted = engine.watcher.scanOnce();
+    const emitted = await engine.watcher.scanOnce();
     expect(emitted.length).toBe(1);
     expect(emitted[0].primaryUsedPct).toBe(54);
     expect(emitted[0].tokenUsage.inputTokens).toBe(4500);

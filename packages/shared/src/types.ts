@@ -90,9 +90,18 @@ export type TaskStatus =
   | 'rejected';
 
 export interface TaskLogEntry {
+  seq?: number;
   timestamp: string;
   stream: 'stdout' | 'stderr' | 'system' | 'stdin';
   text: string;
+}
+
+export interface PaginatedTaskLogs {
+  taskId: string;
+  logs: TaskLogEntry[];
+  after: number;
+  nextAfter: number;
+  hasMore: boolean;
 }
 
 export interface CriticReview {
@@ -126,7 +135,7 @@ export interface TaskRecord {
   autonomyMode: AutonomyMode;
   handoffLoop: number;
   maxHandoffLoops: number;
-  logs: TaskLogEntry[];
+  logs?: TaskLogEntry[];
   diffText: string;
   criticReviews: CriticReview[];
   quotaBefore: QuotaSnapshot | null;

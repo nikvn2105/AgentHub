@@ -419,6 +419,21 @@ export async function createAgentHubServer(
     res.json({ task });
   });
 
+  app.get('/api/tasks/:id/logs', (req, res) => {
+    const task = db.getTask(req.params.id);
+    if (!task) {
+      res.status(404).json({ error: 'Không tìm thấy task.' });
+      return;
+    }
+    orchestrator.flushLogs();
+    const afterRaw = Number(req.query.after ?? 0);
+    const limitRaw = Number(req.query.limit ?? 200);
+    const after = Number.isFinite(afterRaw) && afterRaw >= 0 ? Math.trunc(afterRaw) : 0;
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(1000, Math.trunc(limitRaw)) : 200;
+    const page = db.getTaskLogs(req.params.id, after, limit);
+    res.json({ taskId: req.params.id, after, ...page });
+  });
+
   app.get('/api/tasks/:id/diff', async (req, res) => {
     try {
       const diff = await orchestrator.readTaskDiff(req.params.id);
@@ -671,6 +686,7 @@ export async function createAgentHubServer(
   const close = async (): Promise<void> => {
     quota.stopWatcher();
     await orchestrator.triggerKillSwitch();
+    orchestrator.flushLogs();
     for (const ws of clients) {
       ws.close();
     }

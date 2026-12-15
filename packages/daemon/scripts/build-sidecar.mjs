@@ -48,12 +48,11 @@ async function main() {
     bundle: true,
     platform: 'node',
     format: 'cjs',
-    target: 'node20',
+    target: 'node22',
     sourcemap: false,
     logLevel: 'info',
   });
 
-  const sqlWasmPath = require.resolve('sql.js/dist/sql-wasm.wasm');
   const blobPath = path.join(distDir, 'sea-prep.blob');
   const seaConfigPath = path.join(distDir, 'sea-config.json');
 
@@ -65,9 +64,6 @@ async function main() {
         output: blobPath,
         disableExperimentalSEAWarning: true,
         useCodeCache: false,
-        assets: {
-          'sql-wasm.wasm': sqlWasmPath,
-        },
       },
       null,
       2,

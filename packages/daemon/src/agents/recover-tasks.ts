@@ -35,7 +35,7 @@ export async function recoverInterruptedTasks(db: AgentHubDatabase): Promise<voi
     task.status = 'interrupted';
     task.updatedAt = now;
     task.completedAt = now;
-    task.logs.push({ timestamp: now, stream: 'system', text: message });
     db.upsertTask(task);
+    db.appendTaskLog(task.id, 'system', message, now);
   }
 }

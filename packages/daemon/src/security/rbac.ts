@@ -114,7 +114,13 @@ export const ROUTE_POLICIES: ReadonlyArray<RoutePolicy> = [
     method: 'GET',
     pattern: '/api/tasks/:id',
     allowedScopes: ['admin', 'remote', 'agent'],
-    description: 'Get task status and logs',
+    description: 'Get task status and metadata',
+  },
+  {
+    method: 'GET',
+    pattern: '/api/tasks/:id/logs',
+    allowedScopes: ['admin', 'remote', 'agent'],
+    description: 'Get paginated task logs',
   },
   {
     method: 'GET',
