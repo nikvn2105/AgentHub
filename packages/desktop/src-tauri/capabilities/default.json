@@ -1,10 +1,25 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for AgentHub Desktop window and OS notifications",
+  "description": "Default capability for AgentHub Desktop window, OS notifications, and daemon sidecar only",
   "windows": ["main"],
   "permissions": [
     "core:default",
-    "notification:default"
+    "notification:default",
+    {
+      "identifier": "shell:allow-spawn",
+      "allow": [
+        {
+          "name": "binaries/agenthub-daemon",
+          "sidecar": true,
+          "args": [
+            "--port",
+            {
+              "validator": "^[0-9]{1,5}$"
+            }
+          ]
+        }
+      ]
+    }
   ]
 }
