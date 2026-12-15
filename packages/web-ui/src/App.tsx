@@ -14,6 +14,7 @@ import {
   BootstrapState,
   apiRequest,
   connectWebSocket,
+  setRefreshToken,
   setRemoteToken,
 } from './api/client';
 import { LeftSidebar } from './components/LeftSidebar';
@@ -54,7 +55,7 @@ export const App: React.FC = () => {
       const pairCode = params.get('pair');
       if (pairCode) {
         try {
-          const res = await apiRequest<{ token: string }>('/api/remote/pair', {
+          const res = await apiRequest<{ token: string; refreshToken?: string }>('/api/remote/pair', {
             method: 'POST',
             body: JSON.stringify({
               code: pairCode,
@@ -62,6 +63,7 @@ export const App: React.FC = () => {
             }),
           });
           setRemoteToken(res.token);
+          if (res.refreshToken) setRefreshToken(res.refreshToken);
           window.history.replaceState({}, document.title, window.location.pathname);
         } catch (err: unknown) {
           setAuthError(err instanceof Error ? err.message : 'Ghép nối QR thất bại.');
@@ -136,11 +138,12 @@ export const App: React.FC = () => {
   const handleManualPair = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      const res = await apiRequest<{ token: string }>('/api/remote/pair', {
+      const res = await apiRequest<{ token: string; refreshToken?: string }>('/api/remote/pair', {
         method: 'POST',
         body: JSON.stringify({ code: manualPairCode.trim(), deviceName: 'Remote Device' }),
       });
       setRemoteToken(res.token);
+      if (res.refreshToken) setRefreshToken(res.refreshToken);
       setManualPairCode('');
       await loadState();
     } catch (err: unknown) {

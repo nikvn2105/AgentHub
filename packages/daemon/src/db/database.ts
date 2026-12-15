@@ -14,6 +14,14 @@ import {
   createDefaultSettings,
 } from '@agenthub/shared';
 
+export interface RefreshTokenRecord {
+  deviceId: string;
+  tokenHash: string;
+  createdAt: string;
+  expiresAt: string;
+  revoked: boolean;
+}
+
 export interface AuthLockoutRecord {
   lockKey: string;
   failures: number;
@@ -112,6 +120,15 @@ export class AgentHubDatabase {
         window_start_ms INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS refresh_tokens (
+        device_id TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        revoked INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_refresh_token_hash ON refresh_tokens(token_hash);
     `);
   }
 
@@ -382,6 +399,42 @@ export class AgentHubDatabase {
 
   deleteAuthLockout(lockKey: string): void {
     this.db.run('DELETE FROM auth_lockouts WHERE lock_key = ?', [lockKey]);
+    this.persist();
+  }
+
+  upsertRefreshToken(record: RefreshTokenRecord): RefreshTokenRecord {
+    this.db.run(
+      'INSERT OR REPLACE INTO refresh_tokens (device_id, token_hash, created_at, expires_at, revoked) VALUES (?, ?, ?, ?, ?)',
+      [
+        record.deviceId,
+        record.tokenHash,
+        record.createdAt,
+        record.expiresAt,
+        record.revoked ? 1 : 0,
+      ],
+    );
+    this.persist();
+    return record;
+  }
+
+  getRefreshTokenByHash(tokenHash: string): RefreshTokenRecord | null {
+    const rows = this.queryAll(
+      'SELECT device_id, token_hash, created_at, expires_at, revoked FROM refresh_tokens WHERE token_hash = ?',
+      [tokenHash],
+    );
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    return {
+      deviceId: String(r.device_id),
+      tokenHash: String(r.token_hash),
+      createdAt: String(r.created_at),
+      expiresAt: String(r.expires_at),
+      revoked: Number(r.revoked) === 1,
+    };
+  }
+
+  revokeRefreshTokensForDevice(deviceId: string): void {
+    this.db.run('UPDATE refresh_tokens SET revoked = 1 WHERE device_id = ?', [deviceId]);
     this.persist();
   }
 }

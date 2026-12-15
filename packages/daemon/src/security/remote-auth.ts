@@ -9,7 +9,7 @@ interface PairingCodeRecord {
   used: boolean;
 }
 
-interface JwtPayload {
+export interface JwtPayload {
   sub: string; // deviceId
   name: string;
   scope: 'remote' | 'shell';
@@ -17,8 +17,14 @@ interface JwtPayload {
   exp: number;
 }
 
+export type VerifyJwtDetailedResult =
+  | { ok: true; payload: JwtPayload }
+  | { ok: false; code?: 'REPAIR_REQUIRED'; error: string };
+
 const SHELL_PIN_REGEX = /^\d{6,32}$/;
 const MAX_LOCKOUT_MS = 24 * 60 * 60_000; // 24 hours cap
+export const REMOTE_ACCESS_TTL_SEC = 24 * 3600; // 24 hours
+export const REMOTE_REFRESH_TTL_SEC = 30 * 24 * 3600; // 30 days
 
 function base64UrlEncode(input: string | Buffer): string {
   return Buffer.from(input)
@@ -32,6 +38,10 @@ function base64UrlDecode(input: string): string {
   const padded = input.replace(/-/g, '+').replace(/_/g, '/');
   const padLen = (4 - (padded.length % 4)) % 4;
   return Buffer.from(padded + '='.repeat(padLen), 'base64').toString('utf8');
+}
+
+function hashToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
 }
 
 export class RemoteAuthManager {
@@ -68,9 +78,37 @@ export class RemoteAuthManager {
     return `${header}.${body}.${base64UrlEncode(sig)}`;
   }
 
-  verifyJwt(token: string, expectedScope?: 'remote' | 'shell'): JwtPayload | null {
+  private issueRefreshTokenForDevice(deviceId: string): string {
+    const rawRefresh = base64UrlEncode(crypto.randomBytes(32));
+    const now = Date.now();
+    this.db.upsertRefreshToken({
+      deviceId,
+      tokenHash: hashToken(rawRefresh),
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + REMOTE_REFRESH_TTL_SEC * 1000).toISOString(),
+      revoked: false,
+    });
+    return rawRefresh;
+  }
+
+  private issueAccessTokenForDevice(device: PairedDevice): { token: string; expiresAt: string } {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const expSec = nowSec + REMOTE_ACCESS_TTL_SEC;
+    const token = this.signJwt({
+      sub: device.id,
+      name: device.name,
+      scope: 'remote',
+      iat: nowSec,
+      exp: expSec,
+    });
+    return { token, expiresAt: new Date(expSec * 1000).toISOString() };
+  }
+
+  verifyJwtDetailed(token: string, expectedScope?: 'remote' | 'shell'): VerifyJwtDetailedResult {
     const parts = token.split('.');
-    if (parts.length !== 3) return null;
+    if (parts.length !== 3) {
+      return { ok: false, error: 'Token không hợp lệ.' };
+    }
     const [header, body, sig] = parts;
     const expectedSig = base64UrlEncode(
       crypto
@@ -81,19 +119,55 @@ export class RemoteAuthManager {
     const sigBuf = Buffer.from(sig);
     const expBuf = Buffer.from(expectedSig);
     if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-      return null;
+      return { ok: false, error: 'Chữ ký token không hợp lệ.' };
     }
 
     try {
       const payload = JSON.parse(base64UrlDecode(body)) as JwtPayload;
-      if (Date.now() / 1000 >= payload.exp) return null;
-      if (expectedScope && payload.scope !== expectedScope) return null;
+      if (expectedScope && payload.scope !== expectedScope) {
+        return { ok: false, error: 'Scope token không phù hợp.' };
+      }
+
+      // Reject legacy 30-day JWTs (> 24h TTL) and prompt re-pairing cleanly
+      if (
+        payload.scope === 'remote' &&
+        typeof payload.exp === 'number' &&
+        typeof payload.iat === 'number' &&
+        payload.exp - payload.iat > REMOTE_ACCESS_TTL_SEC + 60
+      ) {
+        return {
+          ok: false,
+          code: 'REPAIR_REQUIRED',
+          error:
+            'Phiên đăng nhập từ xa cũ đã hết hiệu lực do nâng cấp bảo mật (JWT 24 giờ + Refresh Token). Vui lòng ghép nối lại bằng mã QR mới.',
+        };
+      }
+
+      if (Date.now() / 1000 >= payload.exp) {
+        return {
+          ok: false,
+          code: 'REPAIR_REQUIRED',
+          error: 'Phiên đăng nhập từ xa đã hết hạn. Vui lòng làm mới phiên hoặc ghép nối lại bằng mã QR.',
+        };
+      }
+
       const device = this.db.getPairedDevice(payload.sub);
-      if (!device || device.revoked) return null;
-      return payload;
+      if (!device || device.revoked) {
+        return {
+          ok: false,
+          code: 'REPAIR_REQUIRED',
+          error: 'Thiết bị từ xa đã bị thu hồi hoặc không tồn tại. Vui lòng ghép nối lại bằng mã QR mới.',
+        };
+      }
+      return { ok: true, payload };
     } catch {
-      return null;
+      return { ok: false, error: 'Payload token không hợp lệ.' };
     }
+  }
+
+  verifyJwt(token: string, expectedScope?: 'remote' | 'shell'): JwtPayload | null {
+    const res = this.verifyJwtDetailed(token, expectedScope);
+    return res.ok ? res.payload : null;
   }
 
   // Persistent SQLite progressive brute-force rate limiting (survives daemon restart)
@@ -123,7 +197,6 @@ export class RemoteAuthManager {
       failures = existing.failures + 1;
       windowStartMs = existing.windowStartMs;
     } else if (existing && existing.lockoutLevel > 0) {
-      // Keep progressive lockout level if previous lockout occurred recently
       failures = 1;
       windowStartMs = nowMs;
     }
@@ -181,7 +254,9 @@ export class RemoteAuthManager {
     deviceName: string,
     userAgent: string,
     clientKey: string,
-  ): { ok: true; token: string; device: PairedDevice } | { ok: false; error: string; status: number } {
+  ):
+    | { ok: true; token: string; refreshToken: string; expiresAt: string; device: PairedDevice }
+    | { ok: false; error: string; status: number } {
     const lockKey = `pair:${clientKey}`;
     const rl = this.isRateLimited(lockKey);
     if (rl.limited) {
@@ -212,16 +287,78 @@ export class RemoteAuthManager {
     };
     this.db.upsertPairedDevice(device);
 
-    const nowSec = Math.floor(Date.now() / 1000);
-    const token = this.signJwt({
-      sub: device.id,
-      name: device.name,
-      scope: 'remote',
-      iat: nowSec,
-      exp: nowSec + 30 * 24 * 3600,
-    });
+    const { token, expiresAt } = this.issueAccessTokenForDevice(device);
+    const refreshToken = this.issueRefreshTokenForDevice(device.id);
 
-    return { ok: true, token, device };
+    return { ok: true, token, refreshToken, expiresAt, device };
+  }
+
+  refreshRemoteSession(
+    refreshToken: string,
+    clientKey: string,
+  ):
+    | { ok: true; token: string; refreshToken: string; expiresAt: string; device: PairedDevice }
+    | { ok: false; code?: 'REPAIR_REQUIRED'; error: string; status: number } {
+    const lockKey = `refresh:${clientKey}`;
+    const rl = this.isRateLimited(lockKey);
+    if (rl.limited) {
+      return {
+        ok: false,
+        error: `Quá nhiều yêu cầu làm mới phiên không hợp lệ. Vui lòng thử lại sau ${rl.retryAfterSec}s.`,
+        status: 429,
+      };
+    }
+
+    const trimmed = refreshToken.trim();
+    if (!trimmed) {
+      this.recordFailure(lockKey);
+      return {
+        ok: false,
+        code: 'REPAIR_REQUIRED',
+        error: 'Thiếu refresh token. Vui lòng ghép nối lại bằng mã QR mới.',
+        status: 401,
+      };
+    }
+
+    const stored = this.db.getRefreshTokenByHash(hashToken(trimmed));
+    if (!stored || stored.revoked || Date.now() >= Date.parse(stored.expiresAt)) {
+      this.recordFailure(lockKey);
+      return {
+        ok: false,
+        code: 'REPAIR_REQUIRED',
+        error: 'Refresh token không hợp lệ, đã hết hạn hoặc bị thu hồi. Vui lòng ghép nối lại bằng mã QR mới.',
+        status: 401,
+      };
+    }
+
+    const device = this.db.getPairedDevice(stored.deviceId);
+    if (!device || device.revoked) {
+      this.db.revokeRefreshTokensForDevice(stored.deviceId);
+      return {
+        ok: false,
+        code: 'REPAIR_REQUIRED',
+        error: 'Thiết bị đã bị thu hồi. Vui lòng ghép nối lại bằng mã QR mới.',
+        status: 401,
+      };
+    }
+
+    this.clearFailures(lockKey);
+    const updatedDevice: PairedDevice = {
+      ...device,
+      lastSeenAt: new Date().toISOString(),
+    };
+    this.db.upsertPairedDevice(updatedDevice);
+
+    const { token, expiresAt } = this.issueAccessTokenForDevice(updatedDevice);
+    const rotatedRefreshToken = this.issueRefreshTokenForDevice(updatedDevice.id);
+
+    return {
+      ok: true,
+      token,
+      refreshToken: rotatedRefreshToken,
+      expiresAt,
+      device: updatedDevice,
+    };
   }
 
   listDevices(): PairedDevice[] {
@@ -232,6 +369,7 @@ export class RemoteAuthManager {
     const device = this.db.getPairedDevice(deviceId);
     if (!device) return false;
     this.db.upsertPairedDevice({ ...device, revoked: true });
+    this.db.revokeRefreshTokensForDevice(deviceId);
     return true;
   }
 

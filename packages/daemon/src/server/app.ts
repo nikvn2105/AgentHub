@@ -118,14 +118,15 @@ export async function createAgentHubServer(
       localAdminToken,
       agentToken,
       verifyRemoteToken: (token) => {
-        const payload = auth.verifyJwt(token, 'remote');
-        if (!payload) {
+        const res = auth.verifyJwtDetailed(token, 'remote');
+        if (!res.ok) {
           return {
             ok: false,
-            error: 'Token không hợp lệ hoặc thiết bị đã bị thu hồi.',
+            code: res.code,
+            error: res.error,
           };
         }
-        return { ok: true, deviceId: payload.sub, name: payload.name };
+        return { ok: true, deviceId: res.payload.sub, name: res.payload.name };
       },
     }),
   );
@@ -152,6 +153,27 @@ export async function createAgentHubServer(
     }
     res.json({
       token: result.token,
+      refreshToken: result.refreshToken,
+      expiresAt: result.expiresAt,
+      device: result.device,
+    });
+  });
+
+  // Public device-bound refresh token exchange
+  app.post('/api/remote/refresh', (req, res) => {
+    const refreshToken = String(req.body?.refreshToken ?? '');
+    const result = auth.refreshRemoteSession(refreshToken, extractClientIp(req, db.getSettings()));
+    if (!result.ok) {
+      res.status(result.status).json({
+        error: result.error,
+        ...(result.code ? { code: result.code } : {}),
+      });
+      return;
+    }
+    res.json({
+      token: result.token,
+      refreshToken: result.refreshToken,
+      expiresAt: result.expiresAt,
       device: result.device,
     });
   });
