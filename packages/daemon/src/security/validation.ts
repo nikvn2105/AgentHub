@@ -80,20 +80,19 @@ export function isAllowedCliCommand(rawCommand: string): boolean {
   const trimmed = rawCommand.trim();
   if (!trimmed || SHELL_META_REGEX.test(trimmed)) return false;
 
-  // Reject bare relative paths with .. or whitespace
-  if (/\s/.test(trimmed)) return false;
-
   const isAbsolute =
     path.posix.isAbsolute(trimmed) ||
     path.win32.isAbsolute(trimmed) ||
     /^[a-zA-Z]:[\\/]/.test(trimmed);
 
-  // If it contains path separators, it must be an absolute path
-  if ((trimmed.includes('/') || trimmed.includes('\\')) && !isAbsolute) {
+  // An absolute CLI path is passed as a single executable, including spaces.
+  // Keep rejecting relative paths and anything that could add command arguments.
+  if (/["\x00-\x1f]|[\\/]$/.test(trimmed)) return false;
+  if (!isAbsolute && /[\s/\\]/.test(trimmed)) {
     return false;
   }
 
-  const basename = trimmed.split(/[\\/]/).pop()?.toLowerCase() ?? '';
+  const basename = (isAbsolute ? path.win32.basename(trimmed) : trimmed).toLowerCase();
   return ALLOWED_CLI_BASENAMES.has(basename);
 }
 
