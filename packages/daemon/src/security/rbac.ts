@@ -115,6 +115,12 @@ export const ROUTE_POLICIES: ReadonlyArray<RoutePolicy> = [
     description: 'Switch active project workspace and reset Lead session',
   },
   {
+    method: 'GET',
+    pattern: '/api/skills',
+    allowedScopes: ['admin', 'remote'],
+    description: 'List installed shared skills for slash autocomplete',
+  },
+  {
     method: 'POST',
     pattern: '/api/skills/reload',
     allowedScopes: ['admin', 'remote'],

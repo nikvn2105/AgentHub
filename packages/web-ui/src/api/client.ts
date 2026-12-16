@@ -39,6 +39,7 @@ export interface BootstrapState {
   devices: PairedDevice[];
   hasShellPin: boolean;
   deltas: QuotaDelta[];
+  skills?: Array<{ name: string; description: string }>;
 }
 
 export function isTauriEnvironment(): boolean {

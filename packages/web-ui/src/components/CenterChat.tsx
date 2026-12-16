@@ -222,6 +222,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onResolve 
 interface CenterChatProps {
   settings: HubSettings;
   profiles: AgentProfile[];
+  skills?: Array<{ name: string; description: string }>;
   messages: ChatMessage[];
   approvals: ApprovalRequest[];
   tasks: TaskRecord[];
@@ -289,6 +290,7 @@ const AUTONOMY_MODES: Array<{
 export const CenterChat: React.FC<CenterChatProps> = ({
   settings,
   profiles,
+  skills = [],
   messages,
   approvals,
   tasks,
@@ -418,14 +420,82 @@ export const CenterChat: React.FC<CenterChatProps> = ({
 
   const pendingApprovals = approvals.filter((a) => a.status === 'pending');
 
-  const slashMatches =
-    slashPaletteOpen || (input.startsWith('/') && !input.includes(' '))
-      ? SLASH_COMMAND_SUGGESTIONS.filter(
-          (item) =>
-            !input.startsWith('/') ||
-            item.cmd.toLowerCase().startsWith(input.trim().toLowerCase()),
-        )
-      : [];
+  const pinnedSet = new Set(
+    (settings.alwaysOnSkills ?? ['ponytail:full']).map((s) => s.split(':')[0].toLowerCase()),
+  );
+
+  const slashMatches: Array<{
+    cmd: string;
+    insert: string;
+    desc: string;
+    instant: boolean;
+    badge?: string;
+  }> = (() => {
+    const raw = input;
+    const lower = raw.toLowerCase();
+
+    // Context-aware suggestions when typing `/skills ...` or `/skill ...`
+    if (/^\/skills?\s+/i.test(raw)) {
+      const after = raw.replace(/^\/skills?\s+/i, '');
+      const subParts = after.split(/\s+/);
+      const sub = (subParts[0] ?? '').toLowerCase();
+      if (sub === 'pin' || sub === 'unpin') {
+        const needle = (subParts[1] ?? '').toLowerCase();
+        const pool =
+          sub === 'unpin'
+            ? skills.filter((s) => pinnedSet.has(s.name.toLowerCase()))
+            : skills;
+        return pool
+          .filter((s) => !needle || s.name.toLowerCase().includes(needle))
+          .slice(0, 12)
+          .map((s) => ({
+            cmd: `/skills ${sub} ${s.name}`,
+            insert: `/skills ${sub} ${s.name}`,
+            desc: s.description || 'Skill đã cài',
+            instant: true,
+            badge: pinnedSet.has(s.name.toLowerCase()) ? 'Mặc định' : 'Skill',
+          }));
+      }
+      const subCmds = [
+        { cmd: '/skills list', insert: '/skills list', desc: 'Liệt kê toàn bộ skills đã cài', instant: true },
+        { cmd: '/skills pin', insert: '/skills pin ', desc: 'Ghim skill luôn bật mặc định', instant: false },
+        { cmd: '/skills unpin', insert: '/skills unpin ', desc: 'Gỡ skill khỏi mặc định', instant: false },
+        ...skills.map((s) => ({
+          cmd: `/${s.name}`,
+          insert: `/${s.name} `,
+          desc: s.description || 'Gọi skill này',
+          instant: false,
+          badge: pinnedSet.has(s.name.toLowerCase()) ? 'Mặc định' : 'Skill',
+        })),
+      ];
+      return subCmds.filter(
+        (item) =>
+          !after.trim() ||
+          item.cmd.toLowerCase().includes(after.trim().toLowerCase()) ||
+          item.desc.toLowerCase().includes(after.trim().toLowerCase()),
+      );
+    }
+
+    if (!slashPaletteOpen && !(raw.startsWith('/') && !raw.includes(' '))) {
+      return [];
+    }
+
+    const skillItems = skills.map((s) => ({
+      cmd: `/${s.name}`,
+      insert: `/${s.name} `,
+      desc: s.description || 'Skill dùng chung',
+      instant: false,
+      badge: pinnedSet.has(s.name.toLowerCase()) ? 'Mặc định' : 'Skill',
+    }));
+    const all = [...SLASH_COMMAND_SUGGESTIONS, ...skillItems];
+    if (!raw.startsWith('/')) return all;
+    const token = lower.trim();
+    return all.filter(
+      (item) =>
+        item.cmd.toLowerCase().startsWith(token) ||
+        item.cmd.toLowerCase().includes(token.slice(1)),
+    );
+  })();
 
   const sendTextNow = async (text: string) => {
     if (!text || sending) return;
@@ -841,7 +911,20 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                 }}
                 className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-blue-600/20 border border-transparent hover:border-blue-500/30 flex items-center justify-between gap-2 text-xs transition"
               >
-                <span className="font-mono font-semibold text-blue-300 shrink-0">{item.cmd}</span>
+                <span className="font-mono font-semibold text-blue-300 shrink-0 flex items-center gap-1.5">
+                  {item.cmd}
+                  {item.badge && (
+                    <span
+                      className={`px-1 py-0.5 rounded text-[9px] font-sans font-semibold ${
+                        item.badge === 'Mặc định'
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : 'bg-purple-500/20 text-purple-300'
+                      }`}
+                    >
+                      {item.badge}
+                    </span>
+                  )}
+                </span>
                 <span className="text-[11px] text-slate-300 truncate">{item.desc}</span>
               </button>
             ))}

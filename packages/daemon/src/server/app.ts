@@ -18,7 +18,11 @@ import {
 import { AgentHubDatabase } from '../db/database.js';
 import { CodexPoolManager } from '../agents/codex-pool.js';
 import { resolveExecutable } from '../agents/executable.js';
-import { syncSharedSkills } from '../agents/skills-sync.js';
+import {
+  DEFAULT_ALWAYS_ON_SKILLS,
+  listSharedSkillCatalog,
+  syncSharedSkills,
+} from '../agents/skills-sync.js';
 import { AgentProcessRunner, LocalProcessRunner } from '../agents/process-runner.js';
 import { recoverInterruptedTasks } from '../agents/recover-tasks.js';
 import { GitWorktreeManager, resolveWorktreesBaseDir } from '../git/worktree-manager.js';
@@ -312,6 +316,7 @@ export async function createAgentHubServer(
       devices: auth.listDevices(),
       hasShellPin: auth.hasShellPin(),
       deltas: db.listQuotaDeltas(30),
+      skills: listSharedSkillCatalog().map((s) => ({ name: s.name, description: s.description })),
     });
   });
 
@@ -694,6 +699,13 @@ export async function createAgentHubServer(
     broadcast({ type: 'settings_updated', settings: updated });
     broadcast({ type: 'chat_message', message: sysMsg });
     res.json({ project: target, settings: updated });
+  });
+
+  app.get('/api/skills', (_req, res) => {
+    res.json({
+      skills: listSharedSkillCatalog().map((s) => ({ name: s.name, description: s.description })),
+      alwaysOnSkills: db.getSettings().alwaysOnSkills ?? DEFAULT_ALWAYS_ON_SKILLS,
+    });
   });
 
   app.post('/api/skills/reload', (req: AuthenticatedRequest, res) => {

@@ -565,6 +565,7 @@ export const App: React.FC = () => {
               <CenterChat
                 settings={state.settings}
                 profiles={state.profiles}
+                skills={state.skills ?? []}
                 messages={state.chat}
                 approvals={state.approvals}
                 tasks={state.tasks}
@@ -594,6 +595,7 @@ export const App: React.FC = () => {
                 <CenterChat
                   settings={state.settings}
                   profiles={state.profiles}
+                  skills={state.skills ?? []}
                   messages={state.chat}
                   approvals={state.approvals}
                   tasks={state.tasks}
