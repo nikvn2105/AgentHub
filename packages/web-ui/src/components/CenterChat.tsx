@@ -359,11 +359,14 @@ export const CenterChat: React.FC<CenterChatProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!input.trim() || sending) return;
+    const text = input.trim();
+    if (!text || sending) return;
+    setInput('');
     setSending(true);
     try {
-      await onSendChat(input.trim());
-      setInput('');
+      await onSendChat(text);
+    } catch {
+      setInput((cur) => (cur ? cur : text));
     } finally {
       setSending(false);
     }
@@ -669,7 +672,11 @@ export const CenterChat: React.FC<CenterChatProps> = ({
         <input
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          placeholder="Nhắn với Lead Agent hoặc gõ /dispatch <yêu cầu>..."
+          placeholder={
+            sending
+              ? 'Lead Agent đang xử lý...'
+              : 'Nhắn với Lead Agent hoặc gõ /dispatch <yêu cầu>...'
+          }
           className="flex-1 rounded-xl bg-hub-bg border border-hub-border px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
         />
         <button
