@@ -14,6 +14,9 @@ import {
   FolderPlus,
   FolderGit2,
   Sparkles,
+  ChevronDown,
+  ChevronUp,
+  SlidersHorizontal,
 } from 'lucide-react';
 import {
   AgentProfile,
@@ -281,6 +284,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   const [submittingProject, setSubmittingProject] = useState(false);
   const [reloadingSkills, setReloadingSkills] = useState(false);
   const [skillsMsg, setSkillsMsg] = useState<string | null>(null);
+  const [controlsExpanded, setControlsExpanded] = useState(false);
 
   const handleReloadSkills = async () => {
     if (reloadingSkills) return;
@@ -399,14 +403,35 @@ export const CenterChat: React.FC<CenterChatProps> = ({
           </button>
           <button
             type="button"
-            disabled={reloadingSkills}
-            onClick={() => void handleReloadSkills()}
-            className="px-2.5 py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 text-blue-300 font-medium flex items-center gap-1 shrink-0 disabled:opacity-50"
-            title="Đồng bộ lại toàn bộ skills từ ~/.agents/skills cho tất cả agent"
+            onClick={() => setControlsExpanded((v) => !v)}
+            className="px-2.5 py-1.5 rounded-lg bg-hub-card hover:bg-hub-border/60 border border-hub-border text-slate-200 font-medium flex items-center gap-1 shrink-0"
+            title="Mở / thu gọn phần chọn Agent và chế độ"
           >
-            <Sparkles className="w-3.5 h-3.5" /> {reloadingSkills ? 'Đang tải...' : 'Reload Skills'}
+            <SlidersHorizontal className="w-3.5 h-3.5 text-blue-400" />
+            <span className="hidden sm:inline">Agent</span>
+            {controlsExpanded ? (
+              <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+            )}
           </button>
         </div>
+
+        {/* Compact Summary Bar when collapsed */}
+        {!controlsExpanded && (
+          <button
+            type="button"
+            onClick={() => setControlsExpanded(true)}
+            className="w-full text-left flex items-center justify-between gap-2 px-2.5 py-1 rounded-lg bg-hub-bg/70 border border-hub-border text-[11px] text-slate-300 hover:border-blue-500/40"
+          >
+            <span className="truncate">
+              Lead: <strong className="text-blue-300">{settings.leadAgentId}</strong> • Exec:{' '}
+              <strong className="text-emerald-300">{settings.executorTarget}</strong> •{' '}
+              {AUTONOMY_MODES.find((m) => m.id === settings.autonomyMode)?.label ?? settings.autonomyMode}
+            </span>
+            <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+          </button>
+        )}
 
         {skillsMsg && (
           <div className="text-[11px] text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 rounded-lg px-2.5 py-1">
@@ -434,86 +459,109 @@ export const CenterChat: React.FC<CenterChatProps> = ({
           </form>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
-          <label className="flex flex-col gap-1">
-            <span className="text-[10px] uppercase tracking-wider text-slate-400">
-              Lead Agent (Tư vấn + Điều phối)
-            </span>
-            <select
-              value={settings.leadAgentId}
-              onChange={(e) => void onUpdateSettings({ leadAgentId: e.target.value })}
-              className="rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100"
-            >
-              {profiles.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({p.id})
-                </option>
-              ))}
-            </select>
-          </label>
+        {controlsExpanded && (
+          <div className="space-y-2.5 pt-1">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+              <label className="flex flex-col gap-1">
+                <span className="text-[10px] uppercase tracking-wider text-slate-400">
+                  Lead Agent (Tư vấn + Điều phối)
+                </span>
+                <select
+                  value={settings.leadAgentId}
+                  onChange={(e) => void onUpdateSettings({ leadAgentId: e.target.value })}
+                  className="rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100"
+                >
+                  {profiles.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.id})
+                    </option>
+                  ))}
+                </select>
+              </label>
 
-          <label className="flex flex-col gap-1">
-            <span className="text-[10px] uppercase tracking-wider text-slate-400">
-              Executor (Thực thi)
-            </span>
-            <select
-              value={settings.executorTarget}
-              onChange={(e) => void onUpdateSettings({ executorTarget: e.target.value })}
-              className="rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100"
-            >
-              <option value="codex-pool">Codex Pool (Tự xoay 5 tài khoản)</option>
-              {profiles.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({p.id})
-                </option>
-              ))}
-            </select>
-          </label>
+              <label className="flex flex-col gap-1">
+                <span className="text-[10px] uppercase tracking-wider text-slate-400">
+                  Executor (Thực thi)
+                </span>
+                <select
+                  value={settings.executorTarget}
+                  onChange={(e) => void onUpdateSettings({ executorTarget: e.target.value })}
+                  className="rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100"
+                >
+                  <option value="codex-pool">Codex Pool (Tự xoay 5 tài khoản)</option>
+                  {profiles.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.id})
+                    </option>
+                  ))}
+                </select>
+              </label>
 
-          <label className="flex flex-col gap-1">
-            <span className="text-[10px] uppercase tracking-wider text-slate-400">
-              Critic (Kiểm duyệt)
-            </span>
-            <select
-              value={settings.criticAgentId}
-              onChange={(e) => void onUpdateSettings({ criticAgentId: e.target.value })}
-              className="rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100"
-            >
-              {profiles.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({p.id})
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
+              <label className="flex flex-col gap-1">
+                <span className="text-[10px] uppercase tracking-wider text-slate-400">
+                  Critic (Kiểm duyệt)
+                </span>
+                <select
+                  value={settings.criticAgentId}
+                  onChange={(e) => void onUpdateSettings({ criticAgentId: e.target.value })}
+                  className="rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100"
+                >
+                  {profiles.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.id})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
 
-        {/* 3-Mode Autonomy Switch */}
-        <div className="grid grid-cols-3 gap-1.5 bg-hub-bg p-1 rounded-xl border border-hub-border">
-          {AUTONOMY_MODES.map((m) => {
-            const active = settings.autonomyMode === m.id;
-            return (
+            {/* 3-Mode Autonomy Switch */}
+            <div className="grid grid-cols-3 gap-1.5 bg-hub-bg p-1 rounded-xl border border-hub-border">
+              {AUTONOMY_MODES.map((m) => {
+                const active = settings.autonomyMode === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => void onUpdateSettings({ autonomyMode: m.id })}
+                    className={`flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium transition ${
+                      active
+                        ? m.id === 'advisory'
+                          ? 'bg-slate-700 text-white'
+                          : m.id === 'supervised'
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-emerald-600 text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                    title={m.desc}
+                  >
+                    {m.icon}
+                    <span className="truncate">{m.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center justify-between gap-2 text-xs">
               <button
-                key={m.id}
                 type="button"
-                onClick={() => void onUpdateSettings({ autonomyMode: m.id })}
-                className={`flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium transition ${
-                  active
-                    ? m.id === 'advisory'
-                      ? 'bg-slate-700 text-white'
-                      : m.id === 'supervised'
-                        ? 'bg-blue-600 text-white'
-                        : 'bg-emerald-600 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-                title={m.desc}
+                disabled={reloadingSkills}
+                onClick={() => void handleReloadSkills()}
+                className="px-2.5 py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 text-blue-300 font-medium flex items-center gap-1 disabled:opacity-50"
+                title="Đồng bộ lại toàn bộ skills từ ~/.agents/skills cho tất cả agent"
               >
-                {m.icon}
-                <span className="truncate">{m.label}</span>
+                <Sparkles className="w-3.5 h-3.5" /> {reloadingSkills ? 'Đang tải...' : 'Reload Skills'}
               </button>
-            );
-          })}
-        </div>
+              <button
+                type="button"
+                onClick={() => setControlsExpanded(false)}
+                className="px-2.5 py-1.5 rounded-lg text-slate-400 hover:text-slate-200 flex items-center gap-1"
+              >
+                <ChevronUp className="w-3.5 h-3.5" /> Thu gọn
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Pending Approval Banner / Cards */}
