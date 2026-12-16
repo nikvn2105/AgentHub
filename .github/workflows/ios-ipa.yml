@@ -1,0 +1,59 @@
+name: iOS Unsigned IPA Build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'packages/ios/**'
+      - '.github/workflows/ios-ipa.yml'
+  workflow_dispatch:
+
+jobs:
+  build-ios-ipa:
+    name: Build AgentHub-unsigned.ipa (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: packages/ios
+        run: xcodegen generate
+
+      - name: Build unsigned iOS Release .app
+        working-directory: packages/ios
+        run: |
+          xcodebuild \
+            -project AgentHub.xcodeproj \
+            -scheme AgentHub \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Package AgentHub-unsigned.ipa
+        working-directory: packages/ios
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/AgentHub.app"
+          test -d "$APP_PATH"
+          test -f "$APP_PATH/Info.plist"
+          rm -rf build/ipa
+          mkdir -p build/ipa/Payload
+          cp -R "$APP_PATH" build/ipa/Payload/
+          cd build/ipa
+          zip -qry ../AgentHub-unsigned.ipa Payload
+          ls -lh ../AgentHub-unsigned.ipa
+
+      - name: Upload AgentHub-unsigned.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: agenthub-ios-unsigned-ipa
+          path: packages/ios/build/AgentHub-unsigned.ipa
+          retention-days: 30
