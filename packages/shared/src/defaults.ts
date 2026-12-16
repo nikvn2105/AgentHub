@@ -95,6 +95,8 @@ export function createDefaultSettings(): HubSettings {
     maxHandoffLoops: 3,
     maxConcurrentTasks: 3,
     maxConcurrentPerAccount: 1,
+    worktreeRetentionDays: 7,
+    requirePinForRemoteApproval: false,
     quotaCeilingPct: 95,
     quotaCacheTtlSec: 45,
     codexPool: {
@@ -102,6 +104,7 @@ export function createDefaultSettings(): HubSettings {
       quotaThresholdPct: 95,
       autoCooldownOn429: true,
       staleSnapshotMinutes: 30,
+      reserveBackupAccount: false,
     },
     bindHost: '127.0.0.1',
     enableRemoteBind: false,

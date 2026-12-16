@@ -31,6 +31,8 @@ const ALLOWED_SETTINGS_KEYS = new Set([
   'maxHandoffLoops',
   'maxConcurrentTasks',
   'maxConcurrentPerAccount',
+  'worktreeRetentionDays',
+  'requirePinForRemoteApproval',
   'quotaCeilingPct',
   'quotaCacheTtlSec',
   'codexPool',
@@ -50,6 +52,7 @@ const ALLOWED_CODEX_POOL_KEYS = new Set([
   'quotaThresholdPct',
   'autoCooldownOn429',
   'staleSnapshotMinutes',
+  'reserveBackupAccount',
 ]);
 
 const ALLOWED_REPO_KEYS = new Set(['id', 'name', 'path', 'defaultBranch']);
@@ -170,6 +173,21 @@ export function validateSettingsPatch(
     patch.maxConcurrentPerAccount = Math.trunc(num);
   }
 
+  if ('worktreeRetentionDays' in rawBody) {
+    const num = Number(rawBody.worktreeRetentionDays);
+    if (!Number.isFinite(num) || num < 0 || num > 90) {
+      return { ok: false, error: 'worktreeRetentionDays phải trong khoảng 0..90.' };
+    }
+    patch.worktreeRetentionDays = Math.trunc(num);
+  }
+
+  if ('requirePinForRemoteApproval' in rawBody) {
+    if (typeof rawBody.requirePinForRemoteApproval !== 'boolean') {
+      return { ok: false, error: 'requirePinForRemoteApproval phải là boolean.' };
+    }
+    patch.requirePinForRemoteApproval = rawBody.requirePinForRemoteApproval;
+  }
+
   if ('quotaCeilingPct' in rawBody) {
     const num = Number(rawBody.quotaCeilingPct);
     if (!Number.isFinite(num) || num < 1 || num > 100) {
@@ -222,6 +240,12 @@ export function validateSettingsPatch(
         return { ok: false, error: 'codexPool.staleSnapshotMinutes phải trong khoảng 1..1440.' };
       }
       poolPatch.staleSnapshotMinutes = Math.trunc(m);
+    }
+    if ('reserveBackupAccount' in rawBody.codexPool) {
+      if (typeof rawBody.codexPool.reserveBackupAccount !== 'boolean') {
+        return { ok: false, error: 'codexPool.reserveBackupAccount phải là boolean.' };
+      }
+      poolPatch.reserveBackupAccount = rawBody.codexPool.reserveBackupAccount;
     }
     patch.codexPool = poolPatch as CodexPoolConfig;
   }

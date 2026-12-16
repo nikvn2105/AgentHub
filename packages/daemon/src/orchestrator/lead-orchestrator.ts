@@ -1,12 +1,16 @@
 import crypto from 'node:crypto';
 import {
   AgentProfile,
+  ApplyResultMode,
   ApprovalRequest,
   ChatMessage,
   CriticReview,
+  DiffFileSummary,
   QuotaSnapshot,
   TaskLogEntry,
   TaskRecord,
+  TaskUrgency,
+  WorktreeBaseStrategy,
   WsEvent,
 } from '@agenthub/shared';
 import { AgentHubDatabase } from '../db/database.js';
@@ -31,11 +35,15 @@ export interface DispatchTaskInput {
   executorTarget?: string;
   criticAgentId?: string | null;
   requestedByAgentId?: string;
+  baseStrategy?: WorktreeBaseStrategy;
+  allowNonGit?: boolean;
+  urgency?: TaskUrgency;
 }
 
 export interface DispatchTaskResult {
   status: 'blocked' | 'pending_approval' | 'dispatched' | 'quota_exceeded' | 'error';
   message: string;
+  dirtyRepoWarning?: string;
   task?: TaskRecord;
   approval?: ApprovalRequest;
 }
@@ -133,15 +141,22 @@ export class LeadOrchestrator {
     return validateWorkspaceRepoPath(candidate, settings.allowedWorkspaceRoots);
   }
 
-  private async resolveExecutor(target: string): Promise<{
+  private async resolveExecutor(
+    target: string,
+    urgency: TaskUrgency = 'normal',
+  ): Promise<{
     profile: AgentProfile | null;
     snapshot: QuotaSnapshot | null;
+    reason?: string;
     error?: string;
   }> {
     const settings = this.db.getSettings();
     if (target === 'codex-pool') {
       const snaps = await this.quota.preCheckAll(false);
-      const outcome = this.pool.selectAccountOrExplain(snaps, settings.codexPool);
+      const outcome = this.pool.selectAccountOrExplain(snaps, settings.codexPool, new Date(), {
+        urgency,
+        activeTasksByAccount: this.semaphore.getActiveByAccount(),
+      });
       if (!outcome.selected) {
         return {
           profile: null,
@@ -150,7 +165,11 @@ export class LeadOrchestrator {
         };
       }
       this.pool.markUsed(outcome.selected.profile.id);
-      return { profile: outcome.selected.profile, snapshot: outcome.selected.snapshot };
+      return {
+        profile: outcome.selected.profile,
+        snapshot: outcome.selected.snapshot,
+        reason: outcome.selected.reason,
+      };
     }
 
     const profile = this.db.getProfile(target);
@@ -173,9 +192,88 @@ export class LeadOrchestrator {
     const criticAgentId = input.criticAgentId !== undefined ? input.criticAgentId : settings.criticAgentId;
 
     const repoPath = this.resolveRepoPath(input.repoPath);
+    const isGit = await this.worktrees.isGitRepo(repoPath);
+    const baseStrategy: WorktreeBaseStrategy = input.baseStrategy ?? 'head';
+    const urgency: TaskUrgency = input.urgency ?? 'normal';
+    let dirtyRepoWarning: string | undefined;
+
+    if (isGit) {
+      const dirtyCheck = await this.worktrees.isRepoDirty(repoPath);
+      if (dirtyCheck.dirty) {
+        dirtyRepoWarning = `Repo chính đang có ${dirtyCheck.changedCount} thay đổi chưa commit. Chiến lược hiện tại: ${baseStrategy} (có thể chọn "head" hoặc "snapshot").`;
+      }
+    }
 
     const nowIso = new Date().toISOString();
     const taskId = `task_${crypto.randomBytes(6).toString('hex')}`;
+
+    // Non-git directory is blocked by default; requires explicit approval stating "không cô lập"
+    if (!isGit && !input.allowNonGit) {
+      const task: TaskRecord = {
+        id: taskId,
+        title: input.title,
+        prompt: input.prompt,
+        repoPath,
+        worktreePath: null,
+        branchName: null,
+        nonGitIsolated: false,
+        urgency,
+        leadAgentId,
+        executorAgentId: executorTarget,
+        criticAgentId,
+        status: 'pending_approval',
+        autonomyMode: mode,
+        handoffLoop: 0,
+        maxHandoffLoops: clampHandoffLoops(settings.maxHandoffLoops),
+        diffText: '',
+        criticReviews: [],
+        quotaBefore: null,
+        quotaLive: null,
+        quotaAfter: null,
+        quotaDelta: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        completedAt: null,
+      };
+      this.db.upsertTask(task);
+      this.broadcast({ type: 'task_updated', task });
+
+      const approval: ApprovalRequest = {
+        id: `apr_${crypto.randomBytes(6).toString('hex')}`,
+        taskId,
+        kind: 'non_git_workspace',
+        requestedByAgentId: leadAgentId,
+        targetAgentId: executorTarget,
+        title: `Cảnh báo không cô lập (non-git): ${input.title}`,
+        summary: `Thư mục "${repoPath}" KHÔNG phải git repository (không cô lập bằng worktree). Chỉ duyệt nếu bạn chấp nhận cho agent sửa trực tiếp.`,
+        payload: {
+          taskId,
+          title: input.title,
+          prompt: input.prompt,
+          repoPath,
+          executorTarget,
+          criticAgentId,
+          autonomyMode: mode,
+          allowNonGit: true,
+          urgency,
+        },
+        status: 'pending',
+        createdAt: nowIso,
+        resolvedAt: null,
+        resolvedBy: null,
+        resolvedScope: null,
+        resolvedDeviceId: null,
+      };
+      this.db.upsertApproval(approval);
+      this.broadcast({ type: 'approval_created', approval });
+
+      return {
+        status: 'pending_approval',
+        message: 'Thư mục không phải git repo (không cô lập). Đã tạo yêu cầu phê duyệt riêng.',
+        task,
+        approval,
+      };
+    }
 
     // 1 & 2. Advisory & Supervised modes require user approval before executing
     if (mode === 'advisory' || mode === 'supervised') {
@@ -186,6 +284,10 @@ export class LeadOrchestrator {
         repoPath,
         worktreePath: null,
         branchName: null,
+        baseStrategy,
+        dirtyRepoWarning: dirtyRepoWarning ?? null,
+        nonGitIsolated: !isGit,
+        urgency,
         leadAgentId,
         executorAgentId: executorTarget,
         criticAgentId,
@@ -232,6 +334,11 @@ export class LeadOrchestrator {
           repoPath,
           executorTarget,
           criticAgentId,
+          autonomyMode: mode,
+          baseStrategy,
+          dirtyRepoWarning: dirtyRepoWarning ?? null,
+          allowNonGit: Boolean(input.allowNonGit),
+          urgency,
         },
         status: 'pending',
         createdAt: nowIso,
@@ -249,13 +356,14 @@ export class LeadOrchestrator {
           mode === 'advisory'
             ? 'Chế độ Chỉ Tư vấn (advisory): đã tạo yêu cầu phê duyệt (cần duyệt), không tự động thực thi.'
             : 'Đã tạo thẻ yêu cầu phê duyệt (ApprovalRequest). Đang chờ người dùng bấm Duyệt.',
+        dirtyRepoWarning,
         task,
         approval,
       };
     }
 
     // 3. Autonomous mode: check quota ceiling & dispatch immediately
-    return this.executeApprovedOrAutonomousTask({
+    const res = await this.executeApprovedOrAutonomousTask({
       taskId,
       title: input.title,
       prompt: input.prompt,
@@ -264,7 +372,12 @@ export class LeadOrchestrator {
       executorTarget,
       criticAgentId,
       autonomyMode: mode,
+      baseStrategy,
+      dirtyRepoWarning,
+      allowNonGit: Boolean(input.allowNonGit),
+      urgency,
     });
+    return { ...res, ...(dirtyRepoWarning ? { dirtyRepoWarning } : {}) };
   }
 
   private async executeApprovedOrAutonomousTask(params: {
@@ -275,10 +388,14 @@ export class LeadOrchestrator {
     leadAgentId: string;
     executorTarget: string;
     criticAgentId: string | null;
-    autonomyMode: 'supervised' | 'autonomous';
+    autonomyMode: 'advisory' | 'supervised' | 'autonomous';
+    baseStrategy?: WorktreeBaseStrategy;
+    dirtyRepoWarning?: string;
+    allowNonGit?: boolean;
+    urgency?: TaskUrgency;
   }): Promise<DispatchTaskResult> {
     const settings = this.db.getSettings();
-    const resolved = await this.resolveExecutor(params.executorTarget);
+    const resolved = await this.resolveExecutor(params.executorTarget, params.urgency ?? 'normal');
     if (!resolved.profile) {
       return {
         status: 'error',
@@ -309,11 +426,21 @@ export class LeadOrchestrator {
     let branchName: string | null = null;
     let baseCommit: string | undefined;
 
-    if (await this.worktrees.isGitRepo(params.repoPath)) {
-      const wt = await this.worktrees.createWorktree(params.repoPath, params.taskId);
+    const isGit = await this.worktrees.isGitRepo(params.repoPath);
+    if (isGit) {
+      const wt = await this.worktrees.createWorktree(
+        params.repoPath,
+        params.taskId,
+        params.baseStrategy ?? 'head',
+      );
       worktreePath = wt.worktreePath;
       branchName = wt.branchName;
       baseCommit = wt.baseCommit;
+    } else if (!params.allowNonGit) {
+      return {
+        status: 'blocked',
+        message: 'Thư mục không phải git repo (không cô lập) và chưa được phê duyệt rõ ràng.',
+      };
     }
 
     const nowIso = new Date().toISOString();
@@ -325,6 +452,11 @@ export class LeadOrchestrator {
       repoPath: params.repoPath,
       worktreePath,
       branchName,
+      baseCommit: baseCommit ?? null,
+      baseStrategy: params.baseStrategy ?? 'head',
+      dirtyRepoWarning: params.dirtyRepoWarning ?? null,
+      nonGitIsolated: !isGit,
+      urgency: params.urgency ?? 'normal',
       leadAgentId: params.leadAgentId,
       executorAgentId: resolved.profile.id,
       criticAgentId: params.criticAgentId,
@@ -629,6 +761,7 @@ export class LeadOrchestrator {
             task.id,
             task.executorAgentId,
             task.quotaBefore,
+            task.quotaLive,
           );
           task.quotaAfter = after;
           task.quotaDelta = delta;
@@ -699,7 +832,7 @@ export class LeadOrchestrator {
     });
     this.broadcast({ type: 'approval_resolved', approval: updated });
 
-    if (approval.kind === 'dispatch_task' && approval.taskId) {
+    if ((approval.kind === 'dispatch_task' || approval.kind === 'non_git_workspace') && approval.taskId) {
       const task = this.db.getTask(approval.taskId);
       if (task) {
         if (decision === 'rejected') {
@@ -720,10 +853,25 @@ export class LeadOrchestrator {
           leadAgentId: task.leadAgentId,
           executorTarget: task.executorAgentId,
           criticAgentId: task.criticAgentId,
-          autonomyMode: 'supervised',
+          autonomyMode: approval.kind === 'non_git_workspace' ? task.autonomyMode : 'supervised',
+          baseStrategy: task.baseStrategy ?? 'head',
+          dirtyRepoWarning: task.dirtyRepoWarning ?? undefined,
+          allowNonGit:
+            approval.kind === 'non_git_workspace' || Boolean(approval.payload.allowNonGit),
+          urgency: task.urgency ?? 'normal',
         });
         return { approval: updated, task: result.task ?? task };
       }
+    }
+
+    if (approval.kind === 'apply_result' && decision === 'approved' && approval.taskId) {
+      const mode = (approval.payload.mode as ApplyResultMode | undefined) ?? 'merge';
+      const targetBranch =
+        typeof approval.payload.targetBranch === 'string'
+          ? approval.payload.targetBranch
+          : undefined;
+      await this.applyTaskResult(approval.taskId, mode, targetBranch);
+      return { approval: updated, task: this.db.getTask(approval.taskId) ?? undefined };
     }
 
     return { approval: updated };
@@ -737,13 +885,80 @@ export class LeadOrchestrator {
     const task = this.db.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
     if (task.worktreePath) {
-      const diff = await this.worktrees.getDiff(task.worktreePath);
+      const diff = await this.worktrees.getDiff(task.worktreePath, task.baseCommit ?? undefined);
       task.diffText = diff;
       task.updatedAt = new Date().toISOString();
       this.db.upsertTask(task);
       return diff;
     }
     return task.diffText;
+  }
+
+  async readTaskDiffStat(taskId: string): Promise<DiffFileSummary[]> {
+    const task = this.db.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    if (!task.worktreePath) return [];
+    return this.worktrees.getDiffStat(task.worktreePath, task.baseCommit ?? undefined);
+  }
+
+  async readTaskFileDiff(taskId: string, filePath: string): Promise<{
+    path: string;
+    diff: string;
+    tooLarge: boolean;
+  }> {
+    const task = this.db.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    if (!task.worktreePath) return { path: filePath, diff: '', tooLarge: false };
+    return this.worktrees.getFileDiff(task.worktreePath, filePath, task.baseCommit ?? undefined);
+  }
+
+  async requestApplyResult(
+    taskId: string,
+    mode: ApplyResultMode = 'merge',
+    targetBranch?: string,
+  ): Promise<ApprovalRequest> {
+    const task = this.db.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    if (!task.branchName || !task.worktreePath) {
+      throw new Error(`Task ${taskId} không có git worktree/branch để áp dụng.`);
+    }
+    const diffStat = await this.readTaskDiffStat(taskId);
+    return this.requestApproval({
+      title: `Áp dụng kết quả (${mode}): ${task.title}`,
+      summary: `Áp dụng nhánh ${task.branchName} (${diffStat.length} file thay đổi) vào ${targetBranch || 'nhánh mặc định'} bằng ${mode}.`,
+      taskId,
+      targetAgentId: task.executorAgentId,
+      payload: {
+        kind: 'apply_result',
+        taskId,
+        mode,
+        targetBranch: targetBranch || undefined,
+        branchName: task.branchName,
+        repoPath: task.repoPath,
+        diffStat,
+      },
+    });
+  }
+
+  async applyTaskResult(
+    taskId: string,
+    mode: ApplyResultMode = 'merge',
+    targetBranch?: string,
+  ) {
+    const task = this.db.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    if (!task.branchName) throw new Error(`Task ${taskId} không có nhánh git.`);
+    const res = await this.worktrees.applyWorktreeResult({
+      repoPath: task.repoPath,
+      taskId: task.id,
+      branchName: task.branchName,
+      baseCommit: task.baseCommit ?? 'HEAD',
+      mode,
+      targetBranch,
+    });
+    this.appendLog(task, 'system', res.message);
+    this.logBuffer.flush();
+    return res;
   }
 
   sendFollowup(

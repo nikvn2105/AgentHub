@@ -1,4 +1,10 @@
-import { AgentProfile, CodexPoolConfig, QuotaConfidence, QuotaSnapshot } from '@agenthub/shared';
+import {
+  AgentProfile,
+  CodexPoolConfig,
+  QuotaConfidence,
+  QuotaSnapshot,
+  TaskUrgency,
+} from '@agenthub/shared';
 import { AgentHubDatabase } from '../db/database.js';
 import {
   DEFAULT_STALE_SNAPSHOT_MINUTES,
@@ -15,6 +21,26 @@ export interface PoolSelectionOutcome {
   selected: PoolSelectionResult | null;
   earliestResetAt: string | null;
   error?: string;
+}
+
+export interface SmartSelectOptions {
+  urgency?: TaskUrgency;
+  activeTasksByAccount?: ReadonlyMap<string, number>;
+}
+
+const URGENCY_MULTIPLIER: Record<TaskUrgency, number> = {
+  low: 0.8,
+  normal: 1.0,
+  high: 1.25,
+};
+
+export function computeSmartAccountScore(
+  remainingPct: number,
+  urgency: TaskUrgency = 'normal',
+  activeTasksOnAccount = 0,
+): number {
+  const raw = remainingPct * URGENCY_MULTIPLIER[urgency] - activeTasksOnAccount * 25;
+  return Math.round(raw * 100) / 100;
 }
 
 export function computeEffectiveRemainingPct(snapshot: QuotaSnapshot | null): number | null {
@@ -195,8 +221,9 @@ export class CodexPoolManager {
     snapshots: Map<string, QuotaSnapshot>,
     config?: CodexPoolConfig,
     now = new Date(),
+    smartOptions?: SmartSelectOptions,
   ): PoolSelectionOutcome {
-    const selected = this.selectAccount(snapshots, config, now);
+    const selected = this.selectAccount(snapshots, config, now, smartOptions);
     if (selected) {
       return { selected, earliestResetAt: null };
     }
@@ -211,10 +238,13 @@ export class CodexPoolManager {
     snapshots: Map<string, QuotaSnapshot>,
     config?: CodexPoolConfig,
     now = new Date(),
+    smartOptions?: SmartSelectOptions,
   ): PoolSelectionResult | null {
     this.clearExpiredCooldowns(now);
     const poolCfg = config ?? this.db.getSettings().codexPool;
     const staleMinutes = poolCfg.staleSnapshotMinutes ?? DEFAULT_STALE_SNAPSHOT_MINUTES;
+    const urgency: TaskUrgency = smartOptions?.urgency ?? 'normal';
+    const activeMap = smartOptions?.activeTasksByAccount;
     const profiles = this.getPoolProfiles();
     if (profiles.length === 0) return null;
 
@@ -223,6 +253,8 @@ export class CodexPoolManager {
       snapshot: QuotaSnapshot | null;
       confidence: QuotaConfidence;
       effectiveRemaining: number | null;
+      activeCount: number;
+      score: number;
     };
 
     const eligible: Candidate[] = [];
@@ -234,7 +266,12 @@ export class CodexPoolManager {
       }
       const confidence = evaluateSnapshotConfidence(snap, now, staleMinutes);
       const effectiveRemaining = confidence === 'none' ? null : computeEffectiveRemainingPct(snap);
-      eligible.push({ profile, snapshot: snap, confidence, effectiveRemaining });
+      const activeCount = activeMap?.get(profile.id) ?? 0;
+      const score =
+        effectiveRemaining !== null
+          ? computeSmartAccountScore(effectiveRemaining, urgency, activeCount)
+          : -activeCount * 25;
+      eligible.push({ profile, snapshot: snap, confidence, effectiveRemaining, activeCount, score });
     }
 
     if (eligible.length === 0) return null;
@@ -244,9 +281,10 @@ export class CodexPoolManager {
     const stale = eligible.filter((c) => c.confidence === 'low' && c.effectiveRemaining !== null);
     const unknown = eligible.filter((c) => c.confidence === 'none' || c.effectiveRemaining === null);
 
-    // Unknown group: pick least-recently-used so we gather real rollout data for it
+    // Unknown group: pick least-recently-used (tie-break by fewest active tasks)
     if (trusted.length === 0 && stale.length === 0) {
       const sortedUnknown = [...unknown].sort((a, b) => {
+        if (a.activeCount !== b.activeCount) return a.activeCount - b.activeCount;
         const aUsed = a.profile.lastUsedAt ? Date.parse(a.profile.lastUsedAt) : 0;
         const bUsed = b.profile.lastUsedAt ? Date.parse(b.profile.lastUsedAt) : 0;
         if (aUsed !== bUsed) return aUsed - bUsed;
@@ -260,7 +298,18 @@ export class CodexPoolManager {
       };
     }
 
-    const pool = trusted.length > 0 ? trusted : stale;
+    let pool = trusted.length > 0 ? trusted : stale;
+
+    // Optional backup account reservation: keep the highest-remaining idle account as reserve when >= 2 accounts exist and urgency !== 'high'
+    let reserveNote = '';
+    if (poolCfg.reserveBackupAccount && urgency !== 'high' && pool.length >= 2) {
+      const byRemaining = [...pool].sort(
+        (a, b) => (b.effectiveRemaining ?? -1) - (a.effectiveRemaining ?? -1),
+      );
+      const reservedId = byRemaining[0].profile.id;
+      pool = pool.filter((c) => c.profile.id !== reservedId);
+      reserveNote = ` (giữ ${reservedId} dự phòng)`;
+    }
 
     if (poolCfg.strategy === 'round_robin') {
       const idx = this.roundRobinCursor % pool.length;
@@ -269,7 +318,7 @@ export class CodexPoolManager {
       return {
         profile: chosen.profile,
         snapshot: chosen.snapshot,
-        reason: `${formatSelectionReason(chosen.profile, chosen.snapshot, chosen.confidence, now)} [round_robin ${idx + 1}/${pool.length}]`,
+        reason: `${formatSelectionReason(chosen.profile, chosen.snapshot, chosen.confidence, now)} [round_robin ${idx + 1}/${pool.length}]${reserveNote}`,
       };
     }
 
@@ -278,27 +327,26 @@ export class CodexPoolManager {
         const aTime = a.snapshot?.resetsAt ? Date.parse(a.snapshot.resetsAt) : Number.MAX_SAFE_INTEGER;
         const bTime = b.snapshot?.resetsAt ? Date.parse(b.snapshot.resetsAt) : Number.MAX_SAFE_INTEGER;
         if (aTime !== bTime) return aTime - bTime;
-        return (b.effectiveRemaining ?? -1) - (a.effectiveRemaining ?? -1);
+        return b.score - a.score;
       });
       const chosen = sorted[0];
       return {
         profile: chosen.profile,
         snapshot: chosen.snapshot,
-        reason: formatSelectionReason(chosen.profile, chosen.snapshot, chosen.confidence, now),
+        reason: `${formatSelectionReason(chosen.profile, chosen.snapshot, chosen.confidence, now)} • điểm=${chosen.score}${reserveNote}`,
       };
     }
 
-    // Default: highest_remaining based on min(primaryRemaining, secondaryRemaining)
+    // Default: smart highest_remaining score = min(5h, weekly) * urgency - activeTasks * 25
     const sorted = [...pool].sort((a, b) => {
-      const diff = (b.effectiveRemaining ?? -1) - (a.effectiveRemaining ?? -1);
-      if (diff !== 0) return diff;
+      if (b.score !== a.score) return b.score - a.score;
       return a.profile.id.localeCompare(b.profile.id);
     });
     const chosen = sorted[0];
     return {
       profile: chosen.profile,
       snapshot: chosen.snapshot,
-      reason: formatSelectionReason(chosen.profile, chosen.snapshot, chosen.confidence, now),
+      reason: `${formatSelectionReason(chosen.profile, chosen.snapshot, chosen.confidence, now)} • điểm=${chosen.score} (còn ${Math.round(chosen.effectiveRemaining ?? 0)}% × ${URGENCY_MULTIPLIER[urgency]} − ${chosen.activeCount} task đang chạy)${reserveNote}`,
     };
   }
 }

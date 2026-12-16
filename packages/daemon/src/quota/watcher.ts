@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { AgentProfile, QuotaSnapshot } from '@agenthub/shared';
 import { AgentHubDatabase, WatcherOffsetRecord } from '../db/database.js';
@@ -41,7 +42,10 @@ export class QuotaRealtimeWatcher {
         });
       } else if (p.provider === 'claude') {
         const dir =
-          claudeLogDir ?? path.join(process.env.HOME || process.env.USERPROFILE || '', '.claude');
+          claudeLogDir ??
+          p.env?.CLAUDE_CONFIG_DIR?.trim() ??
+          process.env.CLAUDE_CONFIG_DIR?.trim() ??
+          path.join(os.homedir(), '.claude');
         if (dir) {
           this.targets.push({
             agentId: p.id,

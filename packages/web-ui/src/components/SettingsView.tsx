@@ -1,7 +1,28 @@
-import React, { useState } from 'react';
-import { FlaskConical, Plus, RotateCcw, Save } from 'lucide-react';
-import { AgentProfile, AgentProvider, HubSettings, QuotaSnapshot } from '@agenthub/shared';
+import React, { useEffect, useState } from 'react';
+import { Activity, FlaskConical, Plus, RotateCcw, Save, ShieldCheck } from 'lucide-react';
+import {
+  AgentProfile,
+  AgentProvider,
+  AuditLogEntry,
+  HubSettings,
+  QuotaSnapshot,
+} from '@agenthub/shared';
 import { apiRequest } from '../api/client';
+
+interface DiagnosticsInfo {
+  pid: number;
+  port: number;
+  nodeVersion: string;
+  platform: string;
+  arch: string;
+  uptimeSeconds: number;
+  dataDir: string;
+  worktreesDir: string;
+  mcpEndpoint: string;
+  wsSeq: number;
+  wsClients: number;
+  clis: Record<string, { installed: boolean; version: string | null; path: string | null }>;
+}
 
 interface SettingsViewProps {
   settings: HubSettings;
@@ -23,6 +44,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [newProvider, setNewProvider] = useState<AgentProvider>('custom');
   const [newCli, setNewCli] = useState('');
   const [newProbe, setNewProbe] = useState('');
+  const [diagnostics, setDiagnostics] = useState<DiagnosticsInfo | null>(null);
+  const [auditEntries, setAuditEntries] = useState<AuditLogEntry[]>([]);
+
+  useEffect(() => {
+    void apiRequest<DiagnosticsInfo>('/api/diagnostics')
+      .then((d) => setDiagnostics(d))
+      .catch(() => {});
+    void apiRequest<{ entries: AuditLogEntry[] }>('/api/audit-log?limit=50')
+      .then((r) => setAuditEntries(r.entries ?? []))
+      .catch(() => {});
+  }, []);
 
   const handleTestProbe = async (profileId: string) => {
     setTestingId(profileId);
@@ -148,6 +180,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             onChange={(e) => void onUpdateSettings({ quotaCacheTtlSec: Number(e.target.value) })}
             className="w-full rounded-lg bg-hub-bg border border-hub-border px-2.5 py-1.5 text-slate-100"
           />
+        </label>
+        <label className="space-y-1">
+          <span className="text-slate-400">Giữ Worktree đã xong (ngày)</span>
+          <input
+            type="number"
+            min={0}
+            max={90}
+            value={settings.worktreeRetentionDays ?? 7}
+            onChange={(e) => void onUpdateSettings({ worktreeRetentionDays: Number(e.target.value) })}
+            className="w-full rounded-lg bg-hub-bg border border-hub-border px-2.5 py-1.5 text-slate-100"
+          />
+        </label>
+        <label className="flex items-center gap-2 sm:col-span-2 pt-2">
+          <input
+            type="checkbox"
+            checked={Boolean(settings.codexPool.reserveBackupAccount)}
+            onChange={(e) =>
+              void onUpdateSettings({
+                codexPool: {
+                  ...settings.codexPool,
+                  reserveBackupAccount: e.target.checked,
+                },
+              })
+            }
+          />
+          <span className="text-slate-300">Giữ 1 tài khoản Codex dự phòng cho tác vụ khẩn cấp</span>
+        </label>
+        <label className="flex items-center gap-2 sm:col-span-2 pt-2">
+          <input
+            type="checkbox"
+            checked={Boolean(settings.requirePinForRemoteApproval)}
+            onChange={(e) =>
+              void onUpdateSettings({ requirePinForRemoteApproval: e.target.checked })
+            }
+          />
+          <span className="text-slate-300">Bắt buộc nhập Shell PIN mỗi khi duyệt từ xa (iPhone)</span>
         </label>
       </section>
 
@@ -307,6 +375,62 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <Save className="w-3.5 h-3.5" /> Thêm Profile
         </button>
       </form>
+
+      {/* Diagnostics */}
+      {diagnostics && (
+        <section className="rounded-2xl bg-hub-panel border border-hub-border p-4 space-y-2.5 text-xs">
+          <div className="font-semibold text-slate-200 flex items-center gap-1.5">
+            <Activity className="w-4 h-4 text-emerald-400" /> Chẩn đoán Hệ thống
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 font-mono text-[11px] text-slate-300">
+            <div>PID: {diagnostics.pid} • Port: {diagnostics.port}</div>
+            <div>Node: {diagnostics.nodeVersion} ({diagnostics.platform}/{diagnostics.arch})</div>
+            <div>MCP: {diagnostics.mcpEndpoint}</div>
+            <div className="sm:col-span-3 truncate">Data: {diagnostics.dataDir}</div>
+            <div className="sm:col-span-3 truncate">Worktrees: {diagnostics.worktreesDir}</div>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+            {Object.entries(diagnostics.clis).map(([name, info]) => (
+              <div
+                key={name}
+                className="rounded-lg bg-hub-bg border border-hub-border px-2.5 py-1.5 text-[11px]"
+              >
+                <span className="font-semibold text-slate-100">{name}: </span>
+                <span className={info.installed ? 'text-emerald-400' : 'text-amber-300'}>
+                  {info.installed ? info.version : 'Chưa cài đặt'}
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Audit Log */}
+      <section className="rounded-2xl bg-hub-panel border border-hub-border p-4 space-y-2.5 text-xs">
+        <div className="font-semibold text-slate-200 flex items-center gap-1.5">
+          <ShieldCheck className="w-4 h-4 text-blue-400" /> Nhật ký Bảo mật (Audit Log)
+        </div>
+        {auditEntries.length === 0 ? (
+          <p className="text-slate-500">Chưa có sự kiện audit nào.</p>
+        ) : (
+          <div className="max-h-56 overflow-y-auto space-y-1 font-mono text-[11px]">
+            {auditEntries.map((entry) => (
+              <div
+                key={entry.id}
+                className="rounded bg-hub-bg border border-hub-border px-2.5 py-1.5 flex flex-wrap justify-between gap-2"
+              >
+                <span className="text-blue-300">{entry.action}</span>
+                <span className="text-slate-300">
+                  {entry.actor} ({entry.scope})
+                </span>
+                <span className="text-slate-500">
+                  {new Date(entry.createdAt).toLocaleString('vi-VN')}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
     </div>
   );
 };

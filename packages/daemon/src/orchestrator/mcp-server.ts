@@ -158,6 +158,23 @@ export class LocalMcpServer {
       },
     );
 
+    server.registerTool(
+      'apply_task_result',
+      {
+        description:
+          'Tạo yêu cầu phê duyệt (ApprovalRequest) để áp dụng nhánh kết quả của task vào repo (merge, cherry-pick hoặc push-pr). Chỉ người duyệt mới thực thi.',
+        inputSchema: {
+          taskId: z.string().min(1),
+          mode: z.enum(['merge', 'cherry-pick', 'push-pr']).default('merge'),
+          targetBranch: z.string().optional(),
+        },
+      },
+      async ({ taskId, mode, targetBranch }) => {
+        const approval = await this.orchestrator.requestApplyResult(taskId, mode, targetBranch);
+        return textResult(approval);
+      },
+    );
+
     return server;
   }
 

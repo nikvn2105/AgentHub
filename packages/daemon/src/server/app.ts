@@ -1,20 +1,56 @@
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import http from 'node:http';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
-import { AgentProfile, HubSettings, WsEvent } from '@agenthub/shared';
+import {
+  AgentProfile,
+  ApplyResultMode,
+  HubSettings,
+  TaskUrgency,
+  WorktreeBaseStrategy,
+  WsEvent,
+} from '@agenthub/shared';
 import { AgentHubDatabase } from '../db/database.js';
 import { CodexPoolManager } from '../agents/codex-pool.js';
+import { resolveExecutable } from '../agents/executable.js';
 import { AgentProcessRunner, LocalProcessRunner } from '../agents/process-runner.js';
 import { recoverInterruptedTasks } from '../agents/recover-tasks.js';
-import { GitWorktreeManager } from '../git/worktree-manager.js';
+import { GitWorktreeManager, resolveWorktreesBaseDir } from '../git/worktree-manager.js';
 import { HybridQuotaEngine, ProbeCommandExecutor } from '../quota/quota-engine.js';
+import { createDaemonLogger } from '../observability/logger.js';
+import { WebPushService } from '../observability/push-service.js';
 import { CriticEvaluator, LeadOrchestrator } from '../orchestrator/lead-orchestrator.js';
 import { LocalMcpServer } from '../orchestrator/mcp-server.js';
 import { RemoteAuthManager } from '../security/remote-auth.js';
+
+const execFileAsync = promisify(execFile);
+
+async function probeCliVersion(cmd: string): Promise<{ installed: boolean; version: string | null; path: string | null }> {
+  try {
+    const resolved = resolveExecutable(cmd);
+    if (!resolved) {
+      return { installed: false, version: null, path: null };
+    }
+    const { stdout, stderr } = await execFileAsync(resolved, ['--version'], {
+      timeout: 2000,
+      windowsHide: true,
+      shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(resolved),
+    });
+    const line = (stdout || stderr || '').trim().split(/\r?\n/)[0] ?? '';
+    return {
+      installed: true,
+      version: line || 'unknown',
+      path: resolved,
+    };
+  } catch {
+    return { installed: false, version: null, path: null };
+  }
+}
 import {
   createHostAndOriginMiddleware,
   extractClientIp,
@@ -83,18 +119,42 @@ export async function createAgentHubServer(
   }
   const localAdminToken = generateAndWriteLocalToken(localTokenPath);
   const agentToken = crypto.randomBytes(32).toString('hex');
+  const logger = createDaemonLogger(
+    options.dbPath ? path.join(path.dirname(options.dbPath), 'logs', 'daemon-structured.log') : undefined,
+  );
+  const pushService = new WebPushService(db);
   const pool = new CodexPoolManager(db);
-  const worktrees = new GitWorktreeManager();
+  const worktrees = new GitWorktreeManager(db);
+  try {
+    await worktrees.pruneAndGarbageCollect(db.getSettings().worktreeRetentionDays ?? 7);
+  } catch (err) {
+    logger.warn({ err }, 'Worktree startup GC failed');
+  }
   const auth = new RemoteAuthManager(db);
   const runner = options.processRunner ?? new LocalProcessRunner();
 
   const clients = new Set<WebSocket>();
+  const WS_REPLAY_LIMIT = 500;
+  let wsSeq = 0;
+  const wsEventBuffer: Array<{ seq: number; payload: string }> = [];
+
   const broadcast = (event: WsEvent): void => {
-    const payload = JSON.stringify(event);
+    const seq = ++wsSeq;
+    const enriched = { ...event, seq } as WsEvent;
+    const payload = JSON.stringify(enriched);
+    wsEventBuffer.push({ seq, payload });
+    if (wsEventBuffer.length > WS_REPLAY_LIMIT) {
+      wsEventBuffer.splice(0, wsEventBuffer.length - WS_REPLAY_LIMIT);
+    }
     for (const ws of clients) {
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(payload);
       }
+    }
+    if (event.type === 'approval_created') {
+      void pushService.notifyApproval(event.approval).catch((err) => {
+        logger.warn({ err }, 'Web Push notification failed');
+      });
     }
   };
 
@@ -187,6 +247,15 @@ export async function createAgentHubServer(
       res.status(result.status).json({ error: result.error });
       return;
     }
+    db.recordAudit({
+      action: 'device_paired',
+      actor: result.device.name,
+      scope: 'remote',
+      deviceId: result.device.id,
+      targetId: result.device.id,
+      details: { message: `Ghép thiết bị mới: ${result.device.name}`, deviceName: result.device.name },
+    });
+    logger.info({ deviceId: result.device.id, deviceName: result.device.name }, 'Remote device paired');
     res.json({
       token: result.token,
       refreshToken: result.refreshToken,
@@ -369,7 +438,7 @@ export async function createAgentHubServer(
     res.json({ settings: db.getSettings() });
   });
 
-  app.put('/api/settings', (req, res) => {
+  app.put('/api/settings', (req: AuthenticatedRequest, res) => {
     const checked = validateSettingsPatch(req.body);
     if (!checked.ok) {
       res.status(400).json({ error: checked.error });
@@ -387,6 +456,14 @@ export async function createAgentHubServer(
       },
     };
     db.saveSettings(updated);
+    db.recordAudit({
+      action: 'settings_updated',
+      actor: req.auth?.actor ?? 'local-admin',
+      scope: req.auth?.scope ?? 'admin',
+      deviceId: req.auth?.deviceId ?? null,
+      details: { keys: Object.keys(body), message: `Cập nhật settings: ${Object.keys(body).join(', ')}` },
+    });
+    logger.info({ keys: Object.keys(body), actor: req.auth?.actor }, 'Settings updated');
     broadcast({ type: 'settings_updated', settings: updated });
     res.json({ settings: updated });
   });
@@ -397,14 +474,24 @@ export async function createAgentHubServer(
   });
 
   app.post('/api/tasks/dispatch', async (req, res) => {
-    const { title, prompt, repoPath, executorTarget, criticAgentId } = req.body as Record<
-      string,
-      unknown
-    >;
+    const {
+      title,
+      prompt,
+      repoPath,
+      executorTarget,
+      criticAgentId,
+      baseStrategy,
+      allowNonGit,
+      urgency,
+    } = req.body as Record<string, unknown>;
     if (!prompt || typeof prompt !== 'string') {
       res.status(400).json({ error: 'Thiếu nội dung prompt cho task.' });
       return;
     }
+    const parsedBaseStrategy: WorktreeBaseStrategy | undefined =
+      baseStrategy === 'head' || baseStrategy === 'snapshot' ? baseStrategy : undefined;
+    const parsedUrgency: TaskUrgency | undefined =
+      urgency === 'low' || urgency === 'normal' || urgency === 'high' ? urgency : undefined;
     try {
       const result = await orchestrator.dispatchTask({
         title: typeof title === 'string' && title.trim() ? title.trim() : prompt.slice(0, 64),
@@ -412,6 +499,9 @@ export async function createAgentHubServer(
         repoPath: typeof repoPath === 'string' ? repoPath : undefined,
         executorTarget: typeof executorTarget === 'string' ? executorTarget : undefined,
         criticAgentId: typeof criticAgentId === 'string' ? criticAgentId : undefined,
+        baseStrategy: parsedBaseStrategy,
+        allowNonGit: allowNonGit === true,
+        urgency: parsedUrgency,
       });
       res.json(result);
     } catch (err: unknown) {
@@ -452,6 +542,58 @@ export async function createAgentHubServer(
     }
   });
 
+  app.get('/api/tasks/:id/diff/files', async (req, res) => {
+    try {
+      const stat = await orchestrator.readTaskDiffStat(req.params.id);
+      res.json({ taskId: req.params.id, ...stat });
+    } catch (err: unknown) {
+      res.status(404).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/tasks/:id/diff/file', async (req, res) => {
+    const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+    if (!filePath) {
+      res.status(400).json({ error: 'Thiếu tham số query ?path=...' });
+      return;
+    }
+    try {
+      const result = await orchestrator.readTaskFileDiff(req.params.id, filePath);
+      res.json({ taskId: req.params.id, ...result });
+    } catch (err: unknown) {
+      res.status(404).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/tasks/:id/apply', async (req: AuthenticatedRequest, res) => {
+    const modeRaw = req.body?.mode;
+    const mode: ApplyResultMode =
+      modeRaw === 'cherry-pick' || modeRaw === 'push-pr' ? modeRaw : 'merge';
+    const targetBranch =
+      typeof req.body?.targetBranch === 'string' && req.body.targetBranch.trim()
+        ? req.body.targetBranch.trim()
+        : undefined;
+    try {
+      if (req.body?.requireApproval === true || req.auth?.scope === 'agent') {
+        const approval = await orchestrator.requestApplyResult(req.params.id, mode, targetBranch);
+        res.json({ approval });
+        return;
+      }
+      const applied = await orchestrator.applyTaskResult(req.params.id, mode, targetBranch);
+      db.recordAudit({
+        action: 'worktree_apply',
+        actor: req.auth?.actor ?? 'local-admin',
+        scope: req.auth?.scope ?? 'admin',
+        deviceId: req.auth?.deviceId ?? null,
+        targetId: req.params.id,
+        details: { mode, ok: applied.ok, message: applied.message, conflicts: applied.conflicts },
+      });
+      res.json(applied);
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   // Raw PTY / Stdin input — requires separate Shell PIN for remote clients!
   app.post('/api/tasks/:id/input', (req: AuthenticatedRequest, res) => {
     const isAdmin = req.auth?.scope === 'admin';
@@ -471,9 +613,17 @@ export async function createAgentHubServer(
     res.json(result);
   });
 
-  app.post('/api/tasks/:id/kill', async (req, res) => {
+  app.post('/api/tasks/:id/kill', async (req: AuthenticatedRequest, res) => {
     try {
       const result = await orchestrator.killTask(req.params.id);
+      db.recordAudit({
+        action: 'task_killed',
+        actor: req.auth?.actor ?? 'local-admin',
+        scope: req.auth?.scope ?? 'admin',
+        deviceId: req.auth?.deviceId ?? null,
+        targetId: req.params.id,
+        details: { pid: result.pid ?? null, message: `Dừng task ${req.params.id}` },
+      });
       res.json({ ok: true, ...result });
     } catch {
       res.status(500).json({ ok: false, error: 'Không thể xác nhận cây tiến trình đã dừng.' });
@@ -492,8 +642,16 @@ export async function createAgentHubServer(
     }
   });
 
-  app.post('/api/kill-switch', async (_req, res) => {
+  app.post('/api/kill-switch', async (req: AuthenticatedRequest, res) => {
     const result = await orchestrator.triggerKillSwitch();
+    db.recordAudit({
+      action: 'kill_switch',
+      actor: req.auth?.actor ?? 'local-admin',
+      scope: req.auth?.scope ?? 'admin',
+      deviceId: req.auth?.deviceId ?? null,
+      details: { killedCount: result.killedTaskIds.length, killedTaskIds: result.killedTaskIds },
+    });
+    logger.warn({ killedTaskIds: result.killedTaskIds, actor: req.auth?.actor }, 'Global kill switch triggered');
     res.status(result.failedTaskIds.length ? 500 : 200).json({
       ok: result.failedTaskIds.length === 0,
       ...result,
@@ -511,6 +669,17 @@ export async function createAgentHubServer(
       res.status(403).json({ error: 'Chỉ admin hoặc remote mới có quyền phê duyệt.' });
       return;
     }
+    if (req.auth.scope === 'remote' && db.getSettings().requirePinForRemoteApproval) {
+      const shellToken =
+        typeof req.headers['x-shell-token'] === 'string' ? req.headers['x-shell-token'] : undefined;
+      if (!auth.verifyShellAccess(shellToken)) {
+        res.status(403).json({
+          error: 'Yêu cầu xác nhận Shell PIN trước khi duyệt từ xa.',
+          requiresShellPin: true,
+        });
+        return;
+      }
+    }
     const decision = req.body?.decision === 'approved' ? 'approved' : 'rejected';
     try {
       const result = await orchestrator.resolveApproval(req.params.id, decision, {
@@ -518,15 +687,78 @@ export async function createAgentHubServer(
         resolvedScope: req.auth.scope,
         resolvedDeviceId: req.auth.deviceId ?? null,
       });
+      db.recordAudit({
+        action: decision === 'approved' ? 'approval_approved' : 'approval_rejected',
+        actor: req.auth.actor,
+        scope: req.auth.scope,
+        deviceId: req.auth.deviceId ?? null,
+        targetId: req.params.id,
+        details: { decision, title: result.approval.title, kind: result.approval.kind },
+      });
       res.json(result);
     } catch (err: unknown) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
     }
   });
 
-  // Chat with Lead Agent
-  app.get('/api/chat', (_req, res) => {
-    res.json({ messages: db.listChatMessages(200) });
+  // Chat with Lead Agent (paginated newest-first reversed, supports ?before=<id>&limit=<n>)
+  app.get('/api/chat', (req, res) => {
+    const beforeId = typeof req.query.before === 'string' && req.query.before.trim() ? req.query.before.trim() : undefined;
+    const limitRaw = Number(req.query.limit ?? 200);
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(500, Math.trunc(limitRaw)) : 200;
+    res.json({ messages: db.listChatMessages(limit, beforeId) });
+  });
+
+  // Web Push notifications (iOS 16.4+ PWA & desktop browsers)
+  app.get('/api/push/vapid-public-key', (_req, res) => {
+    res.json({ publicKey: pushService.getPublicKey() });
+  });
+
+  app.post('/api/push/subscribe', (req: AuthenticatedRequest, res) => {
+    const endpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint.trim() : '';
+    const p256dh = typeof req.body?.keys?.p256dh === 'string' ? req.body.keys.p256dh.trim() : '';
+    const authKey = typeof req.body?.keys?.auth === 'string' ? req.body.keys.auth.trim() : '';
+    if (!endpoint || !p256dh || !authKey) {
+      res.status(400).json({ error: 'Thiếu thông tin PushSubscription hợp lệ (endpoint, keys.p256dh, keys.auth).' });
+      return;
+    }
+    const saved = pushService.saveSubscription({
+      endpoint,
+      keys: { p256dh, auth: authKey },
+      deviceId: req.auth?.deviceId ?? null,
+    });
+    res.status(201).json({ ok: true, subscription: { endpoint: saved.endpoint, deviceId: saved.deviceId } });
+  });
+
+  // Diagnostics & Unified Audit Log
+  app.get('/api/diagnostics', async (_req, res) => {
+    const addr = server.address();
+    const activePort = addr && typeof addr === 'object' ? addr.port : db.getSettings().remotePort;
+    const [codex, claude, agy] = await Promise.all([
+      probeCliVersion('codex'),
+      probeCliVersion('claude'),
+      probeCliVersion('agy'),
+    ]);
+    res.json({
+      pid: process.pid,
+      port: activePort,
+      nodeVersion: process.version,
+      platform: process.platform,
+      arch: process.arch,
+      uptimeSeconds: Math.round(process.uptime()),
+      dataDir: options.dbPath ? path.dirname(options.dbPath) : 'in-memory',
+      worktreesDir: resolveWorktreesBaseDir(),
+      mcpEndpoint: `http://127.0.0.1:${activePort}/mcp`,
+      wsSeq,
+      wsClients: clients.size,
+      clis: { codex, claude, agy },
+    });
+  });
+
+  app.get('/api/audit-log', (req, res) => {
+    const limitRaw = Number(req.query.limit ?? 100);
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(500, Math.trunc(limitRaw)) : 100;
+    res.json({ entries: db.listAuditLogs(limit) });
   });
 
   app.post('/api/chat', async (req, res) => {
@@ -554,12 +786,20 @@ export async function createAgentHubServer(
     res.json({ devices: auth.listDevices(), hasShellPin: auth.hasShellPin() });
   });
 
-  app.post('/api/remote/devices/:id/revoke', (req, res) => {
+  app.post('/api/remote/devices/:id/revoke', (req: AuthenticatedRequest, res) => {
     const ok = auth.revokeDevice(req.params.id);
     if (!ok) {
       res.status(404).json({ error: 'Không tìm thấy thiết bị.' });
       return;
     }
+    db.recordAudit({
+      action: 'device_revoked',
+      actor: req.auth?.actor ?? 'local-admin',
+      scope: req.auth?.scope ?? 'admin',
+      deviceId: req.auth?.deviceId ?? null,
+      targetId: req.params.id,
+      details: { deviceId: req.params.id, message: `Thu hồi quyền thiết bị ${req.params.id}` },
+    });
     res.json({ ok: true, devices: auth.listDevices() });
   });
 
@@ -686,9 +926,35 @@ export async function createAgentHubServer(
     });
   });
 
-  wss.on('connection', (ws) => {
+  wss.on('connection', (ws, req) => {
     clients.add(ws);
     ws.on('close', () => clients.delete(ws));
+
+    // Replay missed events if client reconnected with ?lastSeq=<n>
+    try {
+      const url = new URL(req.url || '/ws', 'http://127.0.0.1');
+      const lastSeqRaw = Number(url.searchParams.get('lastSeq') ?? 0);
+      if (Number.isFinite(lastSeqRaw) && lastSeqRaw > 0 && lastSeqRaw < wsSeq) {
+        const earliest = wsEventBuffer[0]?.seq ?? wsSeq + 1;
+        if (lastSeqRaw >= earliest - 1) {
+          for (const item of wsEventBuffer) {
+            if (item.seq > lastSeqRaw && ws.readyState === WebSocket.OPEN) {
+              ws.send(item.payload);
+            }
+          }
+        } else if (ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'resync_required',
+              seq: wsSeq,
+              reason: 'Khoảng trống sự kiện quá lớn sau khi mất kết nối, cần đồng bộ lại /api/state.',
+            }),
+          );
+        }
+      }
+    } catch {
+      // ignore malformed URL
+    }
   });
 
   const close = async (): Promise<void> => {

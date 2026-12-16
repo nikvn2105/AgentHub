@@ -32,11 +32,16 @@ export interface AgentProfile {
   lastError?: string | null;
 }
 
+export type TaskUrgency = 'low' | 'normal' | 'high';
+export type WorktreeBaseStrategy = 'head' | 'snapshot';
+export type ApplyResultMode = 'merge' | 'cherry-pick' | 'push-pr';
+
 export interface CodexPoolConfig {
   strategy: PoolStrategy;
   quotaThresholdPct: number;
   autoCooldownOn429: boolean;
   staleSnapshotMinutes?: number;
+  reserveBackupAccount?: boolean;
 }
 
 export interface QuotaWindow {
@@ -137,6 +142,34 @@ export interface TaskProcessInfo {
   promptDirectory?: string;
 }
 
+export interface DiffFileSummary {
+  path: string;
+  additions: number;
+  deletions: number;
+  status: 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked';
+  tooLarge?: boolean;
+  sizeBytes?: number;
+}
+
+export interface StructuredStreamCard {
+  kind: 'thinking' | 'shell' | 'file_edit' | 'usage' | 'error' | 'text';
+  title: string;
+  body: string;
+  timestamp: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  action: string;
+  actor: string;
+  scope: 'admin' | 'remote' | 'agent' | 'system';
+  deviceId: string | null;
+  targetId: string | null;
+  details: Record<string, unknown>;
+  createdAt: string;
+}
+
 export interface TaskRecord {
   id: string;
   title: string;
@@ -144,6 +177,11 @@ export interface TaskRecord {
   repoPath: string;
   worktreePath: string | null;
   branchName: string | null;
+  baseCommit?: string | null;
+  baseStrategy?: WorktreeBaseStrategy;
+  dirtyRepoWarning?: string | null;
+  nonGitIsolated?: boolean;
+  urgency?: TaskUrgency;
   leadAgentId: string;
   executorAgentId: string;
   criticAgentId: string | null;
@@ -164,7 +202,13 @@ export interface TaskRecord {
   completedAt: string | null;
 }
 
-export type ApprovalKind = 'dispatch_task' | 'send_followup' | 'ask_critic' | 'custom';
+export type ApprovalKind =
+  | 'dispatch_task'
+  | 'apply_result'
+  | 'non_git_workspace'
+  | 'send_followup'
+  | 'ask_critic'
+  | 'custom';
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected';
 
 export interface ApprovalRequest {
@@ -218,6 +262,8 @@ export interface HubSettings {
   maxHandoffLoops: number;
   maxConcurrentTasks?: number;
   maxConcurrentPerAccount?: number;
+  worktreeRetentionDays?: number;
+  requirePinForRemoteApproval?: boolean;
   quotaCeilingPct: number;
   quotaCacheTtlSec: number;
   codexPool: CodexPoolConfig;
@@ -239,7 +285,7 @@ export interface PairingSessionInfo {
   qrPayload: string;
 }
 
-export type WsEvent =
+export type WsEvent = (
   | { type: 'quota_updated'; snapshot: QuotaSnapshot }
   | { type: 'quota_delta'; delta: QuotaDelta }
   | { type: 'task_updated'; task: TaskRecord }
@@ -249,4 +295,6 @@ export type WsEvent =
   | { type: 'chat_message'; message: ChatMessage }
   | { type: 'settings_updated'; settings: HubSettings }
   | { type: 'profiles_updated'; profiles: AgentProfile[] }
-  | { type: 'kill_switch'; triggeredAt: string; killedTaskIds: string[]; killedPids?: number[] };
+  | { type: 'kill_switch'; triggeredAt: string; killedTaskIds: string[]; killedPids?: number[] }
+  | { type: 'resync_required'; reason: string }
+) & { seq?: number };

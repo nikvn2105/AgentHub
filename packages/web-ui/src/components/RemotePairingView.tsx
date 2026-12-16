@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
-import { QrCode, Shield, Smartphone, Trash2, KeyRound } from 'lucide-react';
+import { Bell, QrCode, Shield, Smartphone, Trash2, KeyRound } from 'lucide-react';
 import { HubSettings, PairedDevice } from '@agenthub/shared';
-import { apiRequest } from '../api/client';
+import { apiRequest, subscribeToWebPush } from '../api/client';
 
 interface RemotePairingViewProps {
   settings: HubSettings;
@@ -24,6 +24,17 @@ export const RemotePairingView: React.FC<RemotePairingViewProps> = ({
   const [oldPin, setOldPin] = useState('');
   const [pin, setPin] = useState('');
   const [pinMsg, setPinMsg] = useState<string | null>(null);
+  const [pushMsg, setPushMsg] = useState<string | null>(null);
+
+  const handleEnablePush = async () => {
+    setPushMsg(null);
+    try {
+      const msg = await subscribeToWebPush();
+      setPushMsg(msg);
+    } catch (err: unknown) {
+      setPushMsg(err instanceof Error ? err.message : 'Không thể bật Web Push.');
+    }
+  };
 
   const handleGenerateQr = async () => {
     const res = await apiRequest<{ qrSvg: string; pairingUrl: string; expiresAt: string }>(
@@ -180,6 +191,28 @@ export const RemotePairingView: React.FC<RemotePairingViewProps> = ({
           {pinMsg && <p className="text-xs text-emerald-300">{pinMsg}</p>}
         </section>
       </div>
+
+      {/* Web Push Notifications (iOS 16.4+ PWA) */}
+      <section className="rounded-2xl bg-hub-panel border border-hub-border p-4 space-y-2.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-1.5">
+              <Bell className="w-4 h-4 text-blue-400" /> Thông báo Đẩy (Web Push cho iPhone PWA)
+            </h2>
+            <p className="text-slate-400 mt-0.5">
+              Nhận thông báo khi có thẻ duyệt mới (iOS 16.4+ yêu cầu đã bấm &ldquo;Thêm vào MH chính&rdquo;).
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleEnablePush()}
+            className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium"
+          >
+            Bật thông báo đẩy
+          </button>
+        </div>
+        {pushMsg && <p className="text-emerald-300">{pushMsg}</p>}
+      </section>
 
       {/* Paired Devices */}
       <section className="rounded-2xl bg-hub-panel border border-hub-border p-4 space-y-3">
