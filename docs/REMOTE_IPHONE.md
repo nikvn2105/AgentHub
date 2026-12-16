@@ -74,3 +74,16 @@ Nếu bạn muốn tự mở port trực tiếp trên router nhà:
 - **Khóa lũy tiến lưu SQLite**: Nhập sai Shell PIN 5 lần sẽ bị khóa 5 phút (nhân đôi thời gian khóa ở các lần tái phạm tiếp theo) theo cặp `deviceId + clientIp`, **giữ nguyên trạng thái khóa ngay cả khi khởi động lại daemon**.
 - **WebSocket bảo mật**: Kết nối `/ws` dùng ticket đơn lần có hiệu lực 30 giây (cấp qua `POST /api/ws-ticket` và gửi qua `Sec-WebSocket-Protocol`), tuyệt đối không đưa token lên query string.
 - **Phân quyền hạn chế cho iPhone (`remote`)**: iPhone có thể xem trạng thái, chat với Lead, xem log/diff, phê duyệt/từ chối Approval (có ghi audit log theo `deviceId`), và bấm **Kill Switch**, nhưng không thể sửa `settings`, `profiles`, `cliCommand`, tạo mã QR mới hoặc đổi Shell PIN.
+- **Tùy chọn yêu cầu Shell PIN cho mỗi lần duyệt từ xa**: Bật `settings.requirePinForRemoteApproval = true` (trong mục Cài đặt) để yêu cầu thiết bị từ xa xác nhận Shell PIN trước khi duyệt bất kỳ `ApprovalRequest` nào.
+- **Kill Switch an toàn 2 bước / giữ 1 giây**: Nút Kill Switch trên cả Desktop và iPhone yêu cầu bấm xác nhận lần 2 hoặc nhấn giữ 1 giây để tránh bấm nhầm.
+
+---
+
+## Thông báo đẩy (Web Push trên iOS 16.4+) & Chế độ Ngoại tuyến
+
+1. Trên iPhone (iOS 16.4 trở lên), bắt buộc phải bấm **Chia sẻ → Thêm vào Màn hình chính (Add to Home Screen)** trước và mở AgentHub từ icon trên màn hình chính (ứng dụng chạy ở chế độ `standalone` với `apple-touch-icon.png` 180×180).
+2. Vào mục **iPhone QR → Thông báo Đẩy (Web Push)** và bấm **Bật thông báo đẩy** (cần thao tác chạm tay của người dùng để iOS Safari hiển thị hộp thoại xin quyền thông báo).
+3. Khóa VAPID được sinh tự động và lưu cục bộ trong SQLite của daemon (`GET /api/push/vapid-public-key`, `POST /api/push/subscribe` yêu cầu token hợp lệ). Khi có thẻ phê duyệt mới (`approval_created`), daemon gửi thông báo hiển thị trực tiếp tới iPhone.
+4. **Chế độ chỉ-đọc khi mất mạng & WebSocket nối lại thông minh**:
+   - Service Worker (`/sw.js`) chỉ cache các tài nguyên tĩnh giao diện để mở được vỏ ứng dụng khi mất mạng; **tuyệt đối không cache** `/api/*`, `/mcp`, `/ws` hay dữ liệu chứa token.
+   - WebSocket gắn số thứ tự sự kiện (`seq`). Khi mở khóa iPhone (`visibilitychange`) hoặc có mạng lại (`online`), ứng dụng nối lại ngay với `?lastSeq=<n>` để nhận bù sự kiện bị lỡ hoặc tự đồng bộ lại `/api/state` nếu khoảng trống quá lớn.
