@@ -34,6 +34,7 @@ const ALLOWED_SETTINGS_KEYS = new Set([
   'worktreeRetentionDays',
   'requirePinForRemoteApproval',
   'agentAdminMode',
+  'alwaysOnSkills',
   'quotaCeilingPct',
   'quotaCacheTtlSec',
   'codexPool',
@@ -194,6 +195,16 @@ export function validateSettingsPatch(
       return { ok: false, error: 'agentAdminMode phải là boolean.' };
     }
     patch.agentAdminMode = rawBody.agentAdminMode;
+  }
+
+  if ('alwaysOnSkills' in rawBody) {
+    if (
+      !Array.isArray(rawBody.alwaysOnSkills) ||
+      !rawBody.alwaysOnSkills.every((s) => typeof s === 'string' && s.trim().length > 0 && s.length <= 80)
+    ) {
+      return { ok: false, error: 'alwaysOnSkills phải là mảng chuỗi hợp lệ.' };
+    }
+    patch.alwaysOnSkills = rawBody.alwaysOnSkills.map((s) => s.trim());
   }
 
   if ('quotaCeilingPct' in rawBody) {

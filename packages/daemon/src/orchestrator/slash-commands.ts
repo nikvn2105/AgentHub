@@ -6,7 +6,12 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { ApplyResultMode, AutonomyMode, HubSettings } from '@agenthub/shared';
 import type { AgentHubDatabase } from '../db/database.js';
-import { syncSharedSkills } from '../agents/skills-sync.js';
+import {
+  DEFAULT_ALWAYS_ON_SKILLS,
+  findSharedSkill,
+  listSharedSkillCatalog,
+  syncSharedSkills,
+} from '../agents/skills-sync.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -62,7 +67,7 @@ export const SLASH_HELP_TEXT = [
   '- `/stop [taskId]` (`/kill`) — Dừng ngay tác vụ đang chạy gần nhất (hoặc theo ID)',
   '- `/diff [taskId]` — Xem danh sách file thay đổi (`--stat`) của tác vụ',
   '- `/apply [merge|cherry-pick|push-pr] [taskId]` — Tạo thẻ duyệt áp dụng kết quả',
-  '- `/skills` — Đồng bộ lại toàn bộ skills từ `~/.agents/skills`',
+  '- `/skills [list|pin <tên[:mức]>|unpin <tên>]` — Đồng bộ skills & ghim skill mặc định (mặc định: `ponytail:full`)',
   '- `/pc` — Xem nhanh CPU, RAM và dung lượng trống các ổ đĩa PC',
 ].join('\n');
 
@@ -198,6 +203,66 @@ export async function handleSlashCommand(
   }
 
   if (cmd === 'skills' || cmd === 'reload-skills') {
+    const parts = rest.split(/\s+/).filter(Boolean);
+    const sub = (parts[0] ?? '').toLowerCase();
+    const currentPinned = settings.alwaysOnSkills ?? DEFAULT_ALWAYS_ON_SKILLS;
+
+    if (sub === 'list') {
+      const catalog = listSharedSkillCatalog(true);
+      const lines = [
+        `**Skill luôn bật mặc định**: ${currentPinned.length > 0 ? currentPinned.map((s) => `\`${s}\``).join(', ') : '(không có)'}`,
+        `**Toàn bộ ${catalog.length} skills đã cài**:`,
+        ...catalog.map((s) => `- \`${s.name}\`: ${s.description.slice(0, 120)}`),
+      ];
+      return { handled: true, reply: lines.join('\n') };
+    }
+
+    if (sub === 'pin' || sub === 'default') {
+      const spec = parts.slice(1).join(':').trim();
+      if (!spec) {
+        return {
+          handled: true,
+          reply: 'Cách dùng: `/skills pin <tên-skill[:mức]>` (VD: `/skills pin ponytail:full`, `/skills pin react-best-practices`).',
+        };
+      }
+      const resolved = findSharedSkill(spec);
+      if (!resolved) {
+        return {
+          handled: true,
+          reply: `Không tìm thấy skill \`${spec}\` trong thư mục skills dùng chung. Gõ \`/skills list\` để xem tên đúng.`,
+        };
+      }
+      const canonical = resolved.level ? `${resolved.meta.name}:${resolved.level}` : resolved.meta.name;
+      const nextPinned = [
+        ...currentPinned.filter((s) => s.split(':')[0].toLowerCase() !== resolved.meta.name.toLowerCase()),
+        canonical,
+      ];
+      const updated: HubSettings = { ...settings, alwaysOnSkills: nextPinned };
+      db.saveSettings(updated);
+      db.setKv(`lead_session_id:${updated.leadAgentId}`, null);
+      broadcast({ type: 'settings_updated', settings: updated });
+      return {
+        handled: true,
+        reply: `Đã ghim skill mặc định **\`${canonical}\`** cho toàn bộ agent (Lead, Executor, Critic) và làm mới phiên Lead.\nDanh sách luôn bật hiện tại: ${nextPinned.map((s) => `\`${s}\``).join(', ')}.`,
+      };
+    }
+
+    if (sub === 'unpin' || sub === 'remove') {
+      const target = (parts[1] ?? '').trim().toLowerCase();
+      if (!target) {
+        return { handled: true, reply: 'Cách dùng: `/skills unpin <tên-skill>` (VD: `/skills unpin ponytail`).' };
+      }
+      const nextPinned = currentPinned.filter((s) => s.split(':')[0].toLowerCase() !== target);
+      const updated: HubSettings = { ...settings, alwaysOnSkills: nextPinned };
+      db.saveSettings(updated);
+      db.setKv(`lead_session_id:${updated.leadAgentId}`, null);
+      broadcast({ type: 'settings_updated', settings: updated });
+      return {
+        handled: true,
+        reply: `Đã gỡ \`${target}\` khỏi danh sách skill luôn bật.\nCòn lại: ${nextPinned.length > 0 ? nextPinned.map((s) => `\`${s}\``).join(', ') : '(trống)'}.`,
+      };
+    }
+
     const result = syncSharedSkills(db.listProfiles());
     db.recordAudit({
       action: 'skills_reloaded',
@@ -214,7 +279,10 @@ export async function handleSlashCommand(
     });
     return {
       handled: true,
-      reply: `Đã đồng bộ **${result.skills.length} skills** tới **${result.targetsSynced} profile** (+${result.linked} mới, -${result.pruned} cũ).\nThư mục nguồn: \`${result.sourceDir}\``,
+      reply:
+        `Đã đồng bộ **${result.skills.length} skills** tới **${result.targetsSynced} profile** (+${result.linked} mới, -${result.pruned} cũ).\n` +
+        `- **Skill luôn bật mặc định**: ${currentPinned.length > 0 ? currentPinned.map((s) => `\`${s}\``).join(', ') : '(không có)'}\n` +
+        `- Dùng \`/skills list\`, \`/skills pin <tên[:mức]>\`, \`/skills unpin <tên>\` để quản lý.`,
     };
   }
 

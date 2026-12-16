@@ -98,6 +98,7 @@ export function createDefaultSettings(): HubSettings {
     worktreeRetentionDays: 7,
     requirePinForRemoteApproval: false,
     agentAdminMode: false,
+    alwaysOnSkills: ['ponytail:full'],
     quotaCeilingPct: 95,
     quotaCacheTtlSec: 45,
     codexPool: {

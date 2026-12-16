@@ -12,6 +12,11 @@ import {
   TaskRecord,
 } from '@agenthub/shared';
 import { buildTaskInvocation, ensureProfileHome } from '../agents/adapters.js';
+import {
+  buildSkillsPromptSection,
+  DEFAULT_ALWAYS_ON_SKILLS,
+  extractExplicitSkills,
+} from '../agents/skills-sync.js';
 import { AgentProcessRunner } from '../agents/process-runner.js';
 
 export const LEAD_SYSTEM_PROMPT_VI = [
@@ -149,6 +154,7 @@ export function buildCriticPrompt(
   diffText: string,
   recentLogs: TaskLogEntry[],
   retryReason?: string,
+  alwaysOnSkills: string[] = DEFAULT_ALWAYS_ON_SKILLS,
 ): string {
   const cappedDiff =
     diffText.length > 24_000 ? `${diffText.slice(0, 24_000)}\n... [diff đã cắt bớt]` : diffText;
@@ -158,9 +164,11 @@ export function buildCriticPrompt(
     .map((l) => `[${l.stream}] ${l.text}`)
     .join('\n')
     .slice(0, 8_000);
+  const skillsSection = buildSkillsPromptSection(alwaysOnSkills, [], false);
 
   return [
     'Bạn là Critic Agent kiểm duyệt code cho AgentHub.',
+    skillsSection,
     'Hãy đánh giá thay đổi dưới đây theo rubric: (1) đúng mục tiêu task gốc, (2) không lỗi logic/biên, (3) không lỗ hổng bảo mật, (4) không lỗi build/test trong log.',
     'CHỈ trả về duy nhất một đối tượng JSON đúng schema:',
     '{"verdict":"approve"|"request_changes"|"comment","summary":"...","issues":[{"file":"...","line":1,"severity":"low"|"medium"|"high"|"critical","message":"..."}]}',
@@ -187,8 +195,9 @@ export async function runCriticViaCli(params: {
   runner: AgentProcessRunner;
   cwd: string;
   agentToken?: string;
+  alwaysOnSkills?: string[];
 }): Promise<CriticReview> {
-  const { criticProfile, task, diffText, recentLogs, runner, cwd, agentToken } = params;
+  const { criticProfile, task, diffText, recentLogs, runner, cwd, agentToken, alwaysOnSkills } = params;
   let lastError = '';
 
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -197,6 +206,7 @@ export async function runCriticViaCli(params: {
       diffText,
       recentLogs,
       attempt === 1 ? lastError : undefined,
+      alwaysOnSkills,
     );
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agenthub-critic-'));
     try {
@@ -270,6 +280,7 @@ export async function runLeadChatViaCli(params: {
   cwd: string;
   runner: AgentProcessRunner;
   adminMode?: boolean;
+  alwaysOnSkills?: string[];
   runId?: string;
   onSpawn?: (info: TaskProcessInfo) => void;
   onStdoutLine?: (line: string) => void;
@@ -286,6 +297,7 @@ export async function runLeadChatViaCli(params: {
     cwd,
     runner,
     adminMode = false,
+    alwaysOnSkills = DEFAULT_ALWAYS_ON_SKILLS,
     runId: customRunId,
     onSpawn,
     onStdoutLine,
@@ -299,7 +311,16 @@ export async function runLeadChatViaCli(params: {
     ensureProfileHome(leadProfile);
     const extraArgs: string[] = [];
 
-    const activeSystemPrompt = adminMode ? LEAD_ADMIN_SYSTEM_PROMPT_VI : LEAD_SYSTEM_PROMPT_VI;
+    const explicitSkills = extractExplicitSkills(userMessage);
+    const fullSkillsBlock = buildSkillsPromptSection(alwaysOnSkills, explicitSkills, true);
+    const explicitOnlyBlock =
+      explicitSkills.length > 0 ? buildSkillsPromptSection([], explicitSkills, false) : '';
+    const activeSystemPrompt = [
+      adminMode ? LEAD_ADMIN_SYSTEM_PROMPT_VI : LEAD_SYSTEM_PROMPT_VI,
+      fullSkillsBlock,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
 
     if (leadProfile.provider === 'claude') {
       // Token is passed via AGENTHUB_AGENT_TOKEN env var; config file uses env expansion and lives in private temp dir
@@ -351,8 +372,12 @@ export async function runLeadChatViaCli(params: {
     }
 
     const effectivePrompt =
-      leadProfile.provider === 'codex' && !sessionId
-        ? `${activeSystemPrompt}\n\nNgười dùng: ${userMessage}`
+      leadProfile.provider === 'codex'
+        ? !sessionId
+          ? `${activeSystemPrompt}\n\nNgười dùng: ${userMessage}`
+          : explicitOnlyBlock
+            ? `${explicitOnlyBlock}\n\nNgười dùng: ${userMessage}`
+            : userMessage
         : userMessage;
 
     // Strip any profile-level `-s`/`--sandbox` for Codex Lead so it never overrides our explicit sandbox/admin flags

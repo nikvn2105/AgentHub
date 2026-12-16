@@ -1,5 +1,13 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createAgentHubServer, AgentHubServerContext } from '../src/server/app.js';
+import {
+  buildSkillsPromptSection,
+  extractExplicitSkills,
+  listSharedSkillCatalog,
+} from '../src/agents/skills-sync.js';
 
 describe('Chat Slash Commands', () => {
   let ctx: AgentHubServerContext | undefined;
@@ -70,5 +78,49 @@ describe('Chat Slash Commands', () => {
     const off = await ctx.orchestrator.handleLeadChat('/admin off');
     expect(off.leadMsg.content).toContain('TẮT');
     expect(ctx.db.getSettings().agentAdminMode).toBe(false);
+  });
+
+  it('embeds always-on skills (ponytail:full) + explicit skill bodies + compact catalog and supports /skills pin/unpin', async () => {
+    const tmpSkills = fs.mkdtempSync(path.join(os.tmpdir(), 'agenthub-skills-'));
+    const prevEnv = process.env.AGENTHUB_SHARED_SKILLS_DIR;
+    process.env.AGENTHUB_SHARED_SKILLS_DIR = tmpSkills;
+    try {
+      fs.mkdirSync(path.join(tmpSkills, 'ponytail'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpSkills, 'ponytail', 'SKILL.md'),
+        '---\nname: ponytail\ndescription: Smallest change mode.\n---\n# Ponytail Rules\nKeep diffs minimal.',
+        'utf8',
+      );
+      fs.mkdirSync(path.join(tmpSkills, 'agent-desktop'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpSkills, 'agent-desktop', 'SKILL.md'),
+        '---\nname: agent-desktop\ndescription: Operate Windows desktop UI.\n---\n# Desktop Rules\nInspect UI tree.',
+        'utf8',
+      );
+
+      listSharedSkillCatalog(true);
+      const section = buildSkillsPromptSection(['ponytail:full'], []);
+      expect(section).toContain('SKILL ĐANG BẬT: ponytail — BẮT BUỘC ÁP DỤNG MỨC: FULL');
+      expect(section).toContain('Keep diffs minimal.');
+      expect(section).toContain('agent-desktop');
+
+      expect(extractExplicitSkills('/agent-desktop mở chrome')).toEqual(['agent-desktop']);
+
+      ctx = await createAgentHubServer({ dbPath: null, startWatcher: false });
+      expect(ctx.db.getSettings().alwaysOnSkills).toEqual(['ponytail:full']);
+
+      const pinned = await ctx.orchestrator.handleLeadChat('/skills pin agent-desktop');
+      expect(pinned.leadMsg.content).toContain('agent-desktop');
+      expect(ctx.db.getSettings().alwaysOnSkills).toContain('agent-desktop');
+
+      const unpinned = await ctx.orchestrator.handleLeadChat('/skills unpin agent-desktop');
+      expect(unpinned.leadMsg.content).toContain('Đã gỡ');
+      expect(ctx.db.getSettings().alwaysOnSkills).toEqual(['ponytail:full']);
+    } finally {
+      if (prevEnv === undefined) delete process.env.AGENTHUB_SHARED_SKILLS_DIR;
+      else process.env.AGENTHUB_SHARED_SKILLS_DIR = prevEnv;
+      listSharedSkillCatalog(true);
+      fs.rmSync(tmpSkills, { recursive: true, force: true });
+    }
   });
 });

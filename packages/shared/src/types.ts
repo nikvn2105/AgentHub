@@ -265,6 +265,7 @@ export interface HubSettings {
   worktreeRetentionDays?: number;
   requirePinForRemoteApproval?: boolean;
   agentAdminMode?: boolean;
+  alwaysOnSkills?: string[];
   quotaCeilingPct: number;
   quotaCacheTtlSec: number;
   codexPool: CodexPoolConfig;
