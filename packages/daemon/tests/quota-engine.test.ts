@@ -124,7 +124,7 @@ describe('Quota Engine, Real Fixtures, 429 Detection & Probe Migration', () => {
     // Negative: normal prose / code / test output containing "rate limiter", "429", "100%"
     const falsePositives = [
       'Implementing rate limiter middleware in Express',
-      'PASS tests/rate-limit.test.ts — 429 tests passed (100% coverage)',
+      'PASS tests/rate-limit.test.ts â€” 429 tests passed (100% coverage)',
       'Error: quota exceeded in mock test case',
       '{"type":"item.completed","text":"Fixed HTTP 429 rate_limit retry bug"}',
     ];
@@ -155,10 +155,15 @@ describe('Quota Engine, Real Fixtures, 429 Detection & Probe Migration', () => {
 
   it('Layer 1/3 uses rollout watcher without running invalid CLI probes and computes delta accurately', async () => {
     let probeCalls = 0;
-    const engine = new HybridQuotaEngine(db, pool, async () => {
-      probeCalls += 1;
-      return { stdout: '', stderr: 'should not be called', exitCode: 2 };
-    });
+    const engine = new HybridQuotaEngine(
+      db,
+      pool,
+      async () => {
+        probeCalls += 1;
+        return { stdout: '', stderr: 'should not be called', exitCode: 2 };
+      },
+      async () => null, // app-server unavailable -> rollout watcher stays the source
+    );
 
     const codexHome = path.join(tmpDir, 'codex-1');
     const sessionsDir = path.join(codexHome, 'sessions', '2026');
@@ -200,6 +205,76 @@ describe('Quota Engine, Real Fixtures, 429 Detection & Probe Migration', () => {
     // Direct computeQuotaDelta with unknown before -> deltaUsedPct is null
     const unknownDelta = computeQuotaDelta('task-u', initial, after);
     expect(unknownDelta.deltaUsedPct).toBeNull();
+  });
+
+  it('parses codex app-server account/rateLimits/read (camelCase) windows', () => {
+    // Shape captured from codex-cli 0.177.4 app-server.
+    const line = JSON.stringify({
+      timestamp: '2026-12-16T05:00:00.000Z',
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        rate_limits: {
+          primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: 1797412102 },
+          secondary: { usedPercent: 14, windowDurationMins: 10080, resetsAt: 1797660901 },
+          rateLimitReachedType: null,
+        },
+      },
+    });
+    const snap = parseCodexRolloutLine('codex-1', line, null, 'probe');
+    expect(snap!.status).toBe('ok');
+    expect(snap!.primary).toEqual({
+      label: '5h',
+      usedPct: 0,
+      remainingPct: 100,
+      windowMinutes: 300,
+      resetsAt: new Date(1797412102 * 1000).toISOString(),
+    });
+    expect(snap!.secondaryUsedPct).toBe(14);
+
+    const limited = JSON.parse(line) as Record<string, any>;
+    limited.payload.rate_limits.rateLimitReachedType = 'primary';
+    expect(parseCodexRolloutLine('codex-1', JSON.stringify(limited), null)!.status).toBe(
+      'rate_limited',
+    );
+  });
+
+  it('Layer 1 refreshes Codex via app-server probe (single-flight, cached, emits)', async () => {
+    let calls = 0;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    const engine = new HybridQuotaEngine(
+      db,
+      pool,
+      async () => ({ stdout: '', stderr: 'unused', exitCode: 2 }),
+      async (profile, previous) => {
+        calls += 1;
+        await gate;
+        const line = JSON.stringify({
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            rate_limits: { primary: { usedPercent: 37, windowDurationMins: 300, resetsAt: 1797412102 } },
+          },
+        });
+        return parseCodexRolloutLine(profile.id, line, previous, 'probe');
+      },
+    );
+    const emitted: number[] = [];
+    engine.onQuotaUpdate((s) => emitted.push(s.primaryUsedPct ?? -1));
+
+    const a = engine.preCheck('codex-2', { forceRefresh: true, awaitLive: true });
+    const b = engine.preCheck('codex-2', { forceRefresh: true, awaitLive: true });
+    release();
+    const [snapA, snapB] = await Promise.all([a, b]);
+    expect(calls).toBe(1);
+    expect(snapA.primaryUsedPct).toBe(37);
+    expect(snapB.primaryUsedPct).toBe(37);
+    expect(emitted).toEqual([37]);
+
+    // Within TTL a plain preCheck serves the cache instead of spawning again
+    await engine.preCheck('codex-2');
+    expect(calls).toBe(1);
   });
 
   it('migrates legacy profiles with "codex usage", "agy status", "claude /usage" to empty probe command', async () => {

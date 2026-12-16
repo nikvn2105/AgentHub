@@ -17,6 +17,12 @@ import {
   parseProviderProbeOutput,
 } from './parsers.js';
 import { QuotaRealtimeWatcher } from './watcher.js';
+import { probeCodexAppServerRateLimits } from './codex-app-server-probe.js';
+
+export type CodexRateLimitProbe = (
+  profile: AgentProfile,
+  previous: QuotaSnapshot | null,
+) => Promise<QuotaSnapshot | null>;
 
 const execFileAsync = promisify(execFile);
 
@@ -61,11 +67,14 @@ export class HybridQuotaEngine {
   public readonly watcher: QuotaRealtimeWatcher;
   private listeners = new Set<(snapshot: QuotaSnapshot) => void>();
   private deltaListeners = new Set<(delta: QuotaDelta) => void>();
+  private codexInFlight = new Map<string, Promise<QuotaSnapshot | null>>();
+  private codexPollTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly db: AgentHubDatabase,
     private readonly pool: CodexPoolManager,
     private readonly executor: ProbeCommandExecutor = defaultProbeExecutor,
+    private readonly codexProbe: CodexRateLimitProbe = probeCodexAppServerRateLimits,
   ) {
     this.watcher = new QuotaRealtimeWatcher((snapshot) => {
       this.handleRealtimeSnapshot(snapshot);
@@ -107,10 +116,55 @@ export class HybridQuotaEngine {
   startWatcher(claudeLogDir?: string, pollIntervalMs = 2000): void {
     this.watcher.configureProfiles(this.db.listProfiles(), claudeLogDir);
     this.watcher.start(pollIntervalMs);
+    // Rollout files only update while a task runs; poll app-server so idle slots stay live too.
+    this.stopCodexPoll();
+    const everyMs = Math.max(30, this.db.getSettings().quotaCacheTtlSec) * 1000;
+    void this.refreshAllCodex();
+    this.codexPollTimer = setInterval(() => void this.refreshAllCodex(), everyMs);
+    this.codexPollTimer.unref?.();
   }
 
   stopWatcher(): void {
     this.watcher.stop();
+    this.stopCodexPoll();
+  }
+
+  private stopCodexPoll(): void {
+    if (this.codexPollTimer) {
+      clearInterval(this.codexPollTimer);
+      this.codexPollTimer = null;
+    }
+  }
+
+  /** Sequential on purpose: one short-lived `codex app-server` process at a time. */
+  async refreshAllCodex(): Promise<void> {
+    const profiles = this.db
+      .listProfiles()
+      .filter((p) => p.enabled && p.provider === 'codex' && !(p.quotaProbeCommand ?? '').trim());
+    for (const p of profiles) {
+      await this.refreshCodexRateLimits(p);
+    }
+  }
+
+  /** Single-flight per agent; emits (and caches) the live snapshot when the probe succeeds. */
+  private refreshCodexRateLimits(profile: AgentProfile): Promise<QuotaSnapshot | null> {
+    const running = this.codexInFlight.get(profile.id);
+    if (running) return running;
+    const previous = this.cache.get(profile.id)?.snapshot ?? this.db.getLatestQuotaSnapshot(profile.id);
+    const job = this.codexProbe(profile, previous ?? null)
+      .catch(() => null)
+      .then((snap) => {
+        if (!snap) return null;
+        try {
+          this.handleRealtimeSnapshot(snap);
+        } catch {
+          return null; // DB closed (shutdown) while a background probe was in flight
+        }
+        return snap;
+      })
+      .finally(() => this.codexInFlight.delete(profile.id));
+    this.codexInFlight.set(profile.id, job);
+    return job;
   }
 
   refreshWatcherTargets(claudeLogDir?: string): void {
@@ -123,7 +177,7 @@ export class HybridQuotaEngine {
    */
   async preCheck(
     agentId: string,
-    options: { forceRefresh?: boolean; source?: QuotaSource } = {},
+    options: { forceRefresh?: boolean; source?: QuotaSource; awaitLive?: boolean } = {},
   ): Promise<QuotaSnapshot> {
     const profile = this.db.getProfile(agentId);
     if (!profile) {
@@ -139,6 +193,14 @@ export class HybridQuotaEngine {
     if (!probeCmd) {
       if (options.forceRefresh) {
         await this.watcher.scanOnce();
+      }
+      if (profile.provider === 'codex') {
+        const cached = this.cache.get(agentId);
+        if (options.forceRefresh || !cached || cached.expiresAtMs <= nowMs) {
+          // Dispatch/post-check must not block on a CLI spawn; only an explicit live read waits.
+          const job = this.refreshCodexRateLimits(profile);
+          if (options.awaitLive) await job;
+        }
       }
       const existing = this.cache.get(agentId)?.snapshot ?? this.db.getLatestQuotaSnapshot(agentId);
       if (existing) {

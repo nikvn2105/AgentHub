@@ -4,12 +4,14 @@ import { spawnExecutable } from '../agents/executable.js';
 import { parseCodexRolloutLine } from './parsers.js';
 
 /**
- * Optional experimental Codex app-server probe (`account/rateLimits/read` over stdio JSON-RPC).
- * Guarded by timeout and single-flight lock; falls back cleanly to null so rollout JSONL remains primary.
+ * Codex app-server probe (`account/rateLimits/read` over stdio JSON-RPC, verified on codex-cli 0.177).
+ * Reads live 5h/7d windows without spending quota. Resolves null on any failure so callers fall back
+ * to the rollout JSONL watcher. `previous` carries token usage forward (this call reports none).
  */
 export async function probeCodexAppServerRateLimits(
   profile: AgentProfile,
-  timeoutMs = 6_000,
+  previous: QuotaSnapshot | null = null,
+  timeoutMs = 20_000,
 ): Promise<QuotaSnapshot | null> {
   if (profile.provider !== 'codex') return null;
 
@@ -29,7 +31,8 @@ export async function probeCodexAppServerRateLimits(
 
     let child: ReturnType<typeof spawnExecutable>;
     try {
-      child = spawnExecutable(profile.cliCommand, ['app-server', '--stdio'], {
+      // stdio is the default transport; there is no --stdio flag.
+      child = spawnExecutable(profile.cliCommand, ['app-server'], {
         env: buildIsolatedEnv(profile),
         stdio: ['pipe', 'pipe', 'ignore'],
         windowsHide: true,
@@ -50,11 +53,15 @@ export async function probeCodexAppServerRateLimits(
       for (const line of lines) {
         if (!line.trim().startsWith('{')) continue;
         try {
-          const msg = JSON.parse(line) as { id?: number; result?: Record<string, unknown> };
+          const msg = JSON.parse(line) as {
+            id?: number;
+            result?: Record<string, unknown>;
+            error?: unknown;
+          };
           if (msg.id === 1 && msg.result) {
-            // Send account/rateLimits/read after initialize succeeds
+            child.stdin?.write(`${JSON.stringify({ method: 'initialized' })}\n`);
             child.stdin?.write(
-              `${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'account/rateLimits/read', params: {} })}\n`,
+              `${JSON.stringify({ id: 2, method: 'account/rateLimits/read', params: null })}\n`,
             );
           } else if (msg.id === 2 && msg.result) {
             const rl = (msg.result.rateLimits ?? msg.result.rate_limits ?? msg.result) as Record<
@@ -66,8 +73,9 @@ export async function probeCodexAppServerRateLimits(
               type: 'event_msg',
               payload: { type: 'token_count', rate_limits: rl },
             });
-            const parsed = parseCodexRolloutLine(profile.id, synthetic, null, 'probe');
-            finish(parsed);
+            finish(parseCodexRolloutLine(profile.id, synthetic, previous, 'probe'));
+          } else if ((msg.id === 1 || msg.id === 2) && msg.error) {
+            finish(null);
           }
         } catch {
           // ignore non-JSON lines
@@ -80,10 +88,9 @@ export async function probeCodexAppServerRateLimits(
 
     child.stdin?.write(
       `${JSON.stringify({
-        jsonrpc: '2.0',
         id: 1,
         method: 'initialize',
-        params: { clientInfo: { name: 'agenthub-probe', version: '1.0.0' } },
+        params: { clientInfo: { name: 'agenthub-probe', version: '1.0.0' }, capabilities: null },
       })}\n`,
     );
   });
