@@ -248,8 +248,9 @@ export const AgentAvatar: React.FC<AgentAvatarProps> = ({
             fill="none"
             stroke={ringStroke}
             strokeWidth="2"
-            strokeOpacity="0.65"
+            strokeOpacity="0.7"
             className="dot-anim-aura"
+            style={{ transformOrigin: '32px 32px' }}
           />
         )}
 
@@ -257,14 +258,14 @@ export const AgentAvatar: React.FC<AgentAvatarProps> = ({
         {palette.accentStyle === 'agy' && (
           <ellipse
             cx="32"
-            cy="33"
+            cy="32"
             rx="28"
             ry="10"
             fill="none"
             stroke={palette.light}
             strokeWidth="1.7"
             strokeOpacity="0.65"
-            transform="rotate(-22 32 33)"
+            transform="rotate(-22 32 32)"
           />
         )}
 
@@ -279,13 +280,13 @@ export const AgentAvatar: React.FC<AgentAvatarProps> = ({
 
         {/* Main tactile Dot companion sphere */}
         <g className={bodyAnimClass} style={{ transformOrigin: '32px 32px' }}>
-          <circle cx="32" cy="33" r="22" fill={`url(#orb-${uid})`} />
+          <circle cx="32" cy="32" r="22" fill={`url(#orb-${uid})`} />
           {/* Soft glass highlight */}
-          <ellipse cx="26" cy="23" rx="11" ry="7" fill={`url(#gloss-${uid})`} />
+          <ellipse cx="26" cy="22" rx="11" ry="7" fill={`url(#gloss-${uid})`} />
           {/* Crisp subtle rim */}
           <circle
             cx="32"
-            cy="33"
+            cy="32"
             r="22"
             fill="none"
             stroke="rgba(255,255,255,0.28)"
