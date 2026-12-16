@@ -32,6 +32,7 @@ export const App: React.FC = () => {
   const [mobileTab, setMobileTab] = useState<MobileTab>('chat');
   const [wsConnected, setWsConnected] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [manualPairCode, setManualPairCode] = useState('');
   const [hasOlderChat, setHasOlderChat] = useState(true);
   const [loadingOlderChat, setLoadingOlderChat] = useState(false);
@@ -168,11 +169,22 @@ export const App: React.FC = () => {
   };
 
   const handleUpdateSettings = async (patch: Partial<HubSettings>) => {
-    const res = await apiRequest<{ settings: HubSettings }>('/api/settings', {
-      method: 'PUT',
-      body: JSON.stringify(patch),
-    });
-    setState((prev) => (prev ? { ...prev, settings: res.settings } : prev));
+    const roleKeys = new Set(['leadAgentId', 'executorTarget', 'criticAgentId', 'autonomyMode']);
+    const patchKeys = Object.keys(patch);
+    const isRoleOnlyPatch = patchKeys.length > 0 && patchKeys.every((k) => roleKeys.has(k));
+    const endpoint = isRoleOnlyPatch ? '/api/session/roles' : '/api/settings';
+    try {
+      setActionError(null);
+      const res = await apiRequest<{ settings: HubSettings }>(endpoint, {
+        method: 'PUT',
+        body: JSON.stringify(patch),
+      });
+      setState((prev) => (prev ? { ...prev, settings: res.settings } : prev));
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Không thể cập nhật cài đặt.';
+      setActionError(msg);
+      window.setTimeout(() => setActionError((cur) => (cur === msg ? null : cur)), 5000);
+    }
   };
 
   const handleRefreshQuota = async () => {
@@ -415,6 +427,20 @@ export const App: React.FC = () => {
           </button>
         </div>
       </header>
+
+      {/* Action Error Toast */}
+      {actionError && (
+        <div className="px-4 py-2 bg-rose-600/20 border-b border-rose-500/40 text-xs text-rose-200 flex items-center justify-between gap-2 shrink-0">
+          <span>{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="text-rose-300 hover:text-white text-[11px] font-semibold"
+          >
+            Đóng
+          </button>
+        </div>
+      )}
 
       {/* Main Content */}
       <div className="flex-1 overflow-hidden">

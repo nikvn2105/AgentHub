@@ -469,6 +469,77 @@ export async function createAgentHubServer(
     res.json({ settings: updated });
   });
 
+  // Safe remote/admin session role & autonomy mode switch (strictly 4 fields only)
+  const SESSION_ROLE_KEYS = new Set(['leadAgentId', 'executorTarget', 'criticAgentId', 'autonomyMode']);
+  const VALID_AUTONOMY_MODES = new Set(['advisory', 'supervised', 'autonomous']);
+  app.put('/api/session/roles', (req: AuthenticatedRequest, res) => {
+    const raw = req.body;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      res.status(400).json({ error: 'Payload không hợp lệ.' });
+      return;
+    }
+    const keys = Object.keys(raw as Record<string, unknown>);
+    if (keys.length === 0) {
+      res.status(400).json({ error: 'Cần truyền ít nhất 1 trường vai trò hoặc chế độ.' });
+      return;
+    }
+    for (const k of keys) {
+      if (!SESSION_ROLE_KEYS.has(k)) {
+        res.status(400).json({ error: `Trường "${k}" chỉ được thay đổi bởi Admin trên PC.` });
+        return;
+      }
+    }
+    const body = raw as Record<string, unknown>;
+    const profileIds = new Set(db.listProfiles().map((p) => p.id));
+    const current = db.getSettings();
+    const patch: Partial<HubSettings> = {};
+
+    if (body.leadAgentId !== undefined) {
+      if (typeof body.leadAgentId !== 'string' || !profileIds.has(body.leadAgentId)) {
+        res.status(400).json({ error: 'Lead Agent không tồn tại.' });
+        return;
+      }
+      patch.leadAgentId = body.leadAgentId;
+    }
+    if (body.executorTarget !== undefined) {
+      if (
+        typeof body.executorTarget !== 'string' ||
+        (body.executorTarget !== 'codex-pool' && !profileIds.has(body.executorTarget))
+      ) {
+        res.status(400).json({ error: 'Executor không tồn tại.' });
+        return;
+      }
+      patch.executorTarget = body.executorTarget;
+    }
+    if (body.criticAgentId !== undefined) {
+      if (typeof body.criticAgentId !== 'string' || !profileIds.has(body.criticAgentId)) {
+        res.status(400).json({ error: 'Critic Agent không tồn tại.' });
+        return;
+      }
+      patch.criticAgentId = body.criticAgentId;
+    }
+    if (body.autonomyMode !== undefined) {
+      if (typeof body.autonomyMode !== 'string' || !VALID_AUTONOMY_MODES.has(body.autonomyMode)) {
+        res.status(400).json({ error: 'Chế độ tự chủ không hợp lệ.' });
+        return;
+      }
+      patch.autonomyMode = body.autonomyMode as HubSettings['autonomyMode'];
+    }
+
+    const updated: HubSettings = { ...current, ...patch };
+    db.saveSettings(updated);
+    db.recordAudit({
+      action: 'session_roles_updated',
+      actor: req.auth?.actor ?? 'local-admin',
+      scope: req.auth?.scope ?? 'admin',
+      deviceId: req.auth?.deviceId ?? null,
+      details: patch,
+    });
+    logger.info({ patch, actor: req.auth?.actor, scope: req.auth?.scope }, 'Session roles updated');
+    broadcast({ type: 'settings_updated', settings: updated });
+    res.json({ settings: updated });
+  });
+
   // Tasks
   app.get('/api/tasks', (_req, res) => {
     res.json({ tasks: db.listTasks(100) });

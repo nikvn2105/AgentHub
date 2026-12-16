@@ -96,6 +96,12 @@ export const ROUTE_POLICIES: ReadonlyArray<RoutePolicy> = [
   // Settings (Admin-only)
   { method: 'GET', pattern: '/api/settings', allowedScopes: ['admin'], description: 'Read hub settings' },
   { method: 'PUT', pattern: '/api/settings', allowedScopes: ['admin'], description: 'Update hub settings' },
+  {
+    method: 'PUT',
+    pattern: '/api/session/roles',
+    allowedScopes: ['admin', 'remote'],
+    description: 'Switch Lead/Executor/Critic agents and autonomy mode from Desktop or paired iPhone',
+  },
 
   // Tasks & Orchestration
   {
