@@ -24,6 +24,7 @@ import {
   Paperclip,
   Image as ImageIcon,
   FileText,
+  ArrowDown,
 } from 'lucide-react';
 import {
   AgentProfile,
@@ -438,18 +439,25 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const lastMsgIdRef = useRef<string | null>(null);
   const stickChatToBottomRef = useRef(true);
+  const [showScrollDown, setShowScrollDown] = useState(false);
 
-  const scrollChatToBottom = () => {
+  const scrollChatToBottom = (smooth = false) => {
     const el = chatScrollRef.current;
     if (!el) return;
-    el.scrollTop = el.scrollHeight;
+    stickChatToBottomRef.current = true;
+    setShowScrollDown(false);
+    if (smooth) {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
   };
 
   // On initial mount (including switching back from another mobile tab), jump immediately to bottom
   useLayoutEffect(() => {
     scrollChatToBottom();
-    const raf = window.requestAnimationFrame(scrollChatToBottom);
-    const timer = window.setTimeout(scrollChatToBottom, 80);
+    const raf = window.requestAnimationFrame(() => scrollChatToBottom());
+    const timer = window.setTimeout(() => scrollChatToBottom(), 80);
     return () => {
       window.cancelAnimationFrame(raf);
       window.clearTimeout(timer);
@@ -462,14 +470,16 @@ export const CenterChat: React.FC<CenterChatProps> = ({
       lastMsgIdRef.current = lastId;
       if (stickChatToBottomRef.current) {
         scrollChatToBottom();
-        window.requestAnimationFrame(scrollChatToBottom);
+        window.requestAnimationFrame(() => scrollChatToBottom());
       }
     }
   }, [messages]);
 
   const handleChatScroll = (e: React.UIEvent<HTMLDivElement>) => {
     const el = e.currentTarget;
-    stickChatToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickChatToBottomRef.current = dist < 80;
+    setShowScrollDown(dist > 140);
   };
 
   const handleCreateProjectSubmit = async (e: React.FormEvent) => {
@@ -1247,6 +1257,17 @@ export const CenterChat: React.FC<CenterChatProps> = ({
 
       {/* Slash Command Palette + Composer */}
       <div className="border-t border-hub-border bg-hub-panel/90 shrink-0 relative">
+        {showScrollDown && (
+          <button
+            type="button"
+            onClick={() => scrollChatToBottom(true)}
+            className="absolute -top-11 right-3 z-20 inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-blue-600/95 hover:bg-blue-500 text-white text-xs font-medium shadow-lg shadow-black/50 border border-blue-400/50 backdrop-blur transition"
+            title="Kéo xuống tin nhắn mới nhất"
+          >
+            <ArrowDown className="w-3.5 h-3.5" />
+            <span>Xuống mới nhất</span>
+          </button>
+        )}
         {slashMatches.length > 0 && (
           <div className="max-h-56 overflow-y-auto border-b border-hub-border bg-hub-card/95 px-2 py-1.5 space-y-1">
             <div className="flex items-center justify-between px-1.5 pb-0.5 text-[10px] text-slate-400">

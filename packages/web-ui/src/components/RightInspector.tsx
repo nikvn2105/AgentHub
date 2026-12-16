@@ -18,6 +18,7 @@ import {
   Clock,
   FilePenLine,
   Brain,
+  ArrowDown,
 } from 'lucide-react';
 import {
   ApplyResultMode,
@@ -735,80 +736,98 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               </div>
             </div>
 
-            {streamMode === 'cards' && structuredCards.length > 0 ? (
-              <div
-                ref={streamScrollRef}
-                onScroll={handleStreamScroll}
-                className="flex-1 overflow-y-auto space-y-2 pr-0.5"
-              >
-                {structuredCards.map((card, idx) => (
-                  <div
-                    key={idx}
-                    className={`rounded-xl border p-2.5 text-[11px] space-y-1 ${
-                      card.kind === 'error'
-                        ? 'bg-rose-500/10 border-rose-500/40 text-rose-200'
-                        : card.kind === 'shell'
-                          ? 'bg-cyan-500/10 border-cyan-500/30 text-cyan-100'
-                          : card.kind === 'file_edit'
-                            ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-100'
-                            : card.kind === 'thinking'
-                              ? 'bg-purple-500/10 border-purple-500/30 text-purple-200'
-                              : 'bg-hub-card border-hub-border text-slate-200'
-                    }`}
-                  >
-                    <div className="font-semibold text-[10px] uppercase tracking-wider opacity-80">
-                      {card.title}
-                    </div>
-                    {card.kind === 'text' ? (
-                      <div className="max-h-60 overflow-y-auto">
-                        <MarkdownMessage content={card.body} collapsible={false} />
+            <div className="relative flex-1 flex flex-col min-h-0">
+              {streamMode === 'cards' && structuredCards.length > 0 ? (
+                <div
+                  ref={streamScrollRef}
+                  onScroll={handleStreamScroll}
+                  className="flex-1 overflow-y-auto space-y-2 pr-0.5"
+                >
+                  {structuredCards.map((card, idx) => (
+                    <div
+                      key={idx}
+                      className={`rounded-xl border p-2.5 text-[11px] space-y-1 ${
+                        card.kind === 'error'
+                          ? 'bg-rose-500/10 border-rose-500/40 text-rose-200'
+                          : card.kind === 'shell'
+                            ? 'bg-cyan-500/10 border-cyan-500/30 text-cyan-100'
+                            : card.kind === 'file_edit'
+                              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-100'
+                              : card.kind === 'thinking'
+                                ? 'bg-purple-500/10 border-purple-500/30 text-purple-200'
+                                : 'bg-hub-card border-hub-border text-slate-200'
+                      }`}
+                    >
+                      <div className="font-semibold text-[10px] uppercase tracking-wider opacity-80">
+                        {card.title}
                       </div>
-                    ) : (
-                      <pre className="whitespace-pre-wrap font-mono text-[11px] max-h-40 overflow-y-auto">
-                        {card.body}
-                      </pre>
-                    )}
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div
-                ref={streamScrollRef}
-                onScroll={handleStreamScroll}
-                className="flex-1 rounded-xl bg-black/70 border border-hub-border p-2.5 font-mono text-[11px] overflow-y-auto space-y-1"
-              >
-                {mergedLogs.map((entry, idx) => (
-                  <div
-                    key={entry.seq ?? idx}
-                    className={
-                      entry.stream === 'stderr'
-                        ? 'text-rose-400'
-                        : entry.stream === 'system'
-                          ? 'text-amber-300'
-                          : entry.stream === 'stdin'
-                            ? 'text-cyan-300'
-                            : 'text-slate-200'
-                    }
-                  >
-                    <span className="text-slate-500 mr-1.5">
-                      [{new Date(entry.timestamp).toLocaleTimeString('vi-VN')}]
-                    </span>
-                    {entry.stream === 'stdin' ? '> ' : ''}
-                    {entry.text}
-                  </div>
-                ))}
-                {hasMoreLogs && (
-                  <button
-                    type="button"
-                    disabled={loadingLogs}
-                    onClick={() => void handleLoadMoreLogs()}
-                    className="mt-2 px-2.5 py-1 rounded bg-hub-card border border-hub-border text-blue-300 hover:bg-blue-500/20 text-[11px]"
-                  >
-                    {loadingLogs ? 'Đang tải...' : 'Tải thêm log'}
-                  </button>
-                )}
-              </div>
-            )}
+                      {card.kind === 'text' ? (
+                        <div className="max-h-60 overflow-y-auto">
+                          <MarkdownMessage content={card.body} collapsible={false} />
+                        </div>
+                      ) : (
+                        <pre className="whitespace-pre-wrap font-mono text-[11px] max-h-40 overflow-y-auto">
+                          {card.body}
+                        </pre>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div
+                  ref={streamScrollRef}
+                  onScroll={handleStreamScroll}
+                  className="flex-1 rounded-xl bg-black/70 border border-hub-border p-2.5 font-mono text-[11px] overflow-y-auto space-y-1"
+                >
+                  {mergedLogs.map((entry, idx) => (
+                    <div
+                      key={entry.seq ?? idx}
+                      className={
+                        entry.stream === 'stderr'
+                          ? 'text-rose-400'
+                          : entry.stream === 'system'
+                            ? 'text-amber-300'
+                            : entry.stream === 'stdin'
+                              ? 'text-cyan-300'
+                              : 'text-slate-200'
+                      }
+                    >
+                      <span className="text-slate-500 mr-1.5">
+                        [{new Date(entry.timestamp).toLocaleTimeString('vi-VN')}]
+                      </span>
+                      {entry.stream === 'stdin' ? '> ' : ''}
+                      {entry.text}
+                    </div>
+                  ))}
+                  {hasMoreLogs && (
+                    <button
+                      type="button"
+                      disabled={loadingLogs}
+                      onClick={() => void handleLoadMoreLogs()}
+                      className="mt-2 px-2.5 py-1 rounded bg-hub-card border border-hub-border text-blue-300 hover:bg-blue-500/20 text-[11px]"
+                    >
+                      {loadingLogs ? 'Đang tải...' : 'Tải thêm log'}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {!stickToBottom && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStickToBottom(true);
+                    const el = streamScrollRef.current;
+                    if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+                  }}
+                  className="absolute bottom-2.5 right-2.5 z-20 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-blue-600/95 hover:bg-blue-500 text-white text-[11px] font-medium shadow-lg shadow-black/50 border border-blue-400/50 transition"
+                  title="Kéo xuống dòng log mới nhất"
+                >
+                  <ArrowDown className="w-3.5 h-3.5" />
+                  <span>Xuống cuối</span>
+                </button>
+              )}
+            </div>
 
             {needsPin && (
               <form
