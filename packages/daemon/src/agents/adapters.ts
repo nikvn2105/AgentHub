@@ -72,6 +72,9 @@ export function buildTaskInvocation(
       args.splice(legacyAuto, 1, ...(sandbox ? [] : ['--sandbox', 'workspace-write']));
     }
     if (!args.includes('--json') && !args.includes('--experimental-json')) args.splice(1, 0, '--json');
+    if (!args.some((arg) => arg.includes('approval_policy='))) {
+      args.push('-c', 'approval_policy="never"');
+    }
     if (args.at(-1) !== '-') args.push('-');
   } else if (profile.provider === 'claude') {
     if (!args.includes('-p') && !args.includes('--print')) args.unshift('-p');

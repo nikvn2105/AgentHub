@@ -104,7 +104,7 @@ describe('Local CLI process lifecycle', () => {
       sha256,
       key: null,
       shim: null,
-      args: ['exec', '--json', '--sandbox', 'workspace-write', '-'],
+      args: ['exec', '--json', '--sandbox', 'workspace-write', '-c', 'approval_policy="never"', '-'],
     }]);
     expect(execution.stderr).toEqual(['Tiếng Việt']);
   });
@@ -144,7 +144,7 @@ describe('Local CLI process lifecycle', () => {
   it('uses documented flags for existing profiles and allows only explicitly configured credentials', () => {
     const [codex, , , , , agy, claude] = createDefaultProfiles();
     const existingCodex = buildTaskInvocation({ ...codex, cliArgs: ['exec', '--full-auto'] }, prompt, cwd);
-    expect(existingCodex.args).toEqual(['exec', '--json', '--sandbox', 'workspace-write', '-']);
+    expect(existingCodex.args).toEqual(['exec', '--json', '--sandbox', 'workspace-write', '-c', 'approval_policy="never"', '-']);
     const existingClaude = buildTaskInvocation({
       ...claude,
       cliArgs: ['--print', '--output-format', 'stream-json'],
