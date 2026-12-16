@@ -65,7 +65,13 @@ export class LocalMcpServer {
           executorTarget,
           criticAgentId,
         });
-        return textResult(res);
+        return textResult({
+          ...res,
+          nextStepHint:
+            res.status === 'dispatched'
+              ? 'Task đã được đưa vào chạy nền và AgentHub tự stream kết quả trực tiếp vào khung chat. Sau khi gọi xong các dispatch_task cần thiết, hãy báo danh sách task đã giao và kết thúc lượt ngay (không gọi lặp get_task_status để chờ).'
+              : undefined,
+        });
       },
     );
 
@@ -85,7 +91,20 @@ export class LocalMcpServer {
             content: [{ type: 'text' as const, text: `Task not found: ${taskId}` }],
           };
         }
-        return textResult(task);
+        const isRunning =
+          task.status === 'running' ||
+          task.status === 'queued' ||
+          task.status === 'fixing' ||
+          task.status === 'reviewing';
+        return textResult(
+          isRunning
+            ? {
+                ...task,
+                nextStepHint:
+                  'Task đang chạy nền và AgentHub tự cập nhật tiến độ + kết quả trực tiếp vào khung chat. Không cần gọi lặp get_task_status để chờ.',
+              }
+            : task,
+        );
       },
     );
 

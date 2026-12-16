@@ -30,6 +30,7 @@ import {
 } from '@agenthub/shared';
 import { apiRequest, setShellToken } from '../api/client';
 import { AgentAvatar } from './AgentAvatar';
+import { MarkdownMessage } from './MarkdownMessage';
 import {
   deriveTaskTelemetry,
   formatContextDisplay,
@@ -714,9 +715,15 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     <div className="font-semibold text-[10px] uppercase tracking-wider opacity-80">
                       {card.title}
                     </div>
-                    <pre className="whitespace-pre-wrap font-mono text-[11px] max-h-40 overflow-y-auto">
-                      {card.body}
-                    </pre>
+                    {card.kind === 'text' ? (
+                      <div className="max-h-60 overflow-y-auto">
+                        <MarkdownMessage content={card.body} collapsible={false} />
+                      </div>
+                    ) : (
+                      <pre className="whitespace-pre-wrap font-mono text-[11px] max-h-40 overflow-y-auto">
+                        {card.body}
+                      </pre>
+                    )}
                   </div>
                 ))}
               </div>

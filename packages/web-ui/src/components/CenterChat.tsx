@@ -34,6 +34,7 @@ import {
 } from '@agenthub/shared';
 import { apiRequest } from '../api/client';
 import { AgentAvatar } from './AgentAvatar';
+import { MarkdownMessage } from './MarkdownMessage';
 import {
   deriveTaskTelemetry,
   formatContextDisplay,
@@ -947,9 +948,13 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                   </div>
                 )}
 
-                <div className="whitespace-pre-wrap text-xs sm:text-sm leading-relaxed">
-                  {msg.content}
-                </div>
+                {isUser ? (
+                  <div className="whitespace-pre-wrap text-xs sm:text-sm leading-relaxed">
+                    {msg.content}
+                  </div>
+                ) : (
+                  <MarkdownMessage content={msg.content} isStreaming={Boolean(tel?.isActive)} />
+                )}
 
                 <div className="flex items-center justify-end">
                   <button

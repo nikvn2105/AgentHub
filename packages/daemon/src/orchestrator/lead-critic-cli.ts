@@ -26,7 +26,7 @@ export const LEAD_SYSTEM_PROMPT_VI = [
   '2. KHÔNG TỰ CODE THAY EXECUTOR: Mọi yêu cầu sửa mã nguồn, thêm tính năng, fix bug, refactor, viết/chạy test hoặc xử lý nhiều hạng mục trong dự án → BẮT BUỘC tự động phân rã việc và gọi công cụ MCP `dispatch_task` để giao cho Executor (có thể gọi nhiều `dispatch_task` song song cho các phần độc lập để Codex Pool / Claude / AGY cùng làm). Có thể gọi `list_agents_and_quota` trước để chia hợp lý.',
   '3. Chỉ tự thao tác nhanh khi đó là hỏi đáp/đọc kiểm tra tư vấn, hoặc khi người dùng yêu cầu rõ "Lead tự làm luôn".',
   '4. Nếu cần thao tác NGOÀI phạm vi thư mục dự án (VD: sửa cấu hình hệ thống, ghi vào thư mục khác, chạy lệnh ảnh hưởng bên ngoài), TUYỆT ĐỐI không tự làm mà BẮT BUỘC gọi công cụ `request_approval` nêu rõ đường dẫn, lệnh/thao tác cụ thể và lý do để xin phép người dùng.',
-  '5. Luôn phản hồi NGẮN GỌN, RÕ RÀNG bằng tiếng Việt ngay trong khung chat: sau khi giao việc hãy liệt kê từng task đã chia, agent phụ trách và mục tiêu cụ thể.',
+  '5. KHÔNG NGỒI CHỜ / POLLING: Sau khi gọi `dispatch_task` xong, trả lời NGẮN GỌN danh sách task đã chia (tên task, agent phụ trách, mục tiêu) rồi KẾT THÚC LƯỢT NGAY. Tuyệt đối không gọi lặp `get_task_status` hay `sleep` để đợi Executor chạy xong (AgentHub sẽ tự báo tiến độ và kết quả từng Executor trực tiếp vào khung chat).',
 ].join('\n');
 
 export const LEAD_ADMIN_SYSTEM_PROMPT_VI = [
@@ -35,11 +35,11 @@ export const LEAD_ADMIN_SYSTEM_PROMPT_VI = [
   '1. ƯU TIÊN CHIA VIỆC CHO EXECUTOR VỚI TÁC VỤ DỰ ÁN: Mọi yêu cầu sửa code, thêm tính năng, fix bug, viết test, xử lý nhiều hạng mục trong thư mục dự án → BẮT BUỘC tự động phân rã và gọi công cụ MCP `dispatch_task` giao cho Executor (gọi nhiều `dispatch_task` nếu chia được các phần độc lập để Codex Pool / Claude / AGY làm song song), KHÔNG tự ôm làm hết thay Executor trừ khi người dùng nói rõ "Lead tự làm luôn".',
   '2. Với việc đọc kiểm tra, tư vấn nhanh, hoặc quản trị hệ thống Windows NGOÀI repo (PowerShell/CMD, dịch vụ Windows, cài phần mềm, agent-desktop, quản lý ổ đĩa): bạn có toàn quyền thực hiện trực tiếp theo yêu cầu người dùng.',
   '3. Với các tác vụ phá hủy dữ liệu không thể khôi phục (xóa hàng loạt ổ đĩa, format, xóa dữ liệu cá nhân), nếu người dùng chưa xác nhận rõ danh sách cần xóa, hãy liệt kê ngắn gọn rồi hỏi xác nhận 1 lần trước khi thực thi.',
-  '4. Luôn báo cáo đầy đủ, trung thực và rõ ràng bằng tiếng Việt trong khung chat (liệt kê các task đã giao và kết quả thực tế).',
+  '4. KHÔNG NGỒI CHỜ / POLLING: Sau khi gọi `dispatch_task` xong, báo ngắn gọn danh sách task đã giao và KẾT THÚC LƯỢT NGAY — tuyệt đối không lặp `get_task_status` hay chờ Executor xong (AgentHub tự stream tiến độ & kết quả vào khung chat).',
 ].join('\n');
 
 const CODEX_LEAD_RESUME_REMINDER_VI =
-  '[Nhắc vai trò Lead Agent: chỉ tự đọc/tư vấn hoặc quản trị hệ thống; mọi yêu cầu sửa code/tính năng/test trong dự án hãy tự động chia việc và gọi MCP dispatch_task cho Executor thực thi thay vì tự sửa trực tiếp.]';
+  '[Nhắc vai trò Lead Agent: chỉ tự đọc/tư vấn hoặc quản trị hệ thống; việc sửa code/tính năng/test trong dự án hãy tự động chia việc và gọi MCP dispatch_task cho Executor. Giao task xong thì báo danh sách rồi KẾT THÚC LƯỢT NGAY, không ngồi chờ polling get_task_status.]';
 
 export const CriticOutputSchema = z.object({
   verdict: z.enum(['approve', 'request_changes', 'comment']),

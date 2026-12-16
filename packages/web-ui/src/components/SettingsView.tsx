@@ -129,7 +129,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       </div>
 
       {/* Guardrails & Quota Engine Settings */}
-      <section className="rounded-2xl bg-hub-panel border border-hub-border p-4 grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
+      <section className="rounded-2xl bg-hub-panel border border-hub-border p-4 grid grid-cols-1 sm:grid-cols-5 gap-3 text-xs">
         <label className="space-y-1">
           <span className="text-slate-400">Ngưỡng Cooldown Pool (%)</span>
           <input
@@ -164,9 +164,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <input
             type="number"
             min={1}
-            max={10}
+            max={5}
             value={settings.maxHandoffLoops}
             onChange={(e) => void onUpdateSettings({ maxHandoffLoops: Number(e.target.value) })}
+            className="w-full rounded-lg bg-hub-bg border border-hub-border px-2.5 py-1.5 text-slate-100"
+          />
+        </label>
+        <label className="space-y-1" title="Số Executor chạy song song tối đa (khuyên 2 cho máy 8 GB RAM)">
+          <span className="text-slate-400">Task song song tối đa</span>
+          <input
+            type="number"
+            min={1}
+            max={10}
+            value={settings.maxConcurrentTasks ?? 2}
+            onChange={(e) => void onUpdateSettings({ maxConcurrentTasks: Number(e.target.value) })}
             className="w-full rounded-lg bg-hub-bg border border-hub-border px-2.5 py-1.5 text-slate-100"
           />
         </label>

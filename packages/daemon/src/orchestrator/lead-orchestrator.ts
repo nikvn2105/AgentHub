@@ -797,7 +797,7 @@ export class LeadOrchestrator {
         }
 
         const releaseSlot = await this.semaphore.acquire(currentProfile.id, {
-          maxGlobal: settings.maxConcurrentTasks ?? 3,
+          maxGlobal: settings.maxConcurrentTasks ?? 2,
           maxPerAccount: settings.maxConcurrentPerAccount ?? 1,
         });
 
