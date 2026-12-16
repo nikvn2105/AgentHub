@@ -20,7 +20,9 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "cross-spawn": "^7.1.2",
     "express": "^4.21.1",
+    "pino": "^10.4.0",
     "qrcode": "^1.5.4",
+    "web-push": "^4.0.0",
     "ws": "^8.18.0",
     "zod": "^4.6.7"
   },
@@ -29,6 +31,7 @@
     "@types/express": "^4.17.21",
     "@types/node": "^22.15.0",
     "@types/qrcode": "^1.5.5",
+    "@types/web-push": "^3.6.4",
     "@types/ws": "^8.5.13",
     "esbuild": "^0.28.2",
     "postject": "^1.0.0-alpha.6",
