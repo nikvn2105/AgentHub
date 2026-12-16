@@ -170,13 +170,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             className="w-full rounded-lg bg-hub-bg border border-hub-border px-2.5 py-1.5 text-slate-100"
           />
         </label>
-        <label className="space-y-1" title="Số Executor chạy song song tối đa (khuyên 2 cho máy 8 GB RAM)">
-          <span className="text-slate-400">Task song song tối đa</span>
+        <label className="space-y-1" title="Số Executor chạy song song tối đa (Lead được tính riêng, không tính vào giới hạn này)">
+          <span className="text-slate-400">Executor song song tối đa</span>
           <input
             type="number"
             min={1}
             max={10}
-            value={settings.maxConcurrentTasks ?? 2}
+            value={settings.maxConcurrentTasks ?? 3}
             onChange={(e) => void onUpdateSettings({ maxConcurrentTasks: Number(e.target.value) })}
             className="w-full rounded-lg bg-hub-bg border border-hub-border px-2.5 py-1.5 text-slate-100"
           />

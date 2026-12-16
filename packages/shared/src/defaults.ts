@@ -93,7 +93,7 @@ export function createDefaultSettings(): HubSettings {
     executorTarget: 'codex-pool',
     autonomyMode: 'supervised',
     maxHandoffLoops: 3,
-    maxConcurrentTasks: 2,
+    maxConcurrentTasks: 3,
     maxConcurrentPerAccount: 1,
     worktreeRetentionDays: 7,
     requirePinForRemoteApproval: false,
