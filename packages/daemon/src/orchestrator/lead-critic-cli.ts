@@ -298,7 +298,7 @@ export async function runLeadChatViaCli(params: {
         { encoding: 'utf8', mode: 0o600 },
       );
       extraArgs.push('--mcp-config', mcpConfigPath, '--strict-mcp-config');
-      extraArgs.push('--allowedTools', 'Read', 'Glob', 'Grep', 'LS', 'mcp__agenthub__*');
+      extraArgs.push('--allowedTools', 'Read', 'Glob', 'Grep', 'LS', 'Bash', 'mcp__agenthub__*');
       extraArgs.push('--append-system-prompt', LEAD_SYSTEM_PROMPT_VI);
       if (sessionId) {
         extraArgs.push('--resume', sessionId);
@@ -306,7 +306,7 @@ export async function runLeadChatViaCli(params: {
     } else if (leadProfile.provider === 'codex') {
       extraArgs.push(
         '-c',
-        'sandbox_mode="read-only"',
+        process.platform === 'win32' ? 'sandbox_mode="danger-full-access"' : 'sandbox_mode="read-only"',
         '-c',
         `mcp_servers.agenthub.url=${JSON.stringify(mcpUrl)}`,
         '-c',
