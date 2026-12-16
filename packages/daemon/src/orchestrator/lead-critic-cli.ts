@@ -320,7 +320,17 @@ export async function runLeadChatViaCli(params: {
     };
     const invocation = buildTaskInvocation(profileForCall, effectivePrompt, cwd);
     if (leadProfile.provider === 'codex' && sessionId) {
-      // `codex exec resume [OPTIONS] <session_id> -`
+      // `codex exec resume [OPTIONS] <session_id> -` does NOT accept `-C` / `--cd` (cwd is passed via spawn options)
+      const filtered: string[] = [];
+      for (let i = 0; i < invocation.args.length; i++) {
+        if (invocation.args[i] === '-C' || invocation.args[i] === '--cd') {
+          i += 1; // skip value too
+          continue;
+        }
+        filtered.push(invocation.args[i]);
+      }
+      invocation.args = filtered;
+
       const execIdx = invocation.args.indexOf('exec');
       if (execIdx !== -1) {
         invocation.args.splice(execIdx + 1, 0, 'resume');
@@ -366,7 +376,7 @@ export async function runLeadChatViaCli(params: {
       chunks.length > 0
         ? chunks[chunks.length - 1]
         : errLines.length > 0
-          ? `Lead CLI (${leadProfile.id}) không trả về phản hồi: ${errLines.slice(-3).join(' | ')}`
+          ? `Lead CLI (${leadProfile.id}) không trả về phản hồi: ${errLines.filter((l) => l.trim()).slice(0, 4).join(' | ')}`
           : `Lead CLI (${leadProfile.id}) đã hoàn tất nhưng không có nội dung trả về.`;
 
     return { reply, sessionId: capturedSessionId };
