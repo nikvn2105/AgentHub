@@ -137,7 +137,8 @@ export class LocalMcpServer {
     server.registerTool(
       'request_approval',
       {
-        description: 'Tạo thẻ ApprovalRequest để hỏi ý kiến người dùng trước khi hành động.',
+        description:
+          'Tạo thẻ ApprovalRequest xin phép người dùng (hiển thị đầy đủ trên cả thẻ duyệt lẫn khung Chat). Bắt buộc gọi khi cần thao tác ngoài phạm vi thư mục dự án, chạy lệnh tác động bên ngoài, hoặc cần người dùng xác nhận.',
         inputSchema: {
           title: z.string().min(1),
           summary: z.string().min(1),

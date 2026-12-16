@@ -13,8 +13,14 @@ import {
 import { buildTaskInvocation, ensureProfileHome } from '../agents/adapters.js';
 import { AgentProcessRunner } from '../agents/process-runner.js';
 
-export const LEAD_SYSTEM_PROMPT_VI =
-  'Bạn là Lead Agent điều phối của AgentHub. Vai trò của bạn: tư vấn kỹ thuật, phân tích và chia nhỏ công việc, và CHỈ giao việc thực thi code thông qua các công cụ MCP của AgentHub (list_agents_and_quota, dispatch_task, get_task_status, read_task_diff, send_followup, ask_critic, request_approval). Không tự sửa file trực tiếp ngoài phạm vi tư vấn. Trả lời ngắn gọn, rõ ràng bằng tiếng Việt.';
+export const LEAD_SYSTEM_PROMPT_VI = [
+  'Bạn là Lead Agent điều phối của AgentHub.',
+  'Quy tắc phạm vi bắt buộc:',
+  '1. Được phép ĐỌC toàn bộ thông tin, tệp, cấu hình, log trên máy để chẩn đoán và tư vấn.',
+  '2. CHỈ ĐƯỢC phép giao việc thao tác (tạo/sửa/xóa tệp, chạy lệnh thay đổi) trong phạm vi thư mục dự án đang chọn thông qua công cụ MCP của AgentHub (list_agents_and_quota, dispatch_task, get_task_status, read_task_diff, send_followup, ask_critic, apply_task_result, request_approval).',
+  '3. Nếu cần thao tác NGOÀI phạm vi thư mục dự án (VD: sửa cấu hình hệ thống, ghi vào thư mục khác, chạy lệnh ảnh hưởng bên ngoài), TUYỆT ĐỐI không tự làm mà BẮT BUỘC gọi công cụ `request_approval` nêu rõ đường dẫn, lệnh/thao tác cụ thể và lý do để xin phép người dùng.',
+  '4. Luôn trả lời ĐẦY ĐỦ toàn bộ thông tin kiểm tra được, kết quả, lỗi và lời xin phép (nếu có) bằng tiếng Việt rõ ràng để hiển thị trọn vẹn trong khung chat.',
+].join('\n');
 
 export const CriticOutputSchema = z.object({
   verdict: z.enum(['approve', 'request_changes', 'comment']),
@@ -292,6 +298,7 @@ export async function runLeadChatViaCli(params: {
         { encoding: 'utf8', mode: 0o600 },
       );
       extraArgs.push('--mcp-config', mcpConfigPath, '--strict-mcp-config');
+      extraArgs.push('--allowedTools', 'Read', 'Glob', 'Grep', 'LS', 'mcp__agenthub__*');
       extraArgs.push('--append-system-prompt', LEAD_SYSTEM_PROMPT_VI);
       if (sessionId) {
         extraArgs.push('--resume', sessionId);
@@ -376,9 +383,17 @@ export async function runLeadChatViaCli(params: {
       });
     });
 
+    const uniqueChunks: string[] = [];
+    for (const c of chunks) {
+      const trimmed = c.trim();
+      if (!trimmed) continue;
+      if (uniqueChunks[uniqueChunks.length - 1] !== trimmed) {
+        uniqueChunks.push(trimmed);
+      }
+    }
     const reply =
-      chunks.length > 0
-        ? chunks[chunks.length - 1]
+      uniqueChunks.length > 0
+        ? uniqueChunks.join('\n\n')
         : errLines.length > 0
           ? `Lead CLI (${leadProfile.id}) không trả về phản hồi: ${errLines.filter((l) => l.trim()).slice(0, 4).join(' | ')}`
           : `Lead CLI (${leadProfile.id}) đã hoàn tất nhưng không có nội dung trả về.`;
