@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Terminal,
   GitCompare,
@@ -248,13 +248,16 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   );
 
   // Auto-scroll task stream/logs to newest running line unless user scrolled up
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!stickToBottom || tab !== 'stream') return;
-    const el = streamScrollRef.current;
-    if (el) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [mergedLogs.length, structuredCards.length, streamMode, stickToBottom, tab]);
+    const scroll = () => {
+      const el = streamScrollRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    };
+    scroll();
+    const raf = window.requestAnimationFrame(scroll);
+    return () => window.cancelAnimationFrame(raf);
+  }, [mergedLogs.length, structuredCards.length, streamMode, stickToBottom, tab, taskId]);
 
   const handleStreamScroll = (e: React.UIEvent<HTMLDivElement>) => {
     const el = e.currentTarget;

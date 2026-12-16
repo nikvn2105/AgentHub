@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Send,
   ShieldCheck,
@@ -280,17 +280,40 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   const [submittingProject, setSubmittingProject] = useState(false);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const lastMsgIdRef = useRef<string | null>(null);
+  const stickChatToBottomRef = useRef(true);
+
+  const scrollChatToBottom = () => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  };
+
+  // On initial mount (including switching back from another mobile tab), jump immediately to bottom
+  useLayoutEffect(() => {
+    scrollChatToBottom();
+    const raf = window.requestAnimationFrame(scrollChatToBottom);
+    const timer = window.setTimeout(scrollChatToBottom, 80);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, []);
 
   useEffect(() => {
     const lastId = messages.length > 0 ? messages[messages.length - 1].id : null;
     if (lastId && lastId !== lastMsgIdRef.current) {
       lastMsgIdRef.current = lastId;
-      const el = chatScrollRef.current;
-      if (el) {
-        el.scrollTop = el.scrollHeight;
+      if (stickChatToBottomRef.current) {
+        scrollChatToBottom();
+        window.requestAnimationFrame(scrollChatToBottom);
       }
     }
   }, [messages]);
+
+  const handleChatScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget;
+    stickChatToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+  };
 
   const handleCreateProjectSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -465,7 +488,11 @@ export const CenterChat: React.FC<CenterChatProps> = ({
       )}
 
       {/* Chat Stream */}
-      <div ref={chatScrollRef} className="flex-1 overflow-y-auto p-4 space-y-3">
+      <div
+        ref={chatScrollRef}
+        onScroll={handleChatScroll}
+        className="flex-1 overflow-y-auto p-4 space-y-3"
+      >
         {hasOlderChat && onLoadOlderChat && (
           <div className="flex justify-center">
             <button
