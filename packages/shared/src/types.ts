@@ -114,11 +114,18 @@ export interface PaginatedTaskLogs {
   hasMore: boolean;
 }
 
+export interface CriticIssue {
+  file?: string;
+  line?: number;
+  severity: 'low' | 'medium' | 'high' | 'critical';
+  message: string;
+}
+
 export interface CriticReview {
   criticAgentId: string;
   verdict: 'approve' | 'request_changes' | 'comment';
   summary: string;
-  issues: string[];
+  issues: Array<string | CriticIssue>;
   loopNumber: number;
   reviewedAt: string;
 }
@@ -209,6 +216,8 @@ export interface HubSettings {
   executorTarget: string; // 'codex-pool' or specific agent id
   autonomyMode: AutonomyMode;
   maxHandoffLoops: number;
+  maxConcurrentTasks?: number;
+  maxConcurrentPerAccount?: number;
   quotaCeilingPct: number;
   quotaCacheTtlSec: number;
   codexPool: CodexPoolConfig;

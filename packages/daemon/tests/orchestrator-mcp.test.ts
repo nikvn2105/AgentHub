@@ -1,34 +1,74 @@
+import { once } from 'node:events';
+import fs from 'node:fs';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { AgentHubDatabase } from '../src/db/database.js';
+import path from 'node:path';
+import type { DatabaseSync as NodeDatabaseSync } from 'node:sqlite';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { AgentHubDatabase, CURRENT_SCHEMA_VERSION } from '../src/db/database.js';
 import { CodexPoolManager } from '../src/agents/codex-pool.js';
 import { AgentProcessRunner, ProcessCallbacks } from '../src/agents/process-runner.js';
 import { GitWorktreeManager } from '../src/git/worktree-manager.js';
-import { HybridQuotaEngine, ProbeCommandExecutor } from '../src/quota/quota-engine.js';
+import { HybridQuotaEngine } from '../src/quota/quota-engine.js';
 import { CriticEvaluator, LeadOrchestrator } from '../src/orchestrator/lead-orchestrator.js';
-import { LocalMcpServer } from '../src/orchestrator/mcp-server.js';
+import { TaskSemaphore } from '../src/orchestrator/task-semaphore.js';
+import { createAgentHubServer, type AgentHubServerContext } from '../src/server/app.js';
 
-class MockProcessRunner implements AgentProcessRunner {
-  public spawned: Array<{ taskId: string; command: string; args: string[] }> = [];
+const { DatabaseSync } = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite');
+
+interface RecordedSpawn {
+  taskId: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  stdin?: string;
+}
+
+class FakeCliRunner implements AgentProcessRunner {
+  public spawned: RecordedSpawn[] = [];
   public inputs: Array<{ taskId: string; input: string }> = [];
   public killed: string[] = [];
+  public responder?: (req: RecordedSpawn, callbacks: ProcessCallbacks) => void;
 
   spawnTask(
     taskId: string,
-    invocation: { command: string; args: string[]; env: Record<string, string>; cwd: string },
+    invocation: {
+      command: string;
+      args: string[];
+      env: Record<string, string>;
+      cwd: string;
+      stdin?: string;
+    },
     callbacks: ProcessCallbacks,
   ) {
-    this.spawned.push({ taskId, command: invocation.command, args: invocation.args });
-    setTimeout(() => {
-      callbacks.onStdout(
-        JSON.stringify({
-          type: 'result',
-          usage: { input_tokens: 1500, cache_read_input_tokens: 500, output_tokens: 300 },
-          total_cost_usd: 0.05,
-        }),
-      );
-      callbacks.onExit(0, null);
-    }, 10);
+    const rec: RecordedSpawn = {
+      taskId,
+      command: invocation.command,
+      args: invocation.args,
+      env: invocation.env,
+      stdin: invocation.stdin,
+    };
+    this.spawned.push(rec);
+
+    if (this.responder) {
+      this.responder(rec, callbacks);
+    } else {
+      setTimeout(() => {
+        callbacks.onStdout(
+          JSON.stringify({
+            type: 'result',
+            session_id: 'sess-fake-001',
+            result: 'Phản hồi mẫu từ fake CLI.',
+            usage: { input_tokens: 1500, cache_read_input_tokens: 500, output_tokens: 300 },
+            total_cost_usd: 0.05,
+          }),
+        );
+        callbacks.onExit(0, null);
+      }, 10);
+    }
+
     return {
       taskId,
       writeInput: (input: string) => {
@@ -71,38 +111,119 @@ async function waitForTaskDone(
   throw new Error(`Timed out waiting for task ${taskId}`);
 }
 
-describe('Lead Agent MCP Orchestrator & Autonomy Modes', () => {
-  let db: AgentHubDatabase;
-  let pool: CodexPoolManager;
-  let quota: HybridQuotaEngine;
-  let worktrees: GitWorktreeManager;
-  let runner: MockProcessRunner;
+describe('MCP SDK Streamable HTTP, Lead/Critic CLI, Permissions & Hard Limits', () => {
+  let tmpDir: string;
+  let server: AgentHubServerContext | undefined;
 
-  const mockProbe: ProbeCommandExecutor = async () => ({
-    stdout: '5h limit: 25% used resets in 4h',
-    stderr: '',
-    exitCode: 0,
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agenthub-mcp-'));
   });
 
-  beforeEach(async () => {
-    db = await AgentHubDatabase.create(null);
-    pool = new CodexPoolManager(db);
-    quota = new HybridQuotaEngine(db, pool, mockProbe);
-    worktrees = new GitWorktreeManager();
-    runner = new MockProcessRunner();
+  afterEach(async () => {
+    await server?.close();
+    server = undefined;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  afterEach(() => {
-    db.close();
-  });
+  async function startTestServer(runner = new FakeCliRunner(), criticEvaluator?: CriticEvaluator) {
+    server = await createAgentHubServer({
+      dbPath: null,
+      localTokenPath: path.join(tmpDir, 'local.token'),
+      processRunner: runner,
+      criticEvaluator,
+      startWatcher: false,
+    });
+    server.db.saveSettings({
+      ...server.db.getSettings(),
+      allowedWorkspaceRoots: [tmpDir],
+    });
+    server.server.listen(0, '127.0.0.1');
+    await once(server.server, 'listening');
+    const { port } = server.server.address() as AddressInfo;
+    return {
+      ctx: server,
+      port,
+      baseUrl: `http://127.0.0.1:${port}`,
+      mcpUrl: `http://127.0.0.1:${port}/mcp`,
+      runner,
+    };
+  }
 
-  it('exposes all 7 required MCP tools via JSON-RPC 2.0', async () => {
-    const orchestrator = new LeadOrchestrator(db, pool, quota, worktrees, runner);
-    const mcp = new LocalMcpServer(orchestrator);
+  it('completes standard MCP SDK handshake (initialize -> 202 initialized -> ping -> tools/list -> tools/call) and enforces auth + Origin', async () => {
+    const { ctx, mcpUrl, baseUrl } = await startTestServer();
 
-    const res = await mcp.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
-    const tools = (res.result as { tools: Array<{ name: string }> }).tools.map((t) => t.name);
-    expect(tools).toEqual([
+    // 1. Missing token -> 401
+    const unauth = await fetch(mcpUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    expect(unauth.status).toBe(401);
+
+    // 2. Foreign Origin -> 403
+    const badOrigin = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${ctx.agentToken}`,
+        Origin: 'https://attacker.example',
+      },
+      body: '{}',
+    });
+    expect(badOrigin.status).toBe(403);
+
+    // 3. GET /mcp without session does NOT return 404 HTML
+    const getNoSession = await fetch(mcpUrl, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${ctx.agentToken}` },
+    });
+    expect(getNoSession.status).not.toBe(404);
+    expect(getNoSession.headers.get('content-type')).toContain('application/json');
+
+    // 4. Raw initialize -> Mcp-Session-Id -> notifications/initialized returns 202 empty body
+    const initRes = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        Authorization: `Bearer ${ctx.agentToken}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'raw-test', version: '1.0.0' },
+        },
+      }),
+    });
+    expect(initRes.status).toBe(200);
+    const sessionId = initRes.headers.get('mcp-session-id');
+    expect(sessionId).toBeTruthy();
+
+    const notifRes = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        Authorization: `Bearer ${ctx.agentToken}`,
+        'Mcp-Session-Id': sessionId!,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    });
+    expect(notifRes.status).toBe(202);
+    expect(await notifRes.text()).toBe('');
+
+    // 5. Full SDK Client handshake: connect -> ping -> listTools -> callTool
+    const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
+      requestInit: {
+        headers: { Authorization: `Bearer ${ctx.agentToken}` },
+      },
+    });
+    const client = new Client({ name: 'sdk-test-client', version: '1.0.0' });
+    await client.connect(transport);
+    await client.ping();
+
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name)).toEqual([
       'list_agents_and_quota',
       'dispatch_task',
       'get_task_status',
@@ -111,95 +232,207 @@ describe('Lead Agent MCP Orchestrator & Autonomy Modes', () => {
       'ask_critic',
       'request_approval',
     ]);
-  });
 
-  it('strictly blocks dispatch_task in advisory mode', async () => {
-    const settings = db.getSettings();
-    db.saveSettings({ ...settings, autonomyMode: 'advisory' });
+    const callRes = await client.callTool({ name: 'list_agents_and_quota', arguments: {} });
+    expect(callRes.isError).toBeFalsy();
+    await client.close();
 
-    const orchestrator = new LeadOrchestrator(db, pool, quota, worktrees, runner);
-    const mcp = new LocalMcpServer(orchestrator);
-
-    const rpcRes = await mcp.handleJsonRpc({
-      jsonrpc: '2.0',
-      id: 2,
-      method: 'tools/call',
-      params: {
-        name: 'dispatch_task',
-        arguments: { title: 'Refactor auth', prompt: 'Refactor auth middleware' },
+    // 6. Agent token cannot modify settings -> 403
+    const settingsMutate = await fetch(`${baseUrl}/api/settings`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${ctx.agentToken}`,
       },
+      body: JSON.stringify({ autonomyMode: 'autonomous' }),
     });
-    const payload = (rpcRes.result as { structuredContent: { status: string } }).structuredContent;
-    expect(payload.status).toBe('blocked');
-    expect(runner.spawned.length).toBe(0);
+    expect(settingsMutate.status).toBe(403);
   });
 
-  it('requires user approval in supervised mode before executing', async () => {
-    const settings = db.getSettings();
-    db.saveSettings({ ...settings, autonomyMode: 'supervised', allowedWorkspaceRoots: [os.tmpdir()] });
+  it('enforces autonomyMode permissions: advisory creates approvals (never executes), supervised requires approval', async () => {
+    const { ctx, runner } = await startTestServer();
 
-    const orchestrator = new LeadOrchestrator(db, pool, quota, worktrees, runner);
-    const dispatch = await orchestrator.dispatchTask({
-      title: 'Fix CSS layout',
-      prompt: 'Fix mobile nav spacing',
-      repoPath: os.tmpdir(),
+    // Advisory mode: dispatch_task & send_followup return approval request, never spawn
+    ctx.db.saveSettings({ ...ctx.db.getSettings(), autonomyMode: 'advisory' });
+    const advDispatch = await ctx.orchestrator.dispatchTask({
+      title: 'Advisory refactor',
+      prompt: 'Refactor auth',
+      repoPath: tmpDir,
     });
-
-    expect(dispatch.status).toBe('pending_approval');
-    expect(dispatch.approval?.status).toBe('pending');
+    expect(advDispatch.status).toBe('pending_approval');
+    expect(advDispatch.approval?.status).toBe('pending');
     expect(runner.spawned.length).toBe(0);
 
-    // User approves -> execution starts and completes
-    await orchestrator.resolveApproval(dispatch.approval!.id, 'approved');
-    await waitForTaskDone(orchestrator, dispatch.task!.id);
+    const advFollowup = ctx.orchestrator.sendFollowup(advDispatch.task!.id, 'continue');
+    expect(advFollowup.sent).toBe(false);
+    expect(advFollowup.approval?.status).toBe('pending');
 
+    // Supervised mode: creates approval, executes only after admin resolves approval
+    ctx.db.saveSettings({ ...ctx.db.getSettings(), autonomyMode: 'supervised' });
+    const supDispatch = await ctx.orchestrator.dispatchTask({
+      title: 'Fix CSS',
+      prompt: 'Fix mobile nav',
+      repoPath: tmpDir,
+    });
+    expect(supDispatch.status).toBe('pending_approval');
+    expect(runner.spawned.length).toBe(0);
+
+    await ctx.orchestrator.resolveApproval(supDispatch.approval!.id, 'approved');
+    await waitForTaskDone(ctx.orchestrator, supDispatch.task!.id);
     expect(runner.spawned.length).toBe(1);
-    const finished = orchestrator.getTaskStatus(dispatch.task!.id)!;
-    expect(finished.status).toBe('completed');
-    expect(finished.quotaDelta).not.toBeNull();
+    expect(ctx.orchestrator.getTaskStatus(supDispatch.task!.id)?.status).toBe('completed');
   });
 
-  it('enforces maxHandoffLoops ceiling in autonomous mode with Executor -> Critic -> Fix loop', async () => {
-    const settings = db.getSettings();
-    db.saveSettings({ ...settings, autonomyMode: 'autonomous', maxHandoffLoops: 3, allowedWorkspaceRoots: [os.tmpdir()] });
+  it('runs real Lead CLI session with MCP config & session resume, and handles malformed Critic JSON without looping', async () => {
+    const runner = new FakeCliRunner();
+    let criticAttempts = 0;
 
+    runner.responder = (req, callbacks) => {
+      setTimeout(() => {
+        if (req.taskId.startsWith('lead_chat_')) {
+          callbacks.onStdout(
+            JSON.stringify({
+              type: 'result',
+              session_id: 'lead-sess-abc',
+              result: 'Tôi đã phân tích yêu cầu và sẵn sàng giao việc qua MCP.',
+            }),
+          );
+          callbacks.onExit(0, null);
+        } else if (req.taskId.startsWith('critic_')) {
+          criticAttempts += 1;
+          // Emit intentionally malformed JSON on both attempts -> must stop cleanly with verdict 'comment'
+          callbacks.onStdout('not valid json { broken');
+          callbacks.onExit(0, null);
+        } else {
+          callbacks.onStdout(JSON.stringify({ type: 'result', result: 'Done' }));
+          callbacks.onExit(0, null);
+        }
+      }, 10);
+    };
+
+    const { ctx } = await startTestServer(runner);
+    ctx.db.saveSettings({ ...ctx.db.getSettings(), autonomyMode: 'autonomous', maxHandoffLoops: 3 });
+
+    // 1. Lead chat turn 1: attaches --mcp-config & AGENTHUB_AGENT_TOKEN, saves session_id
+    const turn1 = await ctx.orchestrator.handleLeadChat('Hãy xem giúp kiến trúc daemon');
+    expect(turn1.leadMsg.content).toContain('phân tích yêu cầu');
+    const firstLeadSpawn = runner.spawned.find((s) => s.taskId.startsWith('lead_chat_'))!;
+    expect(firstLeadSpawn.args).toContain('--mcp-config');
+    expect(firstLeadSpawn.args).toContain('--strict-mcp-config');
+    expect(firstLeadSpawn.env.AGENTHUB_AGENT_TOKEN).toBe(ctx.agentToken);
+
+    // 2. Lead chat turn 2: resumes with --resume lead-sess-abc
+    await ctx.orchestrator.handleLeadChat('Tiếp tục bước 2');
+    const leadSpawns = runner.spawned.filter((s) => s.taskId.startsWith('lead_chat_'));
+    expect(leadSpawns).toHaveLength(2);
+    expect(leadSpawns[1].args).toContain('--resume');
+    expect(leadSpawns[1].args).toContain('lead-sess-abc');
+
+    // 3. Autonomous task with malformed Critic JSON -> retries once (2 attempts), returns comment, does NOT loop executor!
+    const execCountBefore = runner.spawned.filter((s) => s.taskId.startsWith('task_')).length;
+    // Set critic to claude (has valid cliArgs)
+    ctx.db.saveSettings({ ...ctx.db.getSettings(), criticAgentId: 'claude' });
+    const dispatched = await ctx.orchestrator.dispatchTask({
+      title: 'Test bad critic json',
+      prompt: 'Write helper',
+      repoPath: tmpDir,
+    });
+    expect(dispatched.status).toBe('dispatched');
+    await waitForTaskDone(ctx.orchestrator, dispatched.task!.id);
+
+    const execCountAfter = runner.spawned.filter((s) => s.taskId.startsWith('task_')).length;
+    expect(execCountAfter - execCountBefore).toBe(1); // Did NOT loop!
+    expect(criticAttempts).toBe(2); // Initial + 1 retry
+    const finished = ctx.orchestrator.getTaskStatus(dispatched.task!.id)!;
+    expect(finished.criticReviews[0]?.verdict).toBe('comment');
+  });
+
+  it('enforces hard limits: clamps maxHandoffLoops=9999 to 5, rejects disallowed repoPath, stops repeated critic issues, and queues via semaphore', async () => {
+    // 1. DB v4 migration clamps legacy maxHandoffLoops=9999 -> 5
+    const dbPath = path.join(tmpDir, 'limits.sqlite');
+    const raw: NodeDatabaseSync = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE kv_store (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+    `);
+    const now = new Date().toISOString();
+    raw
+      .prepare('INSERT INTO kv_store (key, value_json, updated_at) VALUES (?, ?, ?)')
+      .run('schema_version', '3', now);
+    raw
+      .prepare('INSERT INTO kv_store (key, value_json, updated_at) VALUES (?, ?, ?)')
+      .run('hub_settings', JSON.stringify({ maxHandoffLoops: 9999 }), now);
+    raw.close();
+
+    const migrated = await AgentHubDatabase.create(dbPath);
+    expect(migrated.getKv<number>('schema_version')).toBe(CURRENT_SCHEMA_VERSION);
+    expect(migrated.getSettings().maxHandoffLoops).toBe(5);
+    migrated.close();
+
+    // 2. Disallowed repoPath is rejected
+    const { ctx } = await startTestServer();
+    await expect(
+      ctx.orchestrator.dispatchTask({
+        title: 'Escape workspace',
+        prompt: 'Read outside',
+        repoPath: path.dirname(tmpDir),
+      }),
+    ).rejects.toThrow(/allowedWorkspaceRoots/);
+
+    // 3. Repeated identical Critic issue stops loop after 2 consecutive identical findings
     let criticCalls = 0;
-    const strictCritic: CriticEvaluator = async (criticProfile, task) => {
+    const repeatingCritic: CriticEvaluator = async (criticProfile, task) => {
       criticCalls += 1;
       return {
         criticAgentId: criticProfile.id,
         verdict: 'request_changes',
-        summary: `Vòng ${criticCalls}: còn thiếu unit test.`,
-        issues: ['Add missing edge-case test'],
+        summary: 'Same issue again',
+        issues: [{ file: 'src/a.ts', line: 10, severity: 'high', message: 'Null check missing' }],
         loopNumber: task.handoffLoop,
         reviewedAt: new Date().toISOString(),
       };
     };
-
-    const orchestrator = new LeadOrchestrator(
+    const db = await AgentHubDatabase.create(null);
+    db.saveSettings({
+      ...db.getSettings(),
+      autonomyMode: 'autonomous',
+      maxHandoffLoops: 5,
+      criticAgentId: 'claude',
+      allowedWorkspaceRoots: [tmpDir],
+    });
+    const pool = new CodexPoolManager(db);
+    const quota = new HybridQuotaEngine(db, pool);
+    const runner = new FakeCliRunner();
+    const orch = new LeadOrchestrator(
       db,
       pool,
       quota,
-      worktrees,
+      new GitWorktreeManager(),
       runner,
       () => {},
-      strictCritic,
+      repeatingCritic,
     );
+    const d = await orch.dispatchTask({ title: 'Loop stop', prompt: 'Do X', repoPath: tmpDir });
+    await waitForTaskDone(orch, d.task!.id);
+    expect(criticCalls).toBe(2); // Stopped on 2nd identical issue instead of burning all 5 loops!
+    db.close();
 
-    const dispatch = await orchestrator.dispatchTask({
-      title: 'Autonomous loop test',
-      prompt: 'Implement feature X',
-      repoPath: os.tmpdir(),
-    });
-    expect(dispatch.status).toBe('dispatched');
-
-    await waitForTaskDone(orchestrator, dispatch.task!.id);
-
-    // Must stop strictly at maxHandoffLoops = 3
-    expect(runner.spawned.length).toBe(3);
-    expect(criticCalls).toBe(3);
-    const finalTask = orchestrator.getTaskStatus(dispatch.task!.id)!;
-    expect(finalTask.handoffLoop).toBe(3);
-    expect(finalTask.criticReviews.length).toBe(3);
+    // 4. Concurrency semaphore queues 2nd task on same account when maxPerAccount=1
+    const sem = new TaskSemaphore();
+    const order: string[] = [];
+    const release1 = await sem.acquire('codex-1', { maxGlobal: 3, maxPerAccount: 1 });
+    order.push('start-1');
+    const secondPromise = sem
+      .acquire('codex-1', { maxGlobal: 3, maxPerAccount: 1 })
+      .then((release2) => {
+        order.push('start-2');
+        release2();
+      });
+    expect(sem.getActiveCounts()).toEqual({ global: 1, queued: 1 });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(order).toEqual(['start-1']); // 2nd task is still queued!
+    release1();
+    await secondPromise;
+    expect(order).toEqual(['start-1', 'start-2']);
+    expect(sem.getActiveCounts()).toEqual({ global: 0, queued: 0 });
   });
 });

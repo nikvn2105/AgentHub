@@ -13,7 +13,7 @@ import { recoverInterruptedTasks } from '../agents/recover-tasks.js';
 import { GitWorktreeManager } from '../git/worktree-manager.js';
 import { HybridQuotaEngine, ProbeCommandExecutor } from '../quota/quota-engine.js';
 import { CriticEvaluator, LeadOrchestrator } from '../orchestrator/lead-orchestrator.js';
-import { JsonRpcRequest, LocalMcpServer } from '../orchestrator/mcp-server.js';
+import { LocalMcpServer } from '../orchestrator/mcp-server.js';
 import { RemoteAuthManager } from '../security/remote-auth.js';
 import {
   createHostAndOriginMiddleware,
@@ -109,6 +109,7 @@ export async function createAgentHubServer(
     quota.startWatcher();
   }
 
+  let httpServerRef: http.Server | null = null;
   const orchestrator = new LeadOrchestrator(
     db,
     pool,
@@ -118,6 +119,14 @@ export async function createAgentHubServer(
     broadcast,
     options.criticEvaluator,
     agentToken,
+    () => {
+      const addr = httpServerRef?.address();
+      const activePort =
+        addr && typeof addr === 'object' && addr.port > 0
+          ? addr.port
+          : db.getSettings().remotePort;
+      return `http://127.0.0.1:${activePort}/mcp`;
+    },
   );
   const mcp = new LocalMcpServer(orchestrator);
 
@@ -592,11 +601,9 @@ export async function createAgentHubServer(
     res.json(result);
   });
 
-  // Local MCP Server JSON-RPC 2.0 endpoint
-  app.post('/mcp', async (req, res) => {
-    const rpcReq = req.body as JsonRpcRequest;
-    const response = await mcp.handleJsonRpc(rpcReq);
-    res.json(response);
+  // Local MCP Server Streamable HTTP endpoint (POST / GET / DELETE)
+  app.all('/mcp', (req, res) => {
+    void mcp.handleHttpRequest(req, res);
   });
 
   // Static Web UI serving (for Tauri Desktop & iPhone PWA)
@@ -609,6 +616,7 @@ export async function createAgentHubServer(
   }
 
   const server = http.createServer(app);
+  httpServerRef = server;
   const wss = new WebSocketServer({
     noServer: true,
     handleProtocols: (protocols) => {
@@ -685,6 +693,7 @@ export async function createAgentHubServer(
 
   const close = async (): Promise<void> => {
     quota.stopWatcher();
+    await mcp.close();
     await orchestrator.triggerKillSwitch();
     orchestrator.flushLogs();
     for (const ws of clients) {

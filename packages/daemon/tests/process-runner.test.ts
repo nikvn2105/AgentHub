@@ -200,7 +200,11 @@ describe('Local CLI process lifecycle', () => {
       }),
     );
     server.db.upsertProfile({ ...profile, cliArgs: ['exec', '--hold'] });
-    server.db.saveSettings({ ...server.db.getSettings(), allowedWorkspaceRoots: [cwd] });
+    server.db.saveSettings({
+      ...server.db.getSettings(),
+      allowedWorkspaceRoots: [cwd],
+      maxConcurrentPerAccount: 2,
+    });
     const tasks: Array<{ id: string; pid: number; childPid: number }> = [];
     for (let index = 0; index < 2; index++) {
       const dispatch = await server.orchestrator.dispatchTask({

@@ -29,6 +29,8 @@ const ALLOWED_SETTINGS_KEYS = new Set([
   'executorTarget',
   'autonomyMode',
   'maxHandoffLoops',
+  'maxConcurrentTasks',
+  'maxConcurrentPerAccount',
   'quotaCeilingPct',
   'quotaCacheTtlSec',
   'codexPool',
@@ -150,6 +152,22 @@ export function validateSettingsPatch(
       return { ok: false, error: 'maxHandoffLoops phải là số hợp lệ.' };
     }
     patch.maxHandoffLoops = clampHandoffLoops(num);
+  }
+
+  if ('maxConcurrentTasks' in rawBody) {
+    const num = Number(rawBody.maxConcurrentTasks);
+    if (!Number.isFinite(num) || num < 1 || num > 10) {
+      return { ok: false, error: 'maxConcurrentTasks phải trong khoảng 1..10.' };
+    }
+    patch.maxConcurrentTasks = Math.trunc(num);
+  }
+
+  if ('maxConcurrentPerAccount' in rawBody) {
+    const num = Number(rawBody.maxConcurrentPerAccount);
+    if (!Number.isFinite(num) || num < 1 || num > 5) {
+      return { ok: false, error: 'maxConcurrentPerAccount phải trong khoảng 1..5.' };
+    }
+    patch.maxConcurrentPerAccount = Math.trunc(num);
   }
 
   if ('quotaCeilingPct' in rawBody) {
