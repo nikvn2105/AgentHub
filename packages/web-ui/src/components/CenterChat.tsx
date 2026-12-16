@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Send,
   ShieldCheck,
@@ -11,6 +11,13 @@ import {
   User,
   FileCode2,
   History,
+  FolderPlus,
+  FolderGit2,
+  Sparkles,
+  ChevronDown,
+  ChevronUp,
+  SlidersHorizontal,
+  Copy,
 } from 'lucide-react';
 import {
   AgentProfile,
@@ -222,6 +229,8 @@ interface CenterChatProps {
   loadingOlderChat?: boolean;
   onLoadOlderChat?: () => Promise<void>;
   onSendChat: (content: string) => Promise<void>;
+  onCreateProject: (name: string) => Promise<void>;
+  onSelectProject: (repoId: string) => Promise<void>;
   onUpdateSettings: (patch: Partial<HubSettings>) => Promise<void>;
   onResolveApproval: (id: string, decision: 'approved' | 'rejected') => Promise<void>;
   onSelectTask: (taskId: string) => void;
@@ -263,22 +272,136 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   loadingOlderChat,
   onLoadOlderChat,
   onSendChat,
+  onCreateProject,
+  onSelectProject,
   onUpdateSettings,
   onResolveApproval,
   onSelectTask,
 }) => {
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [creatingProject, setCreatingProject] = useState(false);
+  const [newProjectName, setNewProjectName] = useState('');
+  const [submittingProject, setSubmittingProject] = useState(false);
+  const [reloadingSkills, setReloadingSkills] = useState(false);
+  const [skillsMsg, setSkillsMsg] = useState<string | null>(null);
+  const [controlsExpanded, setControlsExpanded] = useState(false);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+
+  const handleCopyMessage = async (id: string, text: string) => {
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied) {
+      // Fallback for iPhone over HTTP where navigator.clipboard is restricted
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      try {
+        document.execCommand('copy');
+        copied = true;
+      } catch {
+        copied = false;
+      }
+      document.body.removeChild(ta);
+    }
+    if (copied) {
+      setCopiedMsgId(id);
+      window.setTimeout(() => setCopiedMsgId((cur) => (cur === id ? null : cur)), 2000);
+    }
+  };
+
+  const handleReloadSkills = async () => {
+    if (reloadingSkills) return;
+    setReloadingSkills(true);
+    setSkillsMsg(null);
+    try {
+      const res = await apiRequest<{ skills: string[]; linked: number; pruned: number; targetsSynced: number }>(
+        '/api/skills/reload',
+        { method: 'POST' },
+      );
+      setSkillsMsg(
+        `Đã đồng bộ ${res.skills.length} skills tới ${res.targetsSynced} profile (+${res.linked} mới, -${res.pruned} cũ).`,
+      );
+      window.setTimeout(() => setSkillsMsg(null), 5000);
+    } catch (err: unknown) {
+      setSkillsMsg(err instanceof Error ? err.message : 'Lỗi reload skills.');
+    } finally {
+      setReloadingSkills(false);
+    }
+  };
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const lastMsgIdRef = useRef<string | null>(null);
+  const stickChatToBottomRef = useRef(true);
+
+  const scrollChatToBottom = () => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  };
+
+  // On initial mount (including switching back from another mobile tab), jump immediately to bottom
+  useLayoutEffect(() => {
+    scrollChatToBottom();
+    const raf = window.requestAnimationFrame(scrollChatToBottom);
+    const timer = window.setTimeout(scrollChatToBottom, 80);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, []);
+
+  useEffect(() => {
+    const lastId = messages.length > 0 ? messages[messages.length - 1].id : null;
+    if (lastId && lastId !== lastMsgIdRef.current) {
+      lastMsgIdRef.current = lastId;
+      if (stickChatToBottomRef.current) {
+        scrollChatToBottom();
+        window.requestAnimationFrame(scrollChatToBottom);
+      }
+    }
+  }, [messages]);
+
+  const handleChatScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget;
+    stickChatToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+  };
+
+  const handleCreateProjectSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newProjectName.trim() || submittingProject) return;
+    setSubmittingProject(true);
+    try {
+      await onCreateProject(newProjectName.trim());
+      setNewProjectName('');
+      setCreatingProject(false);
+    } finally {
+      setSubmittingProject(false);
+    }
+  };
 
   const pendingApprovals = approvals.filter((a) => a.status === 'pending');
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!input.trim() || sending) return;
+    const text = input.trim();
+    if (!text || sending) return;
+    setInput('');
     setSending(true);
     try {
-      await onSendChat(input.trim());
-      setInput('');
+      await onSendChat(text);
+    } catch {
+      setInput((cur) => (cur ? cur : text));
     } finally {
       setSending(false);
     }
@@ -288,86 +411,195 @@ export const CenterChat: React.FC<CenterChatProps> = ({
     <main className="flex flex-col h-full bg-hub-bg overflow-hidden">
       {/* Top Role & Autonomy Controls */}
       <div className="border-b border-hub-border bg-hub-panel/90 px-4 py-2.5 space-y-2.5 shrink-0">
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
-          <label className="flex flex-col gap-1">
-            <span className="text-[10px] uppercase tracking-wider text-slate-400">
-              Lead Agent (Tư vấn + Điều phối)
-            </span>
+        {/* Project Session Switcher + New Project Session */}
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="flex items-center gap-1.5 flex-1 min-w-[180px]">
+            <FolderGit2 className="w-4 h-4 text-emerald-400 shrink-0" />
             <select
-              value={settings.leadAgentId}
-              onChange={(e) => void onUpdateSettings({ leadAgentId: e.target.value })}
-              className="rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100"
+              value={settings.activeRepoId ?? ''}
+              onChange={(e) => {
+                if (e.target.value) void onSelectProject(e.target.value);
+              }}
+              className="flex-1 rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100 truncate"
             >
-              {profiles.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({p.id})
+              {settings.repos.length === 0 && (
+                <option value="">Chưa có dự án — bấm "+ Phiên mới"</option>
+              )}
+              {settings.repos.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.name}
                 </option>
               ))}
             </select>
-          </label>
-
-          <label className="flex flex-col gap-1">
-            <span className="text-[10px] uppercase tracking-wider text-slate-400">
-              Executor (Thực thi)
-            </span>
-            <select
-              value={settings.executorTarget}
-              onChange={(e) => void onUpdateSettings({ executorTarget: e.target.value })}
-              className="rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100"
-            >
-              <option value="codex-pool">Codex Pool (Tự xoay 5 tài khoản)</option>
-              {profiles.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({p.id})
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label className="flex flex-col gap-1">
-            <span className="text-[10px] uppercase tracking-wider text-slate-400">
-              Critic (Kiểm duyệt)
-            </span>
-            <select
-              value={settings.criticAgentId}
-              onChange={(e) => void onUpdateSettings({ criticAgentId: e.target.value })}
-              className="rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100"
-            >
-              {profiles.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({p.id})
-                </option>
-              ))}
-            </select>
-          </label>
+          </div>
+          <button
+            type="button"
+            onClick={() => setCreatingProject((v) => !v)}
+            className="px-2.5 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 font-medium flex items-center gap-1 shrink-0"
+          >
+            <FolderPlus className="w-3.5 h-3.5" /> Phiên mới
+          </button>
+          <button
+            type="button"
+            onClick={() => setControlsExpanded((v) => !v)}
+            className="px-2.5 py-1.5 rounded-lg bg-hub-card hover:bg-hub-border/60 border border-hub-border text-slate-200 font-medium flex items-center gap-1 shrink-0"
+            title="Mở / thu gọn phần chọn Agent và chế độ"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5 text-blue-400" />
+            <span className="hidden sm:inline">Agent</span>
+            {controlsExpanded ? (
+              <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+            )}
+          </button>
         </div>
 
-        {/* 3-Mode Autonomy Switch */}
-        <div className="grid grid-cols-3 gap-1.5 bg-hub-bg p-1 rounded-xl border border-hub-border">
-          {AUTONOMY_MODES.map((m) => {
-            const active = settings.autonomyMode === m.id;
-            return (
+        {/* Compact Summary Bar when collapsed */}
+        {!controlsExpanded && (
+          <button
+            type="button"
+            onClick={() => setControlsExpanded(true)}
+            className="w-full text-left flex items-center justify-between gap-2 px-2.5 py-1 rounded-lg bg-hub-bg/70 border border-hub-border text-[11px] text-slate-300 hover:border-blue-500/40"
+          >
+            <span className="truncate">
+              Lead: <strong className="text-blue-300">{settings.leadAgentId}</strong> • Exec:{' '}
+              <strong className="text-emerald-300">{settings.executorTarget}</strong> •{' '}
+              {AUTONOMY_MODES.find((m) => m.id === settings.autonomyMode)?.label ?? settings.autonomyMode}
+            </span>
+            <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+          </button>
+        )}
+
+        {skillsMsg && (
+          <div className="text-[11px] text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 rounded-lg px-2.5 py-1">
+            {skillsMsg}
+          </div>
+        )}
+
+        {creatingProject && (
+          <form onSubmit={handleCreateProjectSubmit} className="flex items-center gap-2 text-xs">
+            <input
+              value={newProjectName}
+              onChange={(e) => setNewProjectName(e.target.value)}
+              placeholder="Nhập tên dự án (tự tạo thư mục trong AgentHub/projects)..."
+              className="flex-1 rounded-lg bg-hub-bg border border-emerald-500/50 px-2.5 py-1.5 text-slate-100 placeholder:text-slate-500"
+              autoFocus
+              required
+            />
+            <button
+              type="submit"
+              disabled={submittingProject || !newProjectName.trim()}
+              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-semibold shrink-0"
+            >
+              {submittingProject ? 'Đang tạo...' : 'Tạo'}
+            </button>
+          </form>
+        )}
+
+        {controlsExpanded && (
+          <div className="space-y-2.5 pt-1">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+              <label className="flex flex-col gap-1">
+                <span className="text-[10px] uppercase tracking-wider text-slate-400">
+                  Lead Agent (Tư vấn + Điều phối)
+                </span>
+                <select
+                  value={settings.leadAgentId}
+                  onChange={(e) => void onUpdateSettings({ leadAgentId: e.target.value })}
+                  className="rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100"
+                >
+                  {profiles.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.id})
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="flex flex-col gap-1">
+                <span className="text-[10px] uppercase tracking-wider text-slate-400">
+                  Executor (Thực thi)
+                </span>
+                <select
+                  value={settings.executorTarget}
+                  onChange={(e) => void onUpdateSettings({ executorTarget: e.target.value })}
+                  className="rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100"
+                >
+                  <option value="codex-pool">Codex Pool (Tự xoay 5 tài khoản)</option>
+                  {profiles.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.id})
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="flex flex-col gap-1">
+                <span className="text-[10px] uppercase tracking-wider text-slate-400">
+                  Critic (Kiểm duyệt)
+                </span>
+                <select
+                  value={settings.criticAgentId}
+                  onChange={(e) => void onUpdateSettings({ criticAgentId: e.target.value })}
+                  className="rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100"
+                >
+                  {profiles.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.id})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            {/* 3-Mode Autonomy Switch */}
+            <div className="grid grid-cols-3 gap-1.5 bg-hub-bg p-1 rounded-xl border border-hub-border">
+              {AUTONOMY_MODES.map((m) => {
+                const active = settings.autonomyMode === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => void onUpdateSettings({ autonomyMode: m.id })}
+                    className={`flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium transition ${
+                      active
+                        ? m.id === 'advisory'
+                          ? 'bg-slate-700 text-white'
+                          : m.id === 'supervised'
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-emerald-600 text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                    title={m.desc}
+                  >
+                    {m.icon}
+                    <span className="truncate">{m.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center justify-between gap-2 text-xs">
               <button
-                key={m.id}
                 type="button"
-                onClick={() => void onUpdateSettings({ autonomyMode: m.id })}
-                className={`flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium transition ${
-                  active
-                    ? m.id === 'advisory'
-                      ? 'bg-slate-700 text-white'
-                      : m.id === 'supervised'
-                        ? 'bg-blue-600 text-white'
-                        : 'bg-emerald-600 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-                title={m.desc}
+                disabled={reloadingSkills}
+                onClick={() => void handleReloadSkills()}
+                className="px-2.5 py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 text-blue-300 font-medium flex items-center gap-1 disabled:opacity-50"
+                title="Đồng bộ lại toàn bộ skills từ ~/.agents/skills cho tất cả agent"
               >
-                {m.icon}
-                <span className="truncate">{m.label}</span>
+                <Sparkles className="w-3.5 h-3.5" /> {reloadingSkills ? 'Đang tải...' : 'Reload Skills'}
               </button>
-            );
-          })}
-        </div>
+              <button
+                type="button"
+                onClick={() => setControlsExpanded(false)}
+                className="px-2.5 py-1.5 rounded-lg text-slate-400 hover:text-slate-200 flex items-center gap-1"
+              >
+                <ChevronUp className="w-3.5 h-3.5" /> Thu gọn
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Pending Approval Banner / Cards */}
@@ -380,7 +612,11 @@ export const CenterChat: React.FC<CenterChatProps> = ({
       )}
 
       {/* Chat Stream */}
-      <div className="flex-1 overflow-y-auto p-4 space-y-3">
+      <div
+        ref={chatScrollRef}
+        onScroll={handleChatScroll}
+        className="flex-1 overflow-y-auto p-4 space-y-3"
+      >
         {hasOlderChat && onLoadOlderChat && (
           <div className="flex justify-center">
             <button
@@ -434,6 +670,29 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                   {msg.content}
                 </div>
 
+                <div className="flex items-center justify-end">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyMessage(msg.id, msg.content)}
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] transition ${
+                      isUser
+                        ? 'text-blue-100/80 hover:text-white hover:bg-blue-500/40'
+                        : 'text-slate-400 hover:text-slate-100 hover:bg-hub-bg/60'
+                    }`}
+                    title="Sao chép nội dung tin nhắn"
+                  >
+                    {copiedMsgId === msg.id ? (
+                      <>
+                        <Check className="w-3 h-3 text-emerald-300" /> Đã chép
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3" /> Sao chép
+                      </>
+                    )}
+                  </button>
+                </div>
+
                 {/* Inline Live Sub-task Card */}
                 {linkedTask && (
                   <button
@@ -471,7 +730,11 @@ export const CenterChat: React.FC<CenterChatProps> = ({
         <input
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          placeholder="Nhắn với Lead Agent hoặc gõ /dispatch <yêu cầu>..."
+          placeholder={
+            sending
+              ? 'Lead Agent đang xử lý...'
+              : 'Nhắn với Lead Agent hoặc gõ /dispatch <yêu cầu>...'
+          }
           className="flex-1 rounded-xl bg-hub-bg border border-hub-border px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
         />
         <button

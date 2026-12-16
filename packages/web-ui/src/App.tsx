@@ -32,6 +32,7 @@ export const App: React.FC = () => {
   const [mobileTab, setMobileTab] = useState<MobileTab>('chat');
   const [wsConnected, setWsConnected] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [manualPairCode, setManualPairCode] = useState('');
   const [hasOlderChat, setHasOlderChat] = useState(true);
   const [loadingOlderChat, setLoadingOlderChat] = useState(false);
@@ -103,6 +104,14 @@ export const App: React.FC = () => {
                     t.id === ev.task.id ? { ...ev.task, logs: t.logs ?? [] } : t,
                   )
                 : [{ ...ev.task, logs: [] }, ...prev.tasks];
+              if (!exists || ev.task.status === 'running') {
+                setSelectedTaskId((cur) => {
+                  if (!exists) return ev.task.id;
+                  const curTask = prev.tasks.find((t) => t.id === cur);
+                  if (!curTask || curTask.status !== 'running') return ev.task.id;
+                  return cur;
+                });
+              }
               return { ...prev, tasks: nextTasks };
             }
             case 'task_log':
@@ -168,11 +177,22 @@ export const App: React.FC = () => {
   };
 
   const handleUpdateSettings = async (patch: Partial<HubSettings>) => {
-    const res = await apiRequest<{ settings: HubSettings }>('/api/settings', {
-      method: 'PUT',
-      body: JSON.stringify(patch),
-    });
-    setState((prev) => (prev ? { ...prev, settings: res.settings } : prev));
+    const roleKeys = new Set(['leadAgentId', 'executorTarget', 'criticAgentId', 'autonomyMode']);
+    const patchKeys = Object.keys(patch);
+    const isRoleOnlyPatch = patchKeys.length > 0 && patchKeys.every((k) => roleKeys.has(k));
+    const endpoint = isRoleOnlyPatch ? '/api/session/roles' : '/api/settings';
+    try {
+      setActionError(null);
+      const res = await apiRequest<{ settings: HubSettings }>(endpoint, {
+        method: 'PUT',
+        body: JSON.stringify(patch),
+      });
+      setState((prev) => (prev ? { ...prev, settings: res.settings } : prev));
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Không thể cập nhật cài đặt.';
+      setActionError(msg);
+      window.setTimeout(() => setActionError((cur) => (cur === msg ? null : cur)), 5000);
+    }
   };
 
   const handleRefreshQuota = async () => {
@@ -185,6 +205,34 @@ export const App: React.FC = () => {
       method: 'POST',
       body: JSON.stringify({ content }),
     });
+  };
+
+  const handleCreateProject = async (name: string) => {
+    try {
+      setActionError(null);
+      const res = await apiRequest<{ settings: HubSettings }>('/api/projects', {
+        method: 'POST',
+        body: JSON.stringify({ name }),
+      });
+      setState((prev) => (prev ? { ...prev, settings: res.settings } : prev));
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Không thể tạo dự án mới.';
+      setActionError(msg);
+    }
+  };
+
+  const handleSelectProject = async (repoId: string) => {
+    try {
+      setActionError(null);
+      const res = await apiRequest<{ settings: HubSettings }>('/api/projects/select', {
+        method: 'POST',
+        body: JSON.stringify({ repoId }),
+      });
+      setState((prev) => (prev ? { ...prev, settings: res.settings } : prev));
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Không thể chuyển dự án.';
+      setActionError(msg);
+    }
   };
 
   const handleLoadOlderChat = async () => {
@@ -213,10 +261,13 @@ export const App: React.FC = () => {
 
   const handleResolveApproval = async (id: string, decision: 'approved' | 'rejected') => {
     try {
-      await apiRequest(`/api/approvals/${id}/resolve`, {
+      const res = await apiRequest<{ task?: { id: string } }>(`/api/approvals/${id}/resolve`, {
         method: 'POST',
         body: JSON.stringify({ decision }),
       });
+      if (decision === 'approved' && res.task?.id) {
+        setSelectedTaskId(res.task.id);
+      }
       await loadState();
     } catch (err: unknown) {
       const e2 = err as Error & { requiresShellPin?: boolean };
@@ -228,10 +279,13 @@ export const App: React.FC = () => {
           body: JSON.stringify({ pin }),
         });
         setShellToken(unlocked.shellToken);
-        await apiRequest(`/api/approvals/${id}/resolve`, {
+        const res = await apiRequest<{ task?: { id: string } }>(`/api/approvals/${id}/resolve`, {
           method: 'POST',
           body: JSON.stringify({ decision }),
         });
+        if (decision === 'approved' && res.task?.id) {
+          setSelectedTaskId(res.task.id);
+        }
         await loadState();
         return;
       }
@@ -416,6 +470,20 @@ export const App: React.FC = () => {
         </div>
       </header>
 
+      {/* Action Error Toast */}
+      {actionError && (
+        <div className="px-4 py-2 bg-rose-600/20 border-b border-rose-500/40 text-xs text-rose-200 flex items-center justify-between gap-2 shrink-0">
+          <span>{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="text-rose-300 hover:text-white text-[11px] font-semibold"
+          >
+            Đóng
+          </button>
+        </div>
+      )}
+
       {/* Main Content */}
       <div className="flex-1 overflow-hidden">
         {view === 'settings' && (
@@ -461,6 +529,8 @@ export const App: React.FC = () => {
                 loadingOlderChat={loadingOlderChat}
                 onLoadOlderChat={handleLoadOlderChat}
                 onSendChat={handleSendChat}
+                onCreateProject={handleCreateProject}
+                onSelectProject={handleSelectProject}
                 onUpdateSettings={handleUpdateSettings}
                 onResolveApproval={handleResolveApproval}
                 onSelectTask={setSelectedTaskId}
@@ -486,6 +556,8 @@ export const App: React.FC = () => {
                   loadingOlderChat={loadingOlderChat}
                   onLoadOlderChat={handleLoadOlderChat}
                   onSendChat={handleSendChat}
+                  onCreateProject={handleCreateProject}
+                  onSelectProject={handleSelectProject}
                   onUpdateSettings={handleUpdateSettings}
                   onResolveApproval={handleResolveApproval}
                   onSelectTask={(id) => {

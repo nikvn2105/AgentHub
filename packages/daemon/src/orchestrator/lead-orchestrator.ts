@@ -24,6 +24,7 @@ import { detectRateLimitOnExit, detectStructuredRateLimit } from '../quota/parse
 import { clampHandoffLoops } from '../security/validation.js';
 import { validateWorkspaceRepoPath } from '../security/workspace-guard.js';
 import { runCriticViaCli, runLeadChatViaCli } from './lead-critic-cli.js';
+import { parseStructuredStreamCard } from './stream-cards.js';
 import { TaskSemaphore } from './task-semaphore.js';
 
 export type WsBroadcaster = (event: WsEvent) => void;
@@ -99,6 +100,38 @@ export class LeadOrchestrator {
           cwd: task.worktreePath ?? task.repoPath,
           agentToken: this.agentToken,
         }));
+  }
+
+  private emitApprovalWithChat(approval: ApprovalRequest): void {
+    this.db.upsertApproval(approval);
+    this.broadcast({ type: 'approval_created', approval });
+
+    const payload = approval.payload ?? {};
+    const lines: string[] = [
+      `[Xin phép phê duyệt] **${approval.title}**`,
+      approval.summary,
+    ];
+    if (typeof payload.repoPath === 'string' && payload.repoPath.trim()) {
+      lines.push(`Phạm vi / đường dẫn: \`${payload.repoPath}\``);
+    }
+    if (typeof payload.command === 'string' && payload.command.trim()) {
+      lines.push(`Lệnh đề xuất: \`${payload.command}\``);
+    }
+    if (typeof payload.prompt === 'string' && payload.prompt.trim()) {
+      lines.push(`Chi tiết yêu cầu:\n${payload.prompt}`);
+    }
+    lines.push('Vui lòng bấm **Duyệt & Chạy** hoặc **Từ chối** trên thẻ phê duyệt.');
+
+    const chatMsg = this.db.addChatMessage({
+      id: `chat_${crypto.randomBytes(6).toString('hex')}`,
+      role: 'lead',
+      agentId: approval.requestedByAgentId,
+      content: lines.join('\n\n'),
+      taskId: approval.taskId,
+      approvalId: approval.id,
+      createdAt: approval.createdAt,
+    });
+    this.broadcast({ type: 'chat_message', message: chatMsg });
   }
 
   flushLogs(): void {
@@ -264,8 +297,7 @@ export class LeadOrchestrator {
         resolvedScope: null,
         resolvedDeviceId: null,
       };
-      this.db.upsertApproval(approval);
-      this.broadcast({ type: 'approval_created', approval });
+      this.emitApprovalWithChat(approval);
 
       return {
         status: 'pending_approval',
@@ -347,8 +379,7 @@ export class LeadOrchestrator {
         resolvedScope: null,
         resolvedDeviceId: null,
       };
-      this.db.upsertApproval(approval);
-      this.broadcast({ type: 'approval_created', approval });
+      this.emitApprovalWithChat(approval);
 
       return {
         status: 'pending_approval',
@@ -512,7 +543,42 @@ export class LeadOrchestrator {
   ): Promise<{ exitCode: number | null; hit429: boolean; rateLimitReset: string | null }> {
     ensureProfileHome(profile);
     const cwd = task.worktreePath ?? task.repoPath;
-    const invocation = buildTaskInvocation(profile, prompt, cwd);
+    const scopedPrompt = [
+      '[QUY TẮC PHẠM VI AGENTHUB]',
+      `- Bạn ĐƯỢC PHÉP đọc mọi thông tin, tệp, log, cấu hình trên máy để điều tra và kiểm tra.`,
+      `- Bạn CHỈ ĐƯỢC thao tác (tạo/sửa/xóa tệp, chạy lệnh thay đổi trạng thái) trong thư mục dự án/worktree hiện tại: ${cwd}`,
+      `- Nếu cần thao tác NGOÀI phạm vi thư mục dự án này, KHÔNG tự thực hiện; hãy nêu rõ lời xin phép (đường dẫn, thao tác/lệnh cụ thể, lý do) trong báo cáo kết quả để người dùng phê duyệt.`,
+      `- Trả về đầy đủ toàn bộ kết quả kiểm tra, thay đổi và đề xuất xin phép (nếu có).`,
+      '',
+      prompt,
+    ].join('\n');
+
+    const profileForRun: AgentProfile =
+      profile.provider === 'claude'
+        ? {
+            ...profile,
+            cliArgs: [
+              ...profile.cliArgs,
+              '--allowedTools',
+              'Read',
+              'Glob',
+              'Grep',
+              'LS',
+              '--permission-mode',
+              'acceptEdits',
+            ],
+          }
+        : profile;
+
+    const invocation = buildTaskInvocation(profileForRun, scopedPrompt, cwd);
+    // On Windows, Codex CLI's workspace-write sandbox + approval_policy="never" blocks CreateProcess for powershell.exe/cmd.exe.
+    // Since AgentHub already isolates executor tasks inside a dedicated git worktree + approval gate, allow shell execution inside the worktree.
+    if (process.platform === 'win32' && profile.provider === 'codex') {
+      const sbIdx = invocation.args.indexOf('--sandbox');
+      if (sbIdx !== -1 && invocation.args[sbIdx + 1] === 'workspace-write') {
+        invocation.args[sbIdx + 1] = 'danger-full-access';
+      }
+    }
     if (this.agentToken) {
       invocation.env.AGENTHUB_AGENT_TOKEN = this.agentToken;
     }
@@ -781,6 +847,72 @@ export class LeadOrchestrator {
       task.updatedAt = task.completedAt;
       this.db.upsertTask(task);
       this.broadcast({ type: 'task_updated', task });
+
+      // Post full Executor output + Critic verdict back into the Chat stream
+      try {
+        const recent = this.db.getRecentTaskLogs(task.id, 300);
+        const replyBlocks: string[] = [];
+        for (const entry of recent) {
+          if (entry.stream === 'stdout') {
+            const card = parseStructuredStreamCard(entry.text, entry.timestamp);
+            if (card && (card.kind === 'text' || card.kind === 'error') && card.body.trim()) {
+              const body = card.body.trim();
+              if (replyBlocks[replyBlocks.length - 1] !== body) {
+                replyBlocks.push(body);
+              }
+            }
+          }
+        }
+        let finalReply = replyBlocks.join('\n\n');
+        if (!finalReply) {
+          finalReply = recent
+            .filter((e) => e.stream === 'stdout' && !e.text.trim().startsWith('{'))
+            .slice(-30)
+            .map((e) => e.text)
+            .join('\n')
+            .trim();
+        }
+        if (!finalReply) {
+          finalReply = recent
+            .filter((e) => e.stream === 'stderr' || e.stream === 'system')
+            .slice(-10)
+            .map((e) => `[${e.stream}] ${e.text}`)
+            .join('\n')
+            .trim();
+        }
+        const statusLabel: Record<string, string> = {
+          completed: 'Hoàn tất',
+          review_needed: 'Cần xem lại',
+          failed: 'Thất bại',
+          killed: 'Đã dừng',
+        };
+        const latestCritic = task.criticReviews[task.criticReviews.length - 1];
+        const parts = [`[${statusLabel[finalStatus] ?? finalStatus}] **${task.title}** (${task.executorAgentId})`];
+        if (finalReply) {
+          parts.push(finalReply.length > 16000 ? `${finalReply.slice(0, 16000)}\n…[đã cắt bớt do vượt 16.000 ký tự]` : finalReply);
+        }
+        if (latestCritic) {
+          const issuesText =
+            latestCritic.issues.length > 0
+              ? `\nChi tiết Critic:\n${latestCritic.issues
+                  .map((it) => (typeof it === 'string' ? `- ${it}` : `- [${it.severity}] ${it.file ? `${it.file}: ` : ''}${it.message}`))
+                  .join('\n')}`
+              : '';
+          parts.push(`Critic (${latestCritic.verdict}): ${latestCritic.summary}${issuesText}`);
+        }
+        const chatReply = this.db.addChatMessage({
+          id: `chat_${crypto.randomBytes(6).toString('hex')}`,
+          role: 'lead',
+          agentId: task.executorAgentId,
+          content: parts.join('\n\n'),
+          taskId: task.id,
+          createdAt: task.completedAt,
+        });
+        this.broadcast({ type: 'chat_message', message: chatReply });
+      } catch {
+        // Non-fatal if chat summary fails
+      }
+
       this.killedTaskIds.delete(task.id);
     }
   }
@@ -831,6 +963,16 @@ export class LeadOrchestrator {
       resolvedAt,
     });
     this.broadcast({ type: 'approval_resolved', approval: updated });
+    const resolutionMsg = this.db.addChatMessage({
+      id: `chat_${crypto.randomBytes(6).toString('hex')}`,
+      role: 'system',
+      agentId: null,
+      content: `${decision === 'approved' ? 'Đã phê duyệt' : 'Đã từ chối'} yêu cầu: "${updated.title}" (bởi ${resolvedBy}).`,
+      taskId: updated.taskId,
+      approvalId: updated.id,
+      createdAt: resolvedAt,
+    });
+    this.broadcast({ type: 'chat_message', message: resolutionMsg });
 
     if ((approval.kind === 'dispatch_task' || approval.kind === 'non_git_workspace') && approval.taskId) {
       const task = this.db.getTask(approval.taskId);
@@ -1040,8 +1182,7 @@ export class LeadOrchestrator {
       resolvedScope: null,
       resolvedDeviceId: null,
     };
-    this.db.upsertApproval(approval);
-    this.broadcast({ type: 'approval_created', approval });
+    this.emitApprovalWithChat(approval);
     return approval;
   }
 

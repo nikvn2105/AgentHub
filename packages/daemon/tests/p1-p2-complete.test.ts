@@ -413,6 +413,37 @@ describe('P1 & P2 Complete Verification Suite', () => {
     const { token: remoteToken } = (await pairRes.json()) as { token: string };
     ctx.auth.setShellPin('246810');
 
+    // Remote can switch Lead/Executor/Critic & autonomyMode via /api/session/roles, but NOT admin settings
+    const roleOk = await fetch(`${baseUrl}/api/session/roles`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${remoteToken}`,
+      },
+      body: JSON.stringify({ autonomyMode: 'supervised', executorTarget: 'codex-pool' }),
+    });
+    expect(roleOk.status).toBe(200);
+
+    const roleRejectAdminField = await fetch(`${baseUrl}/api/session/roles`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${remoteToken}`,
+      },
+      body: JSON.stringify({ allowedWorkspaceRoots: ['C:\\'] }),
+    });
+    expect(roleRejectAdminField.status).toBe(400);
+
+    const agentRoleBlocked = await fetch(`${baseUrl}/api/session/roles`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${ctx.agentToken}`,
+      },
+      body: JSON.stringify({ autonomyMode: 'autonomous' }),
+    });
+    expect(agentRoleBlocked.status).toBe(403);
+
     // D18: VAPID public key + push subscribe with remote token
     const vapidRes = await fetch(`${baseUrl}/api/push/vapid-public-key`, {
       headers: { Authorization: `Bearer ${remoteToken}` },

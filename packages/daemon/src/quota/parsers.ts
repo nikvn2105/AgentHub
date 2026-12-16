@@ -562,17 +562,139 @@ export function detectRateLimitOnExit(
   return { rateLimited: false, resetsAt: null };
 }
 
+function parseAgyUsageJson(
+  agentId: string,
+  raw: string,
+  source: QuotaSource,
+  now: Date,
+): QuotaSnapshot | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{')) return null;
+  let obj: Record<string, unknown>;
+  try {
+    obj = JSON.parse(trimmed) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+
+  const command = obj.command as Record<string, unknown> | undefined;
+  const data = command?.data as Record<string, unknown> | undefined;
+  const groups = Array.isArray(data?.groups) ? (data.groups as Array<Record<string, unknown>>) : null;
+  if (!groups || groups.length === 0) return null;
+
+  let min5hRem: number | null = null;
+  let min5hReset: string | null = null;
+  let minWeeklyRem: number | null = null;
+  let minWeeklyReset: string | null = null;
+  const groupSummaries: string[] = [];
+
+  for (const g of groups) {
+    const gName = typeof g.name === 'string' ? g.name : 'Group';
+    const buckets = Array.isArray(g.buckets) ? (g.buckets as Array<Record<string, unknown>>) : [];
+    let g5h: number | null = null;
+    let gWeekly: number | null = null;
+
+    for (const b of buckets) {
+      const win = String(b.window ?? '').toLowerCase();
+      const frac = typeof b.remaining_fraction === 'number' ? b.remaining_fraction : null;
+      if (frac === null || !Number.isFinite(frac)) continue;
+      const clampedFrac = Math.max(0, Math.min(1, frac));
+      const remPct = Math.round(clampedFrac * 1000) / 10;
+      const resetTime = typeof b.reset_time === 'string' && b.reset_time ? b.reset_time : null;
+
+      if (win === '5h') {
+        g5h = remPct;
+        if (min5hRem === null || remPct < min5hRem) {
+          min5hRem = remPct;
+          min5hReset = resetTime;
+        }
+      } else if (win === 'weekly' || win === '7d') {
+        gWeekly = remPct;
+        if (minWeeklyRem === null || remPct < minWeeklyRem) {
+          minWeeklyRem = remPct;
+          minWeeklyReset = resetTime;
+        }
+      }
+    }
+
+    const parts: string[] = [];
+    if (g5h !== null) parts.push(`5h ${Math.round(g5h)}%`);
+    if (gWeekly !== null) parts.push(`7d ${Math.round(gWeekly)}%`);
+    if (parts.length > 0) groupSummaries.push(`${gName}: ${parts.join(' / ')}`);
+  }
+
+  if (min5hRem === null && minWeeklyRem === null) return null;
+
+  const primary: QuotaWindow | null =
+    min5hRem !== null
+      ? {
+          label: '5h',
+          usedPct: Math.round((100 - min5hRem) * 10) / 10,
+          remainingPct: min5hRem,
+          windowMinutes: 300,
+          resetsAt: min5hReset,
+        }
+      : null;
+
+  const secondary: QuotaWindow | null =
+    minWeeklyRem !== null
+      ? {
+          label: '7d',
+          usedPct: Math.round((100 - minWeeklyRem) * 10) / 10,
+          remainingPct: minWeeklyRem,
+          windowMinutes: 10080,
+          resetsAt: minWeeklyReset,
+        }
+      : null;
+
+  const iso = now.toISOString();
+  const isLimited =
+    (primary !== null && primary.usedPct >= 100) ||
+    (secondary !== null && secondary.usedPct >= 100);
+
+  const windows: QuotaWindow[] = [primary, secondary].filter(
+    (w): w is QuotaWindow => w !== null,
+  );
+
+  return {
+    agentId,
+    status: isLimited ? 'rate_limited' : 'ok',
+    source,
+    confidence: 'high',
+    observedAt: iso,
+    capturedAt: iso,
+    windows,
+    primary,
+    secondary,
+    primaryUsedPct: primary ? primary.usedPct : null,
+    primaryRemainingPct: primary ? primary.remainingPct : null,
+    secondaryUsedPct: secondary ? secondary.usedPct : null,
+    secondaryRemainingPct: secondary ? secondary.remainingPct : null,
+    resetsAt: primary?.resetsAt ?? secondary?.resetsAt ?? null,
+    tokenUsage: {
+      inputTokens: 0,
+      cacheReadInputTokens: 0,
+      outputTokens: 0,
+      totalCostUsd: 0,
+    },
+  };
+}
+
 /**
  * Explicit probe output parser: only parses valid structured JSON.
  * Never uses loose "any NN%" regex that misclassifies errors as 0% used.
  */
 export function parseProviderProbeOutput(
-  _provider: AgentProvider,
+  provider: AgentProvider,
   agentId: string,
   raw: string,
   source: QuotaSource = 'probe',
   now = new Date(),
 ): QuotaSnapshot {
+  if (provider === 'agy') {
+    const agySnap = parseAgyUsageJson(agentId, raw, source, now);
+    if (agySnap) return agySnap;
+  }
   const lines = raw.split(/\r?\n/);
   let latest: QuotaSnapshot | null = null;
   for (const line of lines) {

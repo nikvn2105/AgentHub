@@ -2,15 +2,22 @@ import http from 'node:http';
 import { NextFunction, Request, Response } from 'express';
 import { HubSettings } from '@agenthub/shared';
 
-function parsePublicUrl(publicUrl?: string): URL | null {
-  if (!publicUrl || !publicUrl.trim()) return null;
-  try {
-    const parsed = new URL(publicUrl.trim());
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-    return parsed;
-  } catch {
-    return null;
+function parsePublicUrls(publicUrl?: string): URL[] {
+  if (!publicUrl || !publicUrl.trim()) return [];
+  const urls: URL[] = [];
+  for (const part of publicUrl.split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        urls.push(parsed);
+      }
+    } catch {
+      // ignore invalid entries
+    }
   }
+  return urls;
 }
 
 export function resolveRequestPort(req: http.IncomingMessage, fallbackPort: number): number {
@@ -41,8 +48,7 @@ export function getAllowedOrigins(port: number, publicUrl?: string): Set<string>
     origins.add('https://[::1]');
   }
 
-  const parsedPublic = parsePublicUrl(publicUrl);
-  if (parsedPublic) {
+  for (const parsedPublic of parsePublicUrls(publicUrl)) {
     origins.add(parsedPublic.origin.toLowerCase());
   }
 
@@ -76,8 +82,7 @@ export function getAllowedHosts(port: number, publicUrl?: string): Set<string> {
     hosts.add('[::1]');
   }
 
-  const parsedPublic = parsePublicUrl(publicUrl);
-  if (parsedPublic) {
+  for (const parsedPublic of parsePublicUrls(publicUrl)) {
     hosts.add(parsedPublic.host.toLowerCase());
     if (!parsedPublic.port) {
       hosts.add(parsedPublic.hostname.toLowerCase());

@@ -96,6 +96,30 @@ export const ROUTE_POLICIES: ReadonlyArray<RoutePolicy> = [
   // Settings (Admin-only)
   { method: 'GET', pattern: '/api/settings', allowedScopes: ['admin'], description: 'Read hub settings' },
   { method: 'PUT', pattern: '/api/settings', allowedScopes: ['admin'], description: 'Update hub settings' },
+  {
+    method: 'PUT',
+    pattern: '/api/session/roles',
+    allowedScopes: ['admin', 'remote'],
+    description: 'Switch Lead/Executor/Critic agents and autonomy mode from Desktop or paired iPhone',
+  },
+  {
+    method: 'POST',
+    pattern: '/api/projects',
+    allowedScopes: ['admin', 'remote'],
+    description: 'Create a new project folder inside AgentHub projects directory and start a fresh session',
+  },
+  {
+    method: 'POST',
+    pattern: '/api/projects/select',
+    allowedScopes: ['admin', 'remote'],
+    description: 'Switch active project workspace and reset Lead session',
+  },
+  {
+    method: 'POST',
+    pattern: '/api/skills/reload',
+    allowedScopes: ['admin', 'remote'],
+    description: 'Sync shared skills from ~/.agents/skills into all Codex and Claude profiles',
+  },
 
   // Tasks & Orchestration
   {

@@ -1,4 +1,7 @@
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { promisify } from 'node:util';
 import {
   AgentProfile,
@@ -8,6 +11,7 @@ import {
 } from '@agenthub/shared';
 import { AgentHubDatabase } from '../db/database.js';
 import { buildIsolatedEnv, parseShellCommand } from '../agents/adapters.js';
+import { resolveExecutable } from '../agents/executable.js';
 import { CodexPoolManager } from '../agents/codex-pool.js';
 import {
   computeQuotaDelta,
@@ -46,7 +50,17 @@ async function defaultProbeExecutor(
   env: Record<string, string>,
 ): Promise<ProbeExecResult> {
   try {
-    const { stdout, stderr } = await execFileAsync(command, args, {
+    let resolvedCmd = resolveExecutable(command) ?? command;
+    if (resolvedCmd === 'agy' && process.platform === 'win32') {
+      const localAgy = path.join(
+        process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
+        'agy',
+        'bin',
+        'agy.exe',
+      );
+      if (fs.existsSync(localAgy)) resolvedCmd = localAgy;
+    }
+    const { stdout, stderr } = await execFileAsync(resolvedCmd, args, {
       env,
       timeout: 12_000,
       windowsHide: true,
@@ -188,7 +202,9 @@ export class HybridQuotaEngine {
     const nowMs = now.getTime();
     const settings = this.db.getSettings();
     const staleMinutes = settings.codexPool.staleSnapshotMinutes ?? DEFAULT_STALE_SNAPSHOT_MINUTES;
-    const probeCmd = (profile.quotaProbeCommand ?? '').trim();
+    const rawProbeCmd = (profile.quotaProbeCommand ?? '').trim();
+    const probeCmd =
+      !rawProbeCmd && profile.provider === 'agy' ? 'agy usage --json' : rawProbeCmd;
 
     if (!probeCmd) {
       if (options.forceRefresh) {
