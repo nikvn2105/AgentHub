@@ -22,6 +22,7 @@ import { RightInspector } from './components/RightInspector';
 import { SettingsView } from './components/SettingsView';
 import { RemotePairingView } from './components/RemotePairingView';
 import { MobileNav, MobileTab } from './components/MobileNav';
+import { LiveAgentStrip } from './components/LiveAgentStrip';
 
 type TopView = 'command' | 'settings' | 'remote';
 
@@ -154,7 +155,7 @@ export const App: React.FC = () => {
               return {
                 ...prev,
                 chat: prev.chat.some((m) => m.id === ev.message.id)
-                  ? prev.chat
+                  ? prev.chat.map((m) => (m.id === ev.message.id ? ev.message : m))
                   : [...prev.chat, ev.message],
               };
             case 'chat_cleared':
@@ -525,6 +526,20 @@ export const App: React.FC = () => {
             Đóng
           </button>
         </div>
+      )}
+
+      {/* Live Running Agents Strip (Spot #1) */}
+      {view === 'command' && (
+        <LiveAgentStrip
+          tasks={state.tasks}
+          selectedTaskId={selectedTask?.id ?? null}
+          onSelectTask={(id) => {
+            setSelectedTaskId(id);
+            if (window.innerWidth < 768) {
+              setMobileTab('tasks');
+            }
+          }}
+        />
       )}
 
       {/* Main Content */}

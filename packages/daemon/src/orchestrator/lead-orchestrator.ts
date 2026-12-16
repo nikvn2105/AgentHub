@@ -550,6 +550,7 @@ export class LeadOrchestrator {
     task: TaskRecord,
     profile: AgentProfile,
     prompt: string,
+    onStdoutLine?: (line: string) => void,
   ): Promise<{ exitCode: number | null; hit429: boolean; rateLimitReset: string | null }> {
     ensureProfileHome(profile);
     const cwd = task.worktreePath ?? task.repoPath;
@@ -644,6 +645,7 @@ export class LeadOrchestrator {
         },
         onStdout: (line) => {
           this.appendLog(task, 'stdout', line);
+          onStdoutLine?.(line);
           const live = this.quota.ingestLiveLine(profile.id, line);
           if (live) {
             task.quotaLive = live;
@@ -706,6 +708,45 @@ export class LeadOrchestrator {
     let lastIssueSig = '';
     const maxLoops = clampHandoffLoops(task.maxHandoffLoops);
 
+    // Live chat message updated in-place as Executor streams text/actions, finalized in finally()
+    const liveChatMsgId = `chat_task_${task.id}`;
+    const liveChatCreatedAt = new Date().toISOString();
+    const liveReplyBlocks: string[] = [];
+    let liveCmdCount = 0;
+    let liveFileCount = 0;
+    let lastActivityNote = 'Đang khởi động & phân tích...';
+    let lastLiveBroadcastAt = 0;
+
+    const broadcastLiveExecutorChat = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastLiveBroadcastAt < 650) return;
+      lastLiveBroadcastAt = now;
+      const stats: string[] = [];
+      if (liveCmdCount > 0) stats.push(`${liveCmdCount} lệnh`);
+      if (liveFileCount > 0) stats.push(`${liveFileCount} file đã sửa`);
+      const statusSuffix = stats.length > 0 ? ` • ${stats.join(' • ')}` : '';
+      const header = `[Đang chạy] **${task.title}** (${currentProfile.id}${statusSuffix})`;
+      const bodyParts = [header];
+      if (liveReplyBlocks.length > 0) {
+        const joined = liveReplyBlocks.join('\n\n');
+        bodyParts.push(joined.length > 16000 ? `${joined.slice(0, 16000)}\n…[đang tiếp tục]` : joined);
+      }
+      if (lastActivityNote) {
+        bodyParts.push(`_${lastActivityNote}_`);
+      }
+      this.broadcast({
+        type: 'chat_message',
+        message: {
+          id: liveChatMsgId,
+          role: 'lead',
+          agentId: currentProfile.id,
+          content: bodyParts.join('\n\n'),
+          taskId: task.id,
+          createdAt: liveChatCreatedAt,
+        },
+      });
+    };
+
     try {
       for (let loop = 1; loop <= maxLoops; loop++) {
         if (this.killedTaskIds.has(task.id)) {
@@ -749,7 +790,31 @@ export class LeadOrchestrator {
           this.db.upsertTask(task);
           this.broadcast({ type: 'task_updated', task });
 
-          const execRes = await this.runSingleExecution(task, currentProfile, currentPrompt);
+          broadcastLiveExecutorChat(true);
+
+          const execRes = await this.runSingleExecution(task, currentProfile, currentPrompt, (line) => {
+            const card = parseStructuredStreamCard(line, new Date().toISOString());
+            if (!card) return;
+            if ((card.kind === 'text' || card.kind === 'error') && card.body.trim()) {
+              const body = card.body.trim();
+              if (liveReplyBlocks[liveReplyBlocks.length - 1] !== body) {
+                liveReplyBlocks.push(body);
+                lastActivityNote = card.kind === 'error' ? 'Gặp lỗi khi thực thi' : 'Đang tiếp tục...';
+                broadcastLiveExecutorChat(true);
+              }
+            } else if (card.kind === 'thinking') {
+              lastActivityNote = 'Đang suy nghĩ...';
+              broadcastLiveExecutorChat(false);
+            } else if (card.kind === 'shell') {
+              liveCmdCount += 1;
+              lastActivityNote = `Đang chạy: ${card.title.replace(/^Lệnh:\s*/i, '').slice(0, 72)}`;
+              broadcastLiveExecutorChat(false);
+            } else if (card.kind === 'file_edit') {
+              liveFileCount += 1;
+              lastActivityNote = `Đã sửa file (${liveFileCount} lượt thay đổi)`;
+              broadcastLiveExecutorChat(false);
+            }
+          });
           exitCode = execRes.exitCode;
           hit429 = execRes.hit429;
           rateLimitReset = execRes.rateLimitReset;
@@ -950,12 +1015,12 @@ export class LeadOrchestrator {
           parts.push(`Critic (${latestCritic.verdict}): ${latestCritic.summary}${issuesText}`);
         }
         const chatReply = this.db.addChatMessage({
-          id: `chat_${crypto.randomBytes(6).toString('hex')}`,
+          id: liveChatMsgId,
           role: 'lead',
           agentId: task.executorAgentId,
           content: parts.join('\n\n'),
           taskId: task.id,
-          createdAt: task.completedAt,
+          createdAt: liveChatCreatedAt,
         });
         this.broadcast({ type: 'chat_message', message: chatReply });
       } catch {
@@ -1331,6 +1396,8 @@ export class LeadOrchestrator {
     const dispatchMatch = effectiveUserMessage.match(/^\/(?:dispatch|run|giao)\s+([\s\S]+)$/i);
     let dispatchResult: DispatchTaskResult | undefined;
     let leadTaskId: string | null = null;
+    let leadMsgId = `msg_${crypto.randomBytes(6).toString('hex')}`;
+    let leadMsgCreatedAt = new Date().toISOString();
     let replyContent: string;
 
     if (dispatchMatch) {
@@ -1351,6 +1418,7 @@ export class LeadOrchestrator {
         process.cwd();
 
       const nowIso = new Date().toISOString();
+      leadMsgCreatedAt = nowIso;
       const leadTask: TaskRecord = {
         id: `lead_chat_${crypto.randomBytes(6).toString('hex')}`,
         title: `Lead: ${userMessage.replace(/\s+/g, ' ').trim().slice(0, 60)}`,
@@ -1379,7 +1447,6 @@ export class LeadOrchestrator {
       this.db.upsertTask(leadTask);
       this.broadcast({ type: 'task_updated', task: leadTask });
 
-      const leadMsgId = `msg_${crypto.randomBytes(6).toString('hex')}`;
       let leadReply = '';
       let leadSessionId: string | null = existingSessionId ?? null;
 
@@ -1411,16 +1478,16 @@ export class LeadOrchestrator {
             onQuotaLine: (line) => {
               this.quota.ingestLiveLine(leadProfile.id, line);
             },
-            onStreamChunk: (chunk) => {
+            onStreamChunk: (accumulatedText) => {
               this.broadcast({
                 type: 'chat_message',
                 message: {
                   id: leadMsgId,
                   role: 'lead',
                   agentId: leadProfile.id,
-                  content: chunk,
+                  content: accumulatedText,
                   taskId: leadTask.id,
-                  createdAt: new Date().toISOString(),
+                  createdAt: leadMsgCreatedAt,
                 },
               });
             },
@@ -1454,13 +1521,13 @@ export class LeadOrchestrator {
     }
 
     const leadMsg: ChatMessage = {
-      id: `msg_${crypto.randomBytes(6).toString('hex')}`,
+      id: leadMsgId,
       role: 'lead',
       agentId: settings.leadAgentId,
       content: replyContent,
       taskId: dispatchResult?.task?.id ?? leadTaskId,
       approvalId: dispatchResult?.approval?.id ?? null,
-      createdAt: new Date().toISOString(),
+      createdAt: leadMsgCreatedAt,
     };
     this.db.addChatMessage(leadMsg);
     this.broadcast({ type: 'chat_message', message: leadMsg });

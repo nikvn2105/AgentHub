@@ -7,7 +7,6 @@ import {
   Check,
   X,
   Play,
-  Bot,
   User,
   FileCode2,
   History,
@@ -18,6 +17,9 @@ import {
   ChevronUp,
   SlidersHorizontal,
   Copy,
+  Clock,
+  Terminal,
+  FilePenLine,
 } from 'lucide-react';
 import {
   AgentProfile,
@@ -29,6 +31,13 @@ import {
   TaskRecord,
 } from '@agenthub/shared';
 import { apiRequest } from '../api/client';
+import { AgentAvatar } from './AgentAvatar';
+import {
+  deriveTaskTelemetry,
+  formatDurationCompact,
+  isTaskActiveStatus,
+  useLiveClock,
+} from '../utils/agent-activity';
 
 export interface ApprovalCardProps {
   approval: ApprovalRequest;
@@ -315,6 +324,17 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [slashPaletteOpen, setSlashPaletteOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+
+  const hasActiveTasks = sending || tasks.some((t) => isTaskActiveStatus(t.status));
+  const nowMs = useLiveClock(hasActiveTasks);
+  const activeLeadTask = tasks.find(
+    (t) => t.id.startsWith('lead_chat_') && isTaskActiveStatus(t.status),
+  );
+  const activeLeadHasMsg = activeLeadTask
+    ? messages.some((m) => m.taskId === activeLeadTask.id && m.role !== 'user')
+    : false;
+  const activeLeadTel = activeLeadTask ? deriveTaskTelemetry(activeLeadTask, nowMs) : null;
+  const showPendingLeadBubble = (sending || Boolean(activeLeadTask)) && !activeLeadHasMsg;
 
   const handleCopyMessage = async (id: string, text: string) => {
     let copied = false;
@@ -788,17 +808,19 @@ export const CenterChat: React.FC<CenterChatProps> = ({
           </div>
         )}
         {messages.length === 0 && (
-          <div className="rounded-2xl border border-dashed border-hub-border bg-hub-panel/40 p-6 text-center space-y-2 max-w-lg mx-auto mt-8">
-            <Bot className="w-8 h-8 text-blue-400 mx-auto" />
+          <div className="rounded-2xl border border-dashed border-hub-border bg-hub-panel/40 p-6 text-center space-y-2.5 max-w-lg mx-auto mt-8">
+            <div className="flex justify-center">
+              <AgentAvatar agentId={settings.leadAgentId} mood="idle" size="lg" role="lead" />
+            </div>
             <h3 className="text-sm font-semibold text-slate-100">
               Trung tâm Tư vấn & Điều phối Lead Agent
             </h3>
             <p className="text-xs text-slate-400 leading-relaxed">
-              Trao đổi kiến trúc trực tiếp với Lead Agent, hoặc gõ{' '}
+              Trao đổi với Lead Agent ({settings.leadAgentId}) để tự động chia việc cho đội Executor, hoặc gõ{' '}
               <code className="px-1.5 py-0.5 rounded bg-hub-card text-blue-300">
                 /dispatch &lt;mô tả công việc&gt;
               </code>{' '}
-              để giao task vào Git Worktree cô lập.
+              để giao thẳng task vào Git Worktree cô lập.
             </p>
           </div>
         )}
@@ -806,23 +828,80 @@ export const CenterChat: React.FC<CenterChatProps> = ({
         {messages.map((msg) => {
           const isUser = msg.role === 'user';
           const linkedTask = msg.taskId ? tasks.find((t) => t.id === msg.taskId) : null;
+          const tel = linkedTask ? deriveTaskTelemetry(linkedTask, nowMs) : null;
+          const displayAgentId = msg.agentId ?? linkedTask?.executorAgentId ?? settings.leadAgentId;
+          const isLeadMsg =
+            !linkedTask || linkedTask.id.startsWith('lead_chat_') || displayAgentId === settings.leadAgentId;
+          const avatarMood = tel ? (tel.isActive ? tel.mood : tel.mood === 'error' ? 'error' : 'done') : 'idle';
           return (
             <div
               key={msg.id}
               className={`flex gap-2.5 ${isUser ? 'justify-end' : 'justify-start'}`}
             >
               {!isUser && (
-                <div className="w-7 h-7 rounded-lg bg-blue-600/20 border border-blue-500/30 flex items-center justify-center shrink-0 mt-0.5">
-                  <Bot className="w-4 h-4 text-blue-400" />
-                </div>
+                <AgentAvatar
+                  agentId={displayAgentId}
+                  mood={avatarMood}
+                  size="sm"
+                  role={displayAgentId === 'agenthub' ? 'system' : isLeadMsg ? 'lead' : 'exec'}
+                  className="mt-0.5"
+                />
               )}
               <div
                 className={`max-w-[85%] rounded-2xl px-3.5 py-2.5 text-sm space-y-2 ${
                   isUser
                     ? 'bg-blue-600 text-white'
-                    : 'bg-hub-card border border-hub-border text-slate-100'
+                    : tel?.isActive
+                      ? 'bg-hub-card border border-blue-500/50 text-slate-100 shadow-sm shadow-blue-500/10'
+                      : 'bg-hub-card border border-hub-border text-slate-100'
                 }`}
               >
+                {!isUser && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-1 border-b border-hub-border/60 text-[10px]">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="font-semibold text-slate-200 truncate">
+                        {displayAgentId === 'agenthub' ? 'AgentHub' : displayAgentId}
+                      </span>
+                      <span className="px-1.5 py-0.2 rounded bg-hub-bg/80 text-slate-400">
+                        {displayAgentId === 'agenthub' ? 'Hệ thống' : isLeadMsg ? 'Lead' : 'Executor'}
+                      </span>
+                      {tel && (
+                        <span
+                          className={`px-1.5 py-0.2 rounded-full font-medium ${
+                            tel.isActive
+                              ? 'bg-blue-500/20 text-blue-300'
+                              : tel.mood === 'error'
+                                ? 'bg-rose-500/20 text-rose-300'
+                                : 'bg-emerald-500/15 text-emerald-300'
+                          }`}
+                        >
+                          {tel.label}
+                        </span>
+                      )}
+                    </div>
+                    {tel && (
+                      <div className="flex items-center gap-2 text-slate-400 font-mono shrink-0">
+                        <span className="inline-flex items-center gap-0.5">
+                          <Clock className="w-2.5 h-2.5" />
+                          {formatDurationCompact(tel.elapsedMs, tel.isActive)}
+                        </span>
+                        {tel.commandCount > 0 && (
+                          <span className="inline-flex items-center gap-0.5 text-sky-300/90">
+                            <Terminal className="w-2.5 h-2.5" />
+                            {tel.commandCount}
+                          </span>
+                        )}
+                        {tel.fileEditCount > 0 && (
+                          <span className="inline-flex items-center gap-0.5 text-emerald-300/90">
+                            <FilePenLine className="w-2.5 h-2.5" />
+                            {tel.fileEditCount}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="whitespace-pre-wrap text-xs sm:text-sm leading-relaxed">
                   {msg.content}
                 </div>
@@ -851,18 +930,28 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                 </div>
 
                 {/* Inline Live Sub-task Card */}
-                {linkedTask && (
+                {linkedTask && tel && (
                   <button
                     type="button"
                     onClick={() => onSelectTask(linkedTask.id)}
                     className="w-full text-left rounded-xl bg-hub-bg/80 border border-hub-border hover:border-blue-500/50 p-2.5 flex items-center justify-between gap-2 transition"
                   >
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold text-blue-300 truncate">
-                        Task: {linkedTask.title}
-                      </div>
-                      <div className="text-[11px] text-slate-400">
-                        Executor: {linkedTask.executorAgentId} • Trạng thái: {linkedTask.status}
+                    <div className="flex items-center gap-2 min-w-0">
+                      <AgentAvatar
+                        agentId={linkedTask.executorAgentId}
+                        mood={tel.mood}
+                        size="xs"
+                        role={linkedTask.id.startsWith('lead_chat_') ? 'lead' : 'exec'}
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-blue-300 truncate">
+                          {linkedTask.title}
+                        </div>
+                        <div className="text-[10px] text-slate-400 truncate">
+                          {linkedTask.executorAgentId} • {tel.label} •{' '}
+                          {formatDurationCompact(tel.elapsedMs, tel.isActive)}
+                          {tel.fileEditCount > 0 ? ` • ${tel.fileEditCount} file đã viết` : ''}
+                        </div>
                       </div>
                     </div>
                     <Play className="w-4 h-4 text-blue-400 shrink-0" />
@@ -877,6 +966,45 @@ export const CenterChat: React.FC<CenterChatProps> = ({
             </div>
           );
         })}
+
+        {/* Live Lead Thinking Bubble before first text chunk arrives */}
+        {showPendingLeadBubble && (
+          <div className="flex gap-2.5 justify-start">
+            <AgentAvatar
+              agentId={activeLeadTask?.executorAgentId ?? settings.leadAgentId}
+              mood={activeLeadTel?.mood ?? 'thinking'}
+              size="sm"
+              role="lead"
+              className="mt-0.5"
+            />
+            <div className="max-w-[85%] rounded-2xl px-3.5 py-2.5 bg-hub-card border border-blue-500/50 text-slate-100 space-y-1.5 shadow-sm shadow-blue-500/10">
+              <div className="flex items-center gap-2 text-[10px]">
+                <span className="font-semibold text-slate-200">
+                  {activeLeadTask?.executorAgentId ?? settings.leadAgentId}
+                </span>
+                <span className="px-1.5 py-0.2 rounded-full bg-violet-500/20 text-violet-300 font-medium">
+                  {activeLeadTel?.label ?? 'Đang nghĩ'}
+                </span>
+                <span className="inline-flex items-center gap-0.5 font-mono text-slate-400">
+                  <Clock className="w-2.5 h-2.5" />
+                  {formatDurationCompact(activeLeadTel?.elapsedMs ?? 0, true)}
+                </span>
+              </div>
+              <div className="text-xs text-slate-300 truncate max-w-[320px]">
+                {activeLeadTel?.detail || 'Đang phân tích yêu cầu và điều phối công việc...'}
+              </div>
+              {activeLeadTask && (
+                <button
+                  type="button"
+                  onClick={() => onSelectTask(activeLeadTask.id)}
+                  className="text-[10px] text-blue-400 hover:text-blue-300 inline-flex items-center gap-1"
+                >
+                  <Play className="w-3 h-3" /> Xem trực tiếp quá trình suy nghĩ
+                </button>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Slash Command Palette + Composer */}

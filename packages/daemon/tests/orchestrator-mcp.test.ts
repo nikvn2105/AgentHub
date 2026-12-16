@@ -14,6 +14,11 @@ import { AgentProcessRunner, ProcessCallbacks } from '../src/agents/process-runn
 import { GitWorktreeManager } from '../src/git/worktree-manager.js';
 import { HybridQuotaEngine } from '../src/quota/quota-engine.js';
 import { CriticEvaluator, LeadOrchestrator } from '../src/orchestrator/lead-orchestrator.js';
+import {
+  extractTextAndSessionFromCliLine,
+  LEAD_ADMIN_SYSTEM_PROMPT_VI,
+  LEAD_SYSTEM_PROMPT_VI,
+} from '../src/orchestrator/lead-critic-cli.js';
 import { TaskSemaphore } from '../src/orchestrator/task-semaphore.js';
 import { createAgentHubServer, type AgentHubServerContext } from '../src/server/app.js';
 
@@ -442,5 +447,69 @@ describe('MCP SDK Streamable HTTP, Lead/Critic CLI, Permissions & Hard Limits', 
     await secondPromise;
     expect(order).toEqual(['start-1', 'start-2']);
     expect(sem.getActiveCounts()).toEqual({ global: 0, queued: 0 });
+  });
+
+  it('streams Lead replies live under the same message ID, skips Codex reasoning in chat text, and enforces delegation prompt', async () => {
+    expect(LEAD_SYSTEM_PROMPT_VI).toContain('dispatch_task');
+    expect(LEAD_ADMIN_SYSTEM_PROMPT_VI).toContain('dispatch_task');
+    expect(
+      extractTextAndSessionFromCliLine(
+        JSON.stringify({ type: 'item.completed', item: { type: 'reasoning', text: 'internal thought' } }),
+      ).text,
+    ).toBeUndefined();
+    expect(
+      extractTextAndSessionFromCliLine(
+        JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Đã chia 2 task' } }),
+      ).text,
+    ).toBe('Đã chia 2 task');
+
+    const db = await AgentHubDatabase.create(null);
+    db.saveSettings({
+      ...db.getSettings(),
+      leadAgentId: 'codex-1',
+      allowedWorkspaceRoots: [tmpDir],
+    });
+    const pool = new CodexPoolManager(db);
+    const quota = new HybridQuotaEngine(db, pool);
+    const runner = new FakeCliRunner();
+    runner.responder = (_req, callbacks) => {
+      setTimeout(() => {
+        callbacks.onStdout(
+          JSON.stringify({ type: 'item.completed', item: { type: 'reasoning', text: 'hidden thinking' } }),
+        );
+        callbacks.onStdout(
+          JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Bước 1: khảo sát.' } }),
+        );
+        callbacks.onStdout(
+          JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Bước 2: đã chia việc.' } }),
+        );
+        callbacks.onExit(0, null);
+      }, 10);
+    };
+
+    const broadcastedChat: Array<{ id: string; content: string }> = [];
+    const orch = new LeadOrchestrator(
+      db,
+      pool,
+      quota,
+      new GitWorktreeManager(),
+      runner,
+      (ev) => {
+        if (ev.type === 'chat_message' && ev.message.role === 'lead') {
+          broadcastedChat.push({ id: ev.message.id, content: ev.message.content });
+        }
+      },
+    );
+
+    const res = await orch.handleLeadChat('Hãy sửa lỗi và chia việc');
+    expect(broadcastedChat.length).toBeGreaterThanOrEqual(3);
+    // All live stream chunks and the final persisted message share the EXACT same ID
+    const uniqueIds = new Set(broadcastedChat.map((m) => m.id));
+    expect(uniqueIds.size).toBe(1);
+    expect(broadcastedChat[0].id).toBe(res.leadMsg.id);
+    expect(broadcastedChat[0].content).toBe('Bước 1: khảo sát.');
+    expect(res.leadMsg.content).toBe('Bước 1: khảo sát.\n\nBước 2: đã chia việc.');
+    expect(res.leadMsg.content).not.toContain('hidden thinking');
+    db.close();
   });
 });

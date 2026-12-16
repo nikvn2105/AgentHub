@@ -15,6 +15,8 @@ import {
   ChevronDown,
   ChevronUp,
   Search,
+  Clock,
+  FilePenLine,
 } from 'lucide-react';
 import {
   ApplyResultMode,
@@ -25,6 +27,13 @@ import {
   TaskRecord,
 } from '@agenthub/shared';
 import { apiRequest, setShellToken } from '../api/client';
+import { AgentAvatar } from './AgentAvatar';
+import {
+  deriveTaskTelemetry,
+  formatDurationCompact,
+  isTaskActiveStatus,
+  useLiveClock,
+} from '../utils/agent-activity';
 
 function parseStreamCardClient(entry: TaskLogEntry): StructuredStreamCard | null {
   const trimmed = entry.text.trim();
@@ -356,6 +365,12 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     return [...tasks].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
   }, [tasks]);
 
+  const anyActiveTask = useMemo(
+    () => Boolean((task && isTaskActiveStatus(task.status)) || tasks.some((t) => isTaskActiveStatus(t.status))),
+    [task, tasks],
+  );
+  const nowMs = useLiveClock(anyActiveTask);
+
   const visibleTasks = useMemo(() => {
     const q = taskSearch.trim().toLowerCase();
     const filtered = q
@@ -465,6 +480,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           <div className={`space-y-1 ${tasksExpanded ? 'max-h-48 overflow-y-auto pr-0.5' : ''}`}>
             {visibleTasks.map((t) => {
               const badge = taskStatusBadge(t.status);
+              const tel = deriveTaskTelemetry(t, nowMs);
               const selected = t.id === task.id;
               return (
                 <button
@@ -477,14 +493,27 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       : 'bg-hub-card/40 border-hub-border/60 hover:bg-hub-card'
                   }`}
                 >
-                  <div className="min-w-0">
-                    <div className="text-[11px] font-medium text-slate-100 truncate">{t.title}</div>
-                    <div className="text-[10px] text-slate-400 truncate">
-                      {t.executorAgentId} • Vòng {t.handoffLoop}/{t.maxHandoffLoops}
+                  <div className="flex items-center gap-2 min-w-0">
+                    <AgentAvatar
+                      agentId={t.executorAgentId}
+                      mood={tel.mood}
+                      size="xs"
+                      role={t.id.startsWith('lead_chat_') ? 'lead' : 'exec'}
+                    />
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-medium text-slate-100 truncate">{t.title}</div>
+                      <div className="text-[10px] text-slate-400 truncate flex items-center gap-1.5">
+                        <span>{t.executorAgentId}</span>
+                        <span>•</span>
+                        <span className="font-mono">{formatDurationCompact(tel.elapsedMs, tel.isActive)}</span>
+                        {tel.fileEditCount > 0 && (
+                          <span className="text-emerald-300">• {tel.fileEditCount} file</span>
+                        )}
+                      </div>
                     </div>
                   </div>
                   <span className={`text-[10px] px-1.5 py-0.5 rounded border shrink-0 ${badge.cls}`}>
-                    {badge.text}
+                    {tel.isActive ? tel.label : badge.text}
                   </span>
                 </button>
               );
@@ -496,35 +525,89 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
         </div>
       )}
 
-      {/* Header */}
-      <div className="p-3 border-b border-hub-border flex items-center justify-between gap-2 shrink-0">
-        <div className="min-w-0">
-          <div className="text-xs font-semibold text-slate-100 truncate">{task.title}</div>
-          <div className="text-[10px] text-slate-400 truncate">
-            {task.executorAgentId} • {task.branchName ?? 'workspace'}
+      {/* Header with Live Animated Dot Avatar + Telemetry */}
+      {(() => {
+        const activeTaskForTelemetry: TaskRecord = { ...task, logs: mergedLogs };
+        const tel = deriveTaskTelemetry(activeTaskForTelemetry, nowMs);
+        const isLead = task.id.startsWith('lead_chat_');
+        return (
+          <div className="p-3 border-b border-hub-border space-y-2 shrink-0">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <AgentAvatar
+                  agentId={task.executorAgentId}
+                  mood={tel.mood}
+                  size="lg"
+                  role={isLead ? 'lead' : 'exec'}
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-100 truncate">{task.title}</div>
+                  <div className="flex flex-wrap items-center gap-1.5 mt-0.5 text-[10px]">
+                    <span className="text-slate-300 font-medium">{task.executorAgentId}</span>
+                    <span
+                      className={`px-1.5 py-0.2 rounded-full font-semibold ${
+                        tel.isActive
+                          ? 'bg-blue-500/20 text-blue-300'
+                          : tel.mood === 'error'
+                            ? 'bg-rose-500/20 text-rose-300'
+                            : 'bg-emerald-500/15 text-emerald-300'
+                      }`}
+                    >
+                      {tel.label}
+                    </span>
+                    <span className="inline-flex items-center gap-0.5 font-mono text-slate-300">
+                      <Clock className="w-3 h-3 text-slate-400" />
+                      {formatDurationCompact(tel.elapsedMs, tel.isActive)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (confirmKill) {
+                    setConfirmKill(false);
+                    void onKillTask(task.id);
+                  } else {
+                    setConfirmKill(true);
+                    window.setTimeout(() => setConfirmKill(false), 4000);
+                  }
+                }}
+                className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1 shrink-0 ${
+                  confirmKill
+                    ? 'bg-rose-600 border-amber-300 text-white animate-pulse'
+                    : 'bg-rose-600/20 hover:bg-rose-600/30 border-rose-500/40 text-rose-300'
+                }`}
+                title="Bấm 2 lần để xác nhận dừng tiến trình"
+              >
+                <OctagonX className="w-3.5 h-3.5" /> {confirmKill ? 'Xác nhận dừng?' : 'Dừng'}
+              </button>
+            </div>
+
+            {/* Live activity summary bar (commands, files edited, current action) */}
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] rounded-lg bg-hub-bg/70 border border-hub-border/80 px-2.5 py-1.5">
+              <span className="text-slate-300 truncate max-w-[210px]" title={tel.detail}>
+                {tel.detail || (task.branchName ?? 'workspace')}
+              </span>
+              <div className="flex items-center gap-2 shrink-0 font-mono">
+                <span className="inline-flex items-center gap-1 text-sky-300" title="Số lệnh đã chạy">
+                  <Terminal className="w-3 h-3" /> {tel.commandCount} lệnh
+                </span>
+                <span
+                  className="inline-flex items-center gap-1 text-emerald-300"
+                  title={
+                    tel.editedFiles.length > 0
+                      ? `Đã viết: ${tel.editedFiles.join(', ')}`
+                      : 'Số lượt sửa tệp'
+                  }
+                >
+                  <FilePenLine className="w-3 h-3" /> {tel.fileEditCount} file
+                </span>
+              </div>
+            </div>
           </div>
-        </div>
-        <button
-          type="button"
-          onClick={() => {
-            if (confirmKill) {
-              setConfirmKill(false);
-              void onKillTask(task.id);
-            } else {
-              setConfirmKill(true);
-              window.setTimeout(() => setConfirmKill(false), 4000);
-            }
-          }}
-          className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1 shrink-0 ${
-            confirmKill
-              ? 'bg-rose-600 border-amber-300 text-white animate-pulse'
-              : 'bg-rose-600/20 hover:bg-rose-600/30 border-rose-500/40 text-rose-300'
-          }`}
-          title="Bấm 2 lần để xác nhận dừng tiến trình"
-        >
-          <OctagonX className="w-3.5 h-3.5" /> {confirmKill ? 'Xác nhận dừng?' : 'Dừng'}
-        </button>
-      </div>
+        );
+      })()}
 
       {/* Tabs */}
       <div className="grid grid-cols-4 border-b border-hub-border bg-hub-bg/60 text-[11px] shrink-0">

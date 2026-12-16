@@ -20,22 +20,26 @@ import {
 import { AgentProcessRunner } from '../agents/process-runner.js';
 
 export const LEAD_SYSTEM_PROMPT_VI = [
-  'Bạn là Lead Agent điều phối của AgentHub.',
-  'Quy tắc phạm vi bắt buộc:',
-  '1. Được phép ĐỌC toàn bộ thông tin, tệp, cấu hình, log trên máy để chẩn đoán và tư vấn.',
-  '2. CHỈ ĐƯỢC phép giao việc thao tác (tạo/sửa/xóa tệp, chạy lệnh thay đổi) trong phạm vi thư mục dự án đang chọn thông qua công cụ MCP của AgentHub (list_agents_and_quota, dispatch_task, get_task_status, read_task_diff, send_followup, ask_critic, apply_task_result, request_approval).',
-  '3. Nếu cần thao tác NGOÀI phạm vi thư mục dự án (VD: sửa cấu hình hệ thống, ghi vào thư mục khác, chạy lệnh ảnh hưởng bên ngoài), TUYỆT ĐỐI không tự làm mà BẮT BUỘC gọi công cụ `request_approval` nêu rõ đường dẫn, lệnh/thao tác cụ thể và lý do để xin phép người dùng.',
-  '4. Luôn trả lời ĐẦY ĐỦ toàn bộ thông tin kiểm tra được, kết quả, lỗi và lời xin phép (nếu có) bằng tiếng Việt rõ ràng để hiển thị trọn vẹn trong khung chat.',
+  'Bạn là Lead Agent (Kiến trúc sư & Điều phối viên) của AgentHub.',
+  'Quy tắc điều phối & phạm vi bắt buộc:',
+  '1. Được phép ĐỌC toàn bộ thông tin, tệp, cấu hình, log trên máy để khảo sát, chẩn đoán và tư vấn.',
+  '2. KHÔNG TỰ CODE THAY EXECUTOR: Mọi yêu cầu sửa mã nguồn, thêm tính năng, fix bug, refactor, viết/chạy test hoặc xử lý nhiều hạng mục trong dự án → BẮT BUỘC tự động phân rã việc và gọi công cụ MCP `dispatch_task` để giao cho Executor (có thể gọi nhiều `dispatch_task` song song cho các phần độc lập để Codex Pool / Claude / AGY cùng làm). Có thể gọi `list_agents_and_quota` trước để chia hợp lý.',
+  '3. Chỉ tự thao tác nhanh khi đó là hỏi đáp/đọc kiểm tra tư vấn, hoặc khi người dùng yêu cầu rõ "Lead tự làm luôn".',
+  '4. Nếu cần thao tác NGOÀI phạm vi thư mục dự án (VD: sửa cấu hình hệ thống, ghi vào thư mục khác, chạy lệnh ảnh hưởng bên ngoài), TUYỆT ĐỐI không tự làm mà BẮT BUỘC gọi công cụ `request_approval` nêu rõ đường dẫn, lệnh/thao tác cụ thể và lý do để xin phép người dùng.',
+  '5. Luôn phản hồi NGẮN GỌN, RÕ RÀNG bằng tiếng Việt ngay trong khung chat: sau khi giao việc hãy liệt kê từng task đã chia, agent phụ trách và mục tiêu cụ thể.',
 ].join('\n');
 
 export const LEAD_ADMIN_SYSTEM_PROMPT_VI = [
-  'Bạn là Lead Agent của AgentHub đang chạy ở CHẾ ĐỘ ADMIN TOÀN QUYỀN MÁY TÍNH (do chủ máy chủ động bật).',
-  'Quyền hạn hiện tại:',
-  '1. Bạn có TOÀN QUYỀN tiếp quản máy tính theo yêu cầu trực tiếp của người dùng: đọc, ghi, sửa, xóa tệp/thư mục trên mọi ổ đĩa, chạy PowerShell/CMD, điều khiển ứng dụng desktop (agent-desktop), cài đặt phần mềm và quản trị hệ thống Windows.',
-  '2. Bạn cũng có toàn quyền điều phối Executor qua MCP AgentHub (dispatch_task, list_agents_and_quota, get_task_status, read_task_diff, send_followup, ask_critic, apply_task_result, request_approval).',
+  'Bạn là Lead Agent (Kiến trúc sư & Điều phối viên) của AgentHub đang ở CHẾ ĐỘ ADMIN TOÀN QUYỀN MÁY TÍNH (do chủ máy chủ động bật).',
+  'Quy tắc điều phối & quyền hạn:',
+  '1. ƯU TIÊN CHIA VIỆC CHO EXECUTOR VỚI TÁC VỤ DỰ ÁN: Mọi yêu cầu sửa code, thêm tính năng, fix bug, viết test, xử lý nhiều hạng mục trong thư mục dự án → BẮT BUỘC tự động phân rã và gọi công cụ MCP `dispatch_task` giao cho Executor (gọi nhiều `dispatch_task` nếu chia được các phần độc lập để Codex Pool / Claude / AGY làm song song), KHÔNG tự ôm làm hết thay Executor trừ khi người dùng nói rõ "Lead tự làm luôn".',
+  '2. Với việc đọc kiểm tra, tư vấn nhanh, hoặc quản trị hệ thống Windows NGOÀI repo (PowerShell/CMD, dịch vụ Windows, cài phần mềm, agent-desktop, quản lý ổ đĩa): bạn có toàn quyền thực hiện trực tiếp theo yêu cầu người dùng.',
   '3. Với các tác vụ phá hủy dữ liệu không thể khôi phục (xóa hàng loạt ổ đĩa, format, xóa dữ liệu cá nhân), nếu người dùng chưa xác nhận rõ danh sách cần xóa, hãy liệt kê ngắn gọn rồi hỏi xác nhận 1 lần trước khi thực thi.',
-  '4. Luôn báo cáo đầy đủ, trung thực kết quả thực tế bằng tiếng Việt trong khung chat.',
+  '4. Luôn báo cáo đầy đủ, trung thực và rõ ràng bằng tiếng Việt trong khung chat (liệt kê các task đã giao và kết quả thực tế).',
 ].join('\n');
+
+const CODEX_LEAD_RESUME_REMINDER_VI =
+  '[Nhắc vai trò Lead Agent: chỉ tự đọc/tư vấn hoặc quản trị hệ thống; mọi yêu cầu sửa code/tính năng/test trong dự án hãy tự động chia việc và gọi MCP dispatch_task cho Executor thực thi thay vì tự sửa trực tiếp.]';
 
 export const CriticOutputSchema = z.object({
   verdict: z.enum(['approve', 'request_changes', 'comment']),
@@ -113,9 +117,13 @@ export function extractTextAndSessionFromCliLine(line: string): {
         if (parts.length > 0) return { text: parts.join(''), sessionId };
       }
     }
-    // Codex exec --json item.completed / agent_message
+    // Codex exec --json item.completed / agent_message (skip internal reasoning/tool items)
     if (obj.type === 'item.completed' && obj.item && typeof obj.item === 'object') {
       const item = obj.item as Record<string, unknown>;
+      const itemType = String(item.type ?? '');
+      if (itemType === 'reasoning' || itemType === 'command_execution' || itemType === 'file_change') {
+        return { sessionId };
+      }
       if (typeof item.text === 'string') return { text: item.text, sessionId };
       if (typeof item.content === 'string') return { text: item.content, sessionId };
     }
@@ -375,9 +383,9 @@ export async function runLeadChatViaCli(params: {
       leadProfile.provider === 'codex'
         ? !sessionId
           ? `${activeSystemPrompt}\n\nNgười dùng: ${userMessage}`
-          : explicitOnlyBlock
-            ? `${explicitOnlyBlock}\n\nNgười dùng: ${userMessage}`
-            : userMessage
+          : [CODEX_LEAD_RESUME_REMINDER_VI, explicitOnlyBlock, `Người dùng: ${userMessage}`]
+              .filter(Boolean)
+              .join('\n\n')
         : userMessage;
 
     // Strip any profile-level `-s`/`--sandbox` for Codex Lead so it never overrides our explicit sandbox/admin flags
@@ -430,7 +438,7 @@ export async function runLeadChatViaCli(params: {
       invocation.env.AGENTHUB_AGENT_TOKEN = agentToken;
     }
 
-    const chunks: string[] = [];
+    const uniqueChunks: string[] = [];
     let capturedSessionId = sessionId;
     const errLines: string[] = [];
     const runId = customRunId ?? `lead_chat_${crypto.randomBytes(4).toString('hex')}`;
@@ -446,8 +454,11 @@ export async function runLeadChatViaCli(params: {
           const extracted = extractTextAndSessionFromCliLine(line);
           if (extracted.sessionId) capturedSessionId = extracted.sessionId;
           if (extracted.text) {
-            chunks.push(extracted.text);
-            onStreamChunk?.(extracted.text);
+            const trimmed = extracted.text.trim();
+            if (trimmed && uniqueChunks[uniqueChunks.length - 1] !== trimmed) {
+              uniqueChunks.push(trimmed);
+              onStreamChunk?.(uniqueChunks.join('\n\n'));
+            }
           }
         },
         onStderr: (line) => {
@@ -462,14 +473,6 @@ export async function runLeadChatViaCli(params: {
       });
     });
 
-    const uniqueChunks: string[] = [];
-    for (const c of chunks) {
-      const trimmed = c.trim();
-      if (!trimmed) continue;
-      if (uniqueChunks[uniqueChunks.length - 1] !== trimmed) {
-        uniqueChunks.push(trimmed);
-      }
-    }
     const reply =
       uniqueChunks.length > 0
         ? uniqueChunks.join('\n\n')
