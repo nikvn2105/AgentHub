@@ -514,6 +514,14 @@ export class LeadOrchestrator {
     ensureProfileHome(profile);
     const cwd = task.worktreePath ?? task.repoPath;
     const invocation = buildTaskInvocation(profile, prompt, cwd);
+    // On Windows, Codex CLI's workspace-write sandbox + approval_policy="never" blocks CreateProcess for powershell.exe/cmd.exe.
+    // Since AgentHub already isolates executor tasks inside a dedicated git worktree + approval gate, allow shell execution inside the worktree.
+    if (process.platform === 'win32' && profile.provider === 'codex') {
+      const sbIdx = invocation.args.indexOf('--sandbox');
+      if (sbIdx !== -1 && invocation.args[sbIdx + 1] === 'workspace-write') {
+        invocation.args[sbIdx + 1] = 'danger-full-access';
+      }
+    }
     if (this.agentToken) {
       invocation.env.AGENTHUB_AGENT_TOKEN = this.agentToken;
     }
