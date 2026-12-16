@@ -48,28 +48,34 @@ export class LocalMcpServer {
       'dispatch_task',
       {
         description:
-          'Giao một task code cho Executor (hoặc codex-pool) trong git worktree riêng. Tuân thủ Autonomy Mode (advisory & supervised tạo ApprovalRequest chờ duyệt, autonomous chạy vòng lặp Executor->Critic có rào chắn).',
+          'Giao một task code cho Executor (hoặc codex-pool) trong git worktree riêng. Lead nên tự đề xuất model (ưu tiên gpt-6.2-sol, claude-opus-5-5, gemini-4-neon-high) và reasoningEffort phù hợp độ khó.',
         inputSchema: {
           title: z.string().min(1, 'title không được rỗng'),
           prompt: z.string().min(1, 'prompt không được rỗng'),
           repoPath: z.string().optional(),
           executorTarget: z.string().optional(),
           criticAgentId: z.string().optional(),
+          model: z.string().optional(),
+          reasoningEffort: z.enum(['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).optional(),
+          modelReason: z.string().optional(),
         },
       },
-      async ({ title, prompt, repoPath, executorTarget, criticAgentId }) => {
+      async ({ title, prompt, repoPath, executorTarget, criticAgentId, model, reasoningEffort, modelReason }) => {
         const res = await this.orchestrator.dispatchTask({
           title,
           prompt,
           repoPath,
           executorTarget,
           criticAgentId,
+          model,
+          reasoningEffort,
+          modelReason,
         });
         return textResult({
           ...res,
           nextStepHint:
             res.status === 'dispatched'
-              ? 'Task đã được đưa vào chạy nền và AgentHub tự stream kết quả trực tiếp vào khung chat. Sau khi gọi xong các dispatch_task cần thiết, hãy báo danh sách task đã giao và kết thúc lượt ngay (không gọi lặp get_task_status để chờ).'
+              ? 'Task đã được đưa vào chạy nền và AgentHub tự stream kết quả trực tiếp vào khung chat. Sau khi gọi xong các dispatch_task cần thiết, hãy báo danh sách task đã giao (kèm model & mức tư duy) và kết thúc lượt ngay (không gọi lặp get_task_status để chờ).'
               : undefined,
         });
       },

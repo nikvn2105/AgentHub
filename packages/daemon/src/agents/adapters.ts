@@ -1,5 +1,106 @@
 import fs from 'node:fs';
-import { AgentProfile } from '@agenthub/shared';
+import {
+  AgentProfile,
+  AgentProvider,
+  PROVIDER_MODEL_CATALOG,
+  PROVIDER_PRIORITY_MODEL,
+  ReasoningEffort,
+} from '@agenthub/shared';
+
+const VALID_EFFORTS = new Set<ReasoningEffort>([
+  'auto',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+]);
+
+export function resolveEffectiveModelAndEffort(
+  provider: AgentProvider,
+  requestedModel?: string | null,
+  requestedEffort?: ReasoningEffort | null,
+): { model: string | null; effort: Exclude<ReasoningEffort, 'auto'> | null } {
+  const catalog = PROVIDER_MODEL_CATALOG[provider] ?? [];
+  const priorityModel = PROVIDER_PRIORITY_MODEL[provider] || null;
+
+  const rawModel = (requestedModel ?? '').trim();
+  let model: string | null = null;
+  if (!rawModel || rawModel.toLowerCase() === 'auto') {
+    model = priorityModel;
+  } else {
+    const inCatalog = catalog.some((m) => m.id.toLowerCase() === rawModel.toLowerCase());
+    // Prevent cross-provider mismatch (e.g. passing claude-opus-5-5 to codex CLI)
+    const looksWrongProvider =
+      (provider === 'codex' && /^(claude-|gemini-|opus|sonnet|haiku)/i.test(rawModel)) ||
+      (provider === 'claude' && /^(gpt-|gemini-|codex-)/i.test(rawModel)) ||
+      (provider === 'agy' && /^(gpt-|codex-)/i.test(rawModel));
+    model = inCatalog ? rawModel : looksWrongProvider ? priorityModel : rawModel;
+  }
+
+  const rawEffort = (requestedEffort ?? 'auto') as ReasoningEffort;
+  let effort: Exclude<ReasoningEffort, 'auto'> | null =
+    VALID_EFFORTS.has(rawEffort) && rawEffort !== 'auto' ? rawEffort : null;
+
+  // Map unsupported highest effort cleanly per provider
+  if (effort === 'ultra' && (provider === 'claude' || provider === 'agy')) {
+    effort = 'max';
+  }
+
+  // AGY neon/carbon/hydrogen models encode effort in their slug (e.g. gemini-4-neon-xhigh)
+  if (provider === 'agy' && model && effort && /^gemini-4-(neon|carbon|hydrogen)-/i.test(model)) {
+    const family = model.match(/^gemini-4-(neon|carbon|hydrogen)-/i)![1].toLowerCase();
+    const mappedTier =
+      effort === 'max'
+        ? family === 'carbon'
+          ? 'high'
+          : 'xhigh'
+        : effort === 'xhigh' && family === 'carbon'
+          ? 'high'
+          : effort;
+    model = `gemini-4-${family}-${mappedTier}`;
+  }
+
+  return { model, effort };
+}
+
+export function buildModelAndEffortArgs(
+  provider: AgentProvider,
+  model: string | null,
+  effort: Exclude<ReasoningEffort, 'auto'> | null,
+): string[] {
+  const out: string[] = [];
+  if (provider === 'codex') {
+    if (model) out.push('-m', model);
+    if (effort) out.push('-c', `model_reasoning_effort=${JSON.stringify(effort)}`);
+  } else if (provider === 'claude') {
+    if (model) out.push('--model', model);
+    if (effort) out.push('--effort', effort === 'ultra' ? 'max' : effort);
+  } else if (provider === 'agy') {
+    if (model) out.push('--model', model);
+    if (effort) out.push('--effort', effort === 'ultra' ? 'max' : effort);
+  }
+  return out;
+}
+
+export function stripExistingModelAndEffortArgs(args: string[]): string[] {
+  const cleaned: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '-m' || arg === '--model' || arg === '--effort') {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('--model=') || arg.startsWith('--effort=')) continue;
+    if (arg === '-c' && i + 1 < args.length && /^model_reasoning_effort\s*=/.test(args[i + 1])) {
+      i += 1;
+      continue;
+    }
+    cleaned.push(arg);
+  }
+  return cleaned;
+}
 
 export interface CommandInvocation {
   command: string;

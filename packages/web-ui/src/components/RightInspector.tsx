@@ -582,6 +582,17 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       <Clock className="w-3 h-3 text-slate-400" />
                       {formatDurationCompact(tel.elapsedMs, tel.isActive)}
                     </span>
+                    {task.model && task.model !== 'auto' && (
+                      <span
+                        className="px-1.5 py-0.2 rounded bg-purple-500/15 border border-purple-500/30 font-mono text-purple-200"
+                        title={task.modelReason ?? `Model: ${task.model}`}
+                      >
+                        {task.model}
+                        {task.reasoningEffort && task.reasoningEffort !== 'auto'
+                          ? ` • ${task.reasoningEffort}`
+                          : ''}
+                      </span>
+                    )}
                     {ctxInfo && (
                       <span
                         className={`inline-flex items-center gap-0.5 font-mono font-semibold ${ctxInfo.toneClass}`}

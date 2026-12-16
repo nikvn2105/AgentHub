@@ -1,4 +1,12 @@
 export type AgentProvider = 'codex' | 'agy' | 'claude' | 'custom';
+export type ReasoningEffort = 'auto' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+
+export interface ProviderModelOption {
+  id: string;
+  label: string;
+  priority?: boolean;
+  efforts: Exclude<ReasoningEffort, 'auto'>[];
+}
 
 export type PoolStrategy = 'highest_remaining' | 'soonest_reset' | 'round_robin';
 
@@ -195,6 +203,9 @@ export interface TaskRecord {
   leadAgentId: string;
   executorAgentId: string;
   criticAgentId: string | null;
+  model?: string | null;
+  reasoningEffort?: ReasoningEffort | null;
+  modelReason?: string | null;
   status: TaskStatus;
   process?: TaskProcessInfo;
   autonomyMode: AutonomyMode;
@@ -281,6 +292,10 @@ export interface HubSettings {
   leadAgentId: string;
   criticAgentId: string;
   executorTarget: string; // 'codex-pool' or specific agent id
+  leadModel?: string; // 'auto' or explicit model slug
+  leadReasoningEffort?: ReasoningEffort;
+  executorModel?: string; // 'auto' (Lead proposes) or explicit model slug
+  executorReasoningEffort?: ReasoningEffort;
   autonomyMode: AutonomyMode;
   maxHandoffLoops: number;
   maxConcurrentTasks?: number;

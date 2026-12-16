@@ -27,13 +27,18 @@ import {
 } from 'lucide-react';
 import {
   AgentProfile,
+  AgentProvider,
   ApprovalRequest,
   AutonomyMode,
   ChatAttachment,
   ChatMessage,
   DiffFileSummary,
   HubSettings,
+  PROVIDER_MODEL_CATALOG,
+  PROVIDER_PRIORITY_MODEL,
   QuotaSnapshot,
+  REASONING_EFFORT_OPTIONS,
+  ReasoningEffort,
   TaskRecord,
 } from '@agenthub/shared';
 import { apiRequest, uploadMediaFile } from '../api/client';
@@ -87,6 +92,9 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onResolve 
       : typeof payload.estimatedQuota === 'string'
         ? payload.estimatedQuota
         : 'Theo dõi tự động (rollout/stream)';
+  const proposedModel = typeof payload.model === 'string' ? payload.model : null;
+  const proposedEffort = typeof payload.reasoningEffort === 'string' ? payload.reasoningEffort : null;
+  const proposedReason = typeof payload.modelReason === 'string' ? payload.modelReason : null;
   const diffFiles = Array.isArray(payload.diffFiles)
     ? (payload.diffFiles as DiffFileSummary[])
     : [];
@@ -182,6 +190,18 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onResolve 
           <span className="text-slate-500">Ước lượng quota: </span>
           <span className="text-slate-300">{quotaEstimate}</span>
         </div>
+        {(proposedModel || proposedEffort) && (
+          <div className="sm:col-span-2 truncate" title={proposedReason ?? undefined}>
+            <span className="text-slate-500">Model & Tư duy: </span>
+            <span className="font-mono text-purple-300">
+              {proposedModel || 'auto'}
+              {proposedEffort ? ` • ${proposedEffort}` : ''}
+            </span>
+            {proposedReason && (
+              <span className="text-slate-400"> — {proposedReason}</span>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Full Prompt */}
@@ -735,7 +755,21 @@ export const CenterChat: React.FC<CenterChatProps> = ({
           </form>
         )}
 
-        {controlsExpanded && (
+        {controlsExpanded && (() => {
+          const leadProf = profiles.find((p) => p.id === settings.leadAgentId);
+          const leadProvider: AgentProvider = leadProf?.provider ?? 'codex';
+          const execProf =
+            settings.executorTarget === 'codex-pool'
+              ? null
+              : profiles.find((p) => p.id === settings.executorTarget);
+          const execProvider: AgentProvider =
+            settings.executorTarget === 'codex-pool' ? 'codex' : execProf?.provider ?? 'codex';
+          const leadModels = PROVIDER_MODEL_CATALOG[leadProvider] ?? [];
+          const execModels = PROVIDER_MODEL_CATALOG[execProvider] ?? [];
+          const leadPriority = PROVIDER_PRIORITY_MODEL[leadProvider] || 'mặc định';
+          const execPriority = PROVIDER_PRIORITY_MODEL[execProvider] || 'mặc định';
+
+          return (
           <div className="space-y-2.5 pt-1">
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
               <label className="flex flex-col gap-1">
@@ -744,7 +778,9 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                 </span>
                 <select
                   value={settings.leadAgentId}
-                  onChange={(e) => void onUpdateSettings({ leadAgentId: e.target.value })}
+                  onChange={(e) =>
+                    void onUpdateSettings({ leadAgentId: e.target.value, leadModel: 'auto' })
+                  }
                   className="rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100"
                 >
                   {profiles.map((p) => (
@@ -761,7 +797,9 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                 </span>
                 <select
                   value={settings.executorTarget}
-                  onChange={(e) => void onUpdateSettings({ executorTarget: e.target.value })}
+                  onChange={(e) =>
+                    void onUpdateSettings({ executorTarget: e.target.value, executorModel: 'auto' })
+                  }
                   className="rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100"
                 >
                   <option value="codex-pool">Codex Pool (Tự xoay 5 tài khoản)</option>
@@ -789,6 +827,83 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                   ))}
                 </select>
               </label>
+            </div>
+
+            {/* Model & Reasoning Effort selectors for Lead and Executor */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+              <div className="rounded-xl bg-hub-bg/75 border border-hub-border p-2 space-y-1.5">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-blue-300">
+                  Lead: Model & Mức tư duy
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <select
+                    value={settings.leadModel ?? 'auto'}
+                    onChange={(e) => void onUpdateSettings({ leadModel: e.target.value })}
+                    className="rounded-lg bg-hub-card border border-hub-border px-2 py-1 text-[11px] text-slate-100"
+                    title="Model cho Lead Agent"
+                  >
+                    <option value="auto">Tự động ({leadPriority})</option>
+                    {leadModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={settings.leadReasoningEffort ?? 'auto'}
+                    onChange={(e) =>
+                      void onUpdateSettings({
+                        leadReasoningEffort: e.target.value as ReasoningEffort,
+                      })
+                    }
+                    className="rounded-lg bg-hub-card border border-hub-border px-2 py-1 text-[11px] text-slate-100"
+                    title="Mức độ tư duy cho Lead Agent"
+                  >
+                    {REASONING_EFFORT_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.id === 'auto' ? 'Tư duy: Tự động' : opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-hub-bg/75 border border-hub-border p-2 space-y-1.5">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                  Executor: Model & Mức tư duy
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <select
+                    value={settings.executorModel ?? 'auto'}
+                    onChange={(e) => void onUpdateSettings({ executorModel: e.target.value })}
+                    className="rounded-lg bg-hub-card border border-hub-border px-2 py-1 text-[11px] text-slate-100"
+                    title="Tự động = để Lead tự đề xuất model ưu tiên Sol 6.2 / Opus 5.5 / Neon"
+                  >
+                    <option value="auto">Lead đề xuất ({execPriority})</option>
+                    {execModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={settings.executorReasoningEffort ?? 'auto'}
+                    onChange={(e) =>
+                      void onUpdateSettings({
+                        executorReasoningEffort: e.target.value as ReasoningEffort,
+                      })
+                    }
+                    className="rounded-lg bg-hub-card border border-hub-border px-2 py-1 text-[11px] text-slate-100"
+                    title="Tự động = để Lead tự chọn mức tư duy theo độ khó từng task"
+                  >
+                    {REASONING_EFFORT_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
             </div>
 
             {/* 3-Mode Autonomy Switch */}
@@ -880,7 +995,8 @@ export const CenterChat: React.FC<CenterChatProps> = ({
               </button>
             </div>
           </div>
-        )}
+          );
+        })()}
       </div>
 
       {/* Pending Approval Banner / Cards */}

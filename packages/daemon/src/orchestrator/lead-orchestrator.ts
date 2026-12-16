@@ -10,6 +10,7 @@ import {
   CriticReview,
   DiffFileSummary,
   QuotaSnapshot,
+  ReasoningEffort,
   TaskLogEntry,
   TaskRecord,
   TaskUrgency,
@@ -18,7 +19,13 @@ import {
 } from '@agenthub/shared';
 import { AgentHubDatabase } from '../db/database.js';
 import { TaskLogBuffer } from '../db/task-log-buffer.js';
-import { buildTaskInvocation, ensureProfileHome } from '../agents/adapters.js';
+import {
+  buildModelAndEffortArgs,
+  buildTaskInvocation,
+  ensureProfileHome,
+  resolveEffectiveModelAndEffort,
+  stripExistingModelAndEffortArgs,
+} from '../agents/adapters.js';
 import {
   buildSkillsPromptSection,
   DEFAULT_ALWAYS_ON_SKILLS,
@@ -51,6 +58,9 @@ export interface DispatchTaskInput {
   executorTarget?: string;
   criticAgentId?: string | null;
   requestedByAgentId?: string;
+  model?: string | null;
+  reasoningEffort?: ReasoningEffort | null;
+  modelReason?: string | null;
   baseStrategy?: WorktreeBaseStrategy;
   allowNonGit?: boolean;
   urgency?: TaskUrgency;
@@ -275,6 +285,15 @@ export class LeadOrchestrator {
 
     const nowIso = new Date().toISOString();
     const taskId = `task_${crypto.randomBytes(6).toString('hex')}`;
+    const requestedModel =
+      settings.executorModel && settings.executorModel !== 'auto'
+        ? settings.executorModel
+        : input.model?.trim() || 'auto';
+    const requestedEffort: ReasoningEffort =
+      settings.executorReasoningEffort && settings.executorReasoningEffort !== 'auto'
+        ? settings.executorReasoningEffort
+        : input.reasoningEffort ?? 'auto';
+    const modelReason = input.modelReason?.trim() || null;
 
     // Non-git directory is blocked by default; requires explicit approval stating "không cô lập"
     if (!isGit && !input.allowNonGit) {
@@ -290,6 +309,9 @@ export class LeadOrchestrator {
         leadAgentId,
         executorAgentId: executorTarget,
         criticAgentId,
+        model: requestedModel,
+        reasoningEffort: requestedEffort,
+        modelReason,
         status: 'pending_approval',
         autonomyMode: mode,
         handoffLoop: 0,
@@ -322,6 +344,9 @@ export class LeadOrchestrator {
           repoPath,
           executorTarget,
           criticAgentId,
+          model: requestedModel,
+          reasoningEffort: requestedEffort,
+          modelReason,
           autonomyMode: mode,
           allowNonGit: true,
           urgency,
@@ -359,6 +384,9 @@ export class LeadOrchestrator {
         leadAgentId,
         executorAgentId: executorTarget,
         criticAgentId,
+        model: requestedModel,
+        reasoningEffort: requestedEffort,
+        modelReason,
         status: 'pending_approval',
         autonomyMode: mode,
         handoffLoop: 0,
@@ -402,6 +430,9 @@ export class LeadOrchestrator {
           repoPath,
           executorTarget,
           criticAgentId,
+          model: requestedModel,
+          reasoningEffort: requestedEffort,
+          modelReason,
           autonomyMode: mode,
           baseStrategy,
           dirtyRepoWarning: dirtyRepoWarning ?? null,
@@ -438,6 +469,9 @@ export class LeadOrchestrator {
       leadAgentId,
       executorTarget,
       criticAgentId,
+      model: requestedModel,
+      reasoningEffort: requestedEffort,
+      modelReason,
       autonomyMode: mode,
       baseStrategy,
       dirtyRepoWarning,
@@ -455,6 +489,9 @@ export class LeadOrchestrator {
     leadAgentId: string;
     executorTarget: string;
     criticAgentId: string | null;
+    model?: string | null;
+    reasoningEffort?: ReasoningEffort | null;
+    modelReason?: string | null;
     autonomyMode: 'advisory' | 'supervised' | 'autonomous';
     baseStrategy?: WorktreeBaseStrategy;
     dirtyRepoWarning?: string;
@@ -512,6 +549,11 @@ export class LeadOrchestrator {
 
     const nowIso = new Date().toISOString();
     const existing = this.db.getTask(params.taskId);
+    const resolvedME = resolveEffectiveModelAndEffort(
+      resolved.profile.provider,
+      params.model ?? existing?.model ?? settings.executorModel ?? 'auto',
+      params.reasoningEffort ?? existing?.reasoningEffort ?? settings.executorReasoningEffort ?? 'auto',
+    );
     const task: TaskRecord = {
       id: params.taskId,
       title: params.title,
@@ -527,6 +569,9 @@ export class LeadOrchestrator {
       leadAgentId: params.leadAgentId,
       executorAgentId: resolved.profile.id,
       criticAgentId: params.criticAgentId,
+      model: resolvedME.model,
+      reasoningEffort: resolvedME.effort ?? 'auto',
+      modelReason: params.modelReason ?? existing?.modelReason ?? null,
       status: 'running',
       autonomyMode: params.autonomyMode,
       handoffLoop: 1,
@@ -610,14 +655,26 @@ export class LeadOrchestrator {
           .filter(Boolean)
           .join('\n');
 
+    const resolvedRunME = resolveEffectiveModelAndEffort(
+      profile.provider,
+      task.model ?? settings.executorModel ?? 'auto',
+      task.reasoningEffort ?? settings.executorReasoningEffort ?? 'auto',
+    );
+    const modelEffortArgs = buildModelAndEffortArgs(
+      profile.provider,
+      resolvedRunME.model,
+      resolvedRunME.effort,
+    );
+    const cleanedProfileArgs = stripExistingModelAndEffortArgs(profile.cliArgs);
+
     const profileForRun: AgentProfile =
       profile.provider === 'claude'
         ? {
             ...profile,
             cliArgs: isAdminMode
-              ? [...profile.cliArgs, '--dangerously-skip-permissions']
+              ? [...cleanedProfileArgs, '--dangerously-skip-permissions', ...modelEffortArgs]
               : [
-                  ...profile.cliArgs,
+                  ...cleanedProfileArgs,
                   '--allowedTools',
                   'Read',
                   'Glob',
@@ -628,9 +685,13 @@ export class LeadOrchestrator {
                   'Bash',
                   '--permission-mode',
                   'acceptEdits',
+                  ...modelEffortArgs,
                 ],
           }
-        : profile;
+        : {
+            ...profile,
+            cliArgs: [...cleanedProfileArgs, ...modelEffortArgs],
+          };
 
     const invocation = buildTaskInvocation(profileForRun, scopedPrompt, cwd);
     if (profile.provider === 'codex') {
@@ -1156,6 +1217,9 @@ export class LeadOrchestrator {
             leadAgentId: task.leadAgentId,
             executorTarget: task.executorAgentId,
             criticAgentId: task.criticAgentId,
+            model: task.model ?? undefined,
+            reasoningEffort: task.reasoningEffort ?? undefined,
+            modelReason: task.modelReason ?? undefined,
             autonomyMode: approval.kind === 'non_git_workspace' ? task.autonomyMode : 'supervised',
             baseStrategy: task.baseStrategy ?? 'head',
             dirtyRepoWarning: task.dirtyRepoWarning ?? undefined,
@@ -1626,6 +1690,11 @@ export class LeadOrchestrator {
 
       const nowIso = new Date().toISOString();
       leadMsgCreatedAt = nowIso;
+      const leadME = resolveEffectiveModelAndEffort(
+        leadProfile.provider,
+        settings.leadModel ?? 'auto',
+        settings.leadReasoningEffort ?? 'auto',
+      );
       const leadTask: TaskRecord = {
         id: `lead_chat_${crypto.randomBytes(6).toString('hex')}`,
         title: `Lead: ${userMessage.replace(/\s+/g, ' ').trim().slice(0, 60)}`,
@@ -1636,6 +1705,8 @@ export class LeadOrchestrator {
         leadAgentId: leadProfile.id,
         executorAgentId: leadProfile.id,
         criticAgentId: null,
+        model: leadME.model,
+        reasoningEffort: leadME.effort ?? 'auto',
         status: 'running',
         autonomyMode: settings.autonomyMode,
         handoffLoop: 0,
@@ -1670,6 +1741,8 @@ export class LeadOrchestrator {
             runner: this.runner,
             adminMode: Boolean(settings.agentAdminMode),
             alwaysOnSkills: settings.alwaysOnSkills ?? DEFAULT_ALWAYS_ON_SKILLS,
+            model: settings.leadModel ?? 'auto',
+            reasoningEffort: settings.leadReasoningEffort ?? 'auto',
             imagePaths,
             runId: leadTask.id,
             onSpawn: (info) => {

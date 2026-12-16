@@ -488,10 +488,16 @@ export async function createAgentHubServer(
     'leadAgentId',
     'executorTarget',
     'criticAgentId',
+    'leadModel',
+    'leadReasoningEffort',
+    'executorModel',
+    'executorReasoningEffort',
     'autonomyMode',
     'agentAdminMode',
   ]);
   const VALID_AUTONOMY_MODES = new Set(['advisory', 'supervised', 'autonomous']);
+  const VALID_EFFORTS = new Set(['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+  const MODEL_SLUG_RE = /^[a-zA-Z0-9._:-]{1,80}$/;
   app.put('/api/session/roles', (req: AuthenticatedRequest, res) => {
     const raw = req.body;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -537,6 +543,25 @@ export async function createAgentHubServer(
         return;
       }
       patch.criticAgentId = body.criticAgentId;
+    }
+    for (const mk of ['leadModel', 'executorModel'] as const) {
+      if (body[mk] !== undefined) {
+        const v = typeof body[mk] === 'string' ? body[mk].trim() : '';
+        if (v && !MODEL_SLUG_RE.test(v)) {
+          res.status(400).json({ error: `${mk} không hợp lệ.` });
+          return;
+        }
+        patch[mk] = v || 'auto';
+      }
+    }
+    for (const ek of ['leadReasoningEffort', 'executorReasoningEffort'] as const) {
+      if (body[ek] !== undefined) {
+        if (typeof body[ek] !== 'string' || !VALID_EFFORTS.has(body[ek])) {
+          res.status(400).json({ error: `${ek} không hợp lệ.` });
+          return;
+        }
+        patch[ek] = body[ek] as HubSettings['leadReasoningEffort'];
+      }
     }
     if (body.autonomyMode !== undefined) {
       if (typeof body.autonomyMode !== 'string' || !VALID_AUTONOMY_MODES.has(body.autonomyMode)) {
@@ -745,6 +770,9 @@ export async function createAgentHubServer(
       repoPath,
       executorTarget,
       criticAgentId,
+      model,
+      reasoningEffort,
+      modelReason,
       baseStrategy,
       allowNonGit,
       urgency,
@@ -764,6 +792,12 @@ export async function createAgentHubServer(
         repoPath: typeof repoPath === 'string' ? repoPath : undefined,
         executorTarget: typeof executorTarget === 'string' ? executorTarget : undefined,
         criticAgentId: typeof criticAgentId === 'string' ? criticAgentId : undefined,
+        model: typeof model === 'string' ? model : undefined,
+        reasoningEffort:
+          typeof reasoningEffort === 'string' && VALID_EFFORTS.has(reasoningEffort)
+            ? (reasoningEffort as HubSettings['executorReasoningEffort'])
+            : undefined,
+        modelReason: typeof modelReason === 'string' ? modelReason : undefined,
         baseStrategy: parsedBaseStrategy,
         allowNonGit: allowNonGit === true,
         urgency: parsedUrgency,

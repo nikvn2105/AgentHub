@@ -10,6 +10,10 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { AgentHubDatabase, CURRENT_SCHEMA_VERSION } from '../src/db/database.js';
 import { CodexPoolManager } from '../src/agents/codex-pool.js';
+import {
+  buildModelAndEffortArgs,
+  resolveEffectiveModelAndEffort,
+} from '../src/agents/adapters.js';
 import { AgentProcessRunner, ProcessCallbacks } from '../src/agents/process-runner.js';
 import { GitWorktreeManager } from '../src/git/worktree-manager.js';
 import { HybridQuotaEngine } from '../src/quota/quota-engine.js';
@@ -512,5 +516,69 @@ describe('MCP SDK Streamable HTTP, Lead/Critic CLI, Permissions & Hard Limits', 
     expect(res.leadMsg.content).toBe('Bước 1: khảo sát.\n\nBước 2: đã chia việc.');
     expect(res.leadMsg.content).not.toContain('hidden thinking');
     db.close();
+  });
+
+  it('resolves priority models (gpt-6.2-sol, claude-opus-5-5, gemini-4-neon-high), builds exact CLI effort flags, and honors Lead proposals vs explicit overrides', async () => {
+    expect(resolveEffectiveModelAndEffort('codex', 'auto', 'high')).toEqual({
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+    });
+    expect(resolveEffectiveModelAndEffort('claude', 'auto', 'ultra')).toEqual({
+      model: 'claude-opus-5-5',
+      effort: 'max',
+    });
+    expect(resolveEffectiveModelAndEffort('agy', 'auto', 'xhigh')).toEqual({
+      model: 'gemini-4-neon-xhigh',
+      effort: 'xhigh',
+    });
+    // Cross-provider mismatch falls back safely to priority model
+    expect(resolveEffectiveModelAndEffort('codex', 'claude-opus-5-5', 'medium').model).toBe('gpt-6.2-sol');
+    expect(buildModelAndEffortArgs('codex', 'gpt-6.2-sol', 'high')).toEqual([
+      '-m',
+      'gpt-6.2-sol',
+      '-c',
+      'model_reasoning_effort="high"',
+    ]);
+    expect(buildModelAndEffortArgs('claude', 'claude-opus-5-5', 'xhigh')).toEqual([
+      '--model',
+      'claude-opus-5-5',
+      '--effort',
+      'xhigh',
+    ]);
+
+    const { ctx } = await startTestServer();
+    ctx.db.saveSettings({
+      ...ctx.db.getSettings(),
+      autonomyMode: 'supervised',
+      executorModel: 'auto',
+      executorReasoningEffort: 'auto',
+    });
+    const proposed = await ctx.orchestrator.dispatchTask({
+      title: 'Optimize road solver',
+      prompt: 'Tune graph search',
+      repoPath: tmpDir,
+      model: 'gpt-6.2-sol',
+      reasoningEffort: 'xhigh',
+      modelReason: 'Thuật toán đồ thị phức tạp cần tư duy xhigh',
+    });
+    expect(proposed.task?.model).toBe('gpt-6.2-sol');
+    expect(proposed.task?.reasoningEffort).toBe('xhigh');
+    expect(proposed.approval?.payload.modelReason).toContain('xhigh');
+
+    // Explicit user override in settings wins over Lead proposal
+    ctx.db.saveSettings({
+      ...ctx.db.getSettings(),
+      executorModel: 'gpt-6.3-astra',
+      executorReasoningEffort: 'low',
+    });
+    const overridden = await ctx.orchestrator.dispatchTask({
+      title: 'Quick doc fix',
+      prompt: 'Fix typo',
+      repoPath: tmpDir,
+      model: 'gpt-6.2-sol',
+      reasoningEffort: 'max',
+    });
+    expect(overridden.task?.model).toBe('gpt-6.3-astra');
+    expect(overridden.task?.reasoningEffort).toBe('low');
   });
 });

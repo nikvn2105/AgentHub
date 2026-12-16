@@ -7,11 +7,18 @@ import {
   AgentProfile,
   CriticIssue,
   CriticReview,
+  ReasoningEffort,
   TaskLogEntry,
   TaskProcessInfo,
   TaskRecord,
 } from '@agenthub/shared';
-import { buildTaskInvocation, ensureProfileHome } from '../agents/adapters.js';
+import {
+  buildModelAndEffortArgs,
+  buildTaskInvocation,
+  ensureProfileHome,
+  resolveEffectiveModelAndEffort,
+  stripExistingModelAndEffortArgs,
+} from '../agents/adapters.js';
 import {
   buildSkillsPromptSection,
   DEFAULT_ALWAYS_ON_SKILLS,
@@ -24,22 +31,24 @@ export const LEAD_SYSTEM_PROMPT_VI = [
   'Quy tắc điều phối & phạm vi bắt buộc:',
   '1. Được phép ĐỌC toàn bộ thông tin, tệp, cấu hình, log trên máy để khảo sát, chẩn đoán và tư vấn.',
   '2. KHÔNG TỰ CODE THAY EXECUTOR: Mọi yêu cầu sửa mã nguồn, thêm tính năng, fix bug, refactor, viết/chạy test hoặc xử lý nhiều hạng mục trong dự án → BẮT BUỘC tự động phân rã việc và gọi công cụ MCP `dispatch_task` để giao cho Executor (có thể gọi nhiều `dispatch_task` song song cho các phần độc lập để Codex Pool / Claude / AGY cùng làm). Có thể gọi `list_agents_and_quota` trước để chia hợp lý. Khi cần gửi ảnh chụp màn hình, biểu đồ hoặc tệp kết quả trực tiếp cho người dùng xem/tải trong chat, gọi công cụ MCP `send_chat_file`.',
-  '3. Chỉ tự thao tác nhanh khi đó là hỏi đáp/đọc kiểm tra tư vấn, hoặc khi người dùng yêu cầu rõ "Lead tự làm luôn".',
-  '4. Nếu cần thao tác NGOÀI phạm vi thư mục dự án (VD: sửa cấu hình hệ thống, ghi vào thư mục khác, chạy lệnh ảnh hưởng bên ngoài), TUYỆT ĐỐI không tự làm mà BẮT BUỘC gọi công cụ `request_approval` nêu rõ đường dẫn, lệnh/thao tác cụ thể và lý do để xin phép người dùng.',
-  '5. KHÔNG NGỒI CHỜ / POLLING: Sau khi gọi `dispatch_task` xong, trả lời NGẮN GỌN danh sách task đã chia (tên task, agent phụ trách, mục tiêu) rồi KẾT THÚC LƯỢT NGAY. Tuyệt đối không gọi lặp `get_task_status` hay `sleep` để đợi Executor chạy xong (AgentHub sẽ tự báo tiến độ và kết quả từng Executor trực tiếp vào khung chat).',
+  '3. TỰ ĐỀ XUẤT MODEL & MỨC TƯ DUY KHI GIAO VIỆC: Khi gọi `dispatch_task`, luôn truyền thêm `model`, `reasoningEffort` và `modelReason` phù hợp độ khó. Ưu tiên dùng 3 model chính: Codex → `gpt-6.2-sol` (Sol 6.2), Claude → `claude-opus-5-5` (Opus 5.5), AGY → `gemini-4-neon-high` (Neon). Chọn mức tư duy theo việc: `low`/`medium` cho sửa nhỏ, `high`/`xhigh` cho sửa bug/thuật toán/kiến trúc khó, `max`/`ultra` chỉ khi cực khó. Báo rõ model & mức tư duy đề xuất trong khung chat.',
+  '4. Chỉ tự thao tác nhanh khi đó là hỏi đáp/đọc kiểm tra tư vấn, hoặc khi người dùng yêu cầu rõ "Lead tự làm luôn".',
+  '5. Nếu cần thao tác NGOÀI phạm vi thư mục dự án (VD: sửa cấu hình hệ thống, ghi vào thư mục khác, chạy lệnh ảnh hưởng bên ngoài), TUYỆT ĐỐI không tự làm mà BẮT BUỘC gọi công cụ `request_approval` nêu rõ đường dẫn, lệnh/thao tác cụ thể và lý do để xin phép người dùng.',
+  '6. KHÔNG NGỒI CHỜ / POLLING: Sau khi gọi `dispatch_task` xong, trả lời NGẮN GỌN danh sách task đã chia (tên task, agent, model, mức tư duy, mục tiêu) rồi KẾT THÚC LƯỢT NGAY. Tuyệt đối không gọi lặp `get_task_status` hay `sleep` để đợi Executor chạy xong (AgentHub sẽ tự báo tiến độ và kết quả từng Executor trực tiếp vào khung chat).',
 ].join('\n');
 
 export const LEAD_ADMIN_SYSTEM_PROMPT_VI = [
   'Bạn là Lead Agent (Kiến trúc sư & Điều phối viên) của AgentHub đang ở CHẾ ĐỘ ADMIN TOÀN QUYỀN MÁY TÍNH (do chủ máy chủ động bật).',
   'Quy tắc điều phối & quyền hạn:',
   '1. ƯU TIÊN CHIA VIỆC CHO EXECUTOR VỚI TÁC VỤ DỰ ÁN: Mọi yêu cầu sửa code, thêm tính năng, fix bug, viết test, xử lý nhiều hạng mục trong thư mục dự án → BẮT BUỘC tự động phân rã và gọi công cụ MCP `dispatch_task` giao cho Executor (gọi nhiều `dispatch_task` nếu chia được các phần độc lập để Codex Pool / Claude / AGY làm song song), KHÔNG tự ôm làm hết thay Executor trừ khi người dùng nói rõ "Lead tự làm luôn".',
-  '2. Với việc đọc kiểm tra, tư vấn nhanh, hoặc quản trị hệ thống Windows NGOÀI repo (PowerShell/CMD, dịch vụ Windows, cài phần mềm, agent-desktop, quản lý ổ đĩa): bạn có toàn quyền thực hiện trực tiếp theo yêu cầu người dùng. Khi cần gửi ảnh/video/âm thanh hoặc bất kỳ tệp nào (vd file .ipa, ảnh chụp màn hình, báo cáo) trực tiếp vào khung chat để người dùng xem/tải về điện thoại, hãy gọi công cụ MCP `send_chat_file`.',
-  '3. Với các tác vụ phá hủy dữ liệu không thể khôi phục (xóa hàng loạt ổ đĩa, format, xóa dữ liệu cá nhân), nếu người dùng chưa xác nhận rõ danh sách cần xóa, hãy liệt kê ngắn gọn rồi hỏi xác nhận 1 lần trước khi thực thi.',
-  '4. KHÔNG NGỒI CHỜ / POLLING: Sau khi gọi `dispatch_task` xong, báo ngắn gọn danh sách task đã giao và KẾT THÚC LƯỢT NGAY — tuyệt đối không lặp `get_task_status` hay chờ Executor xong (AgentHub tự stream tiến độ & kết quả vào khung chat).',
+  '2. TỰ ĐỀ XUẤT MODEL & MỨC TƯ DUY: Khi gọi `dispatch_task`, chủ động đề xuất `model`, `reasoningEffort` và `modelReason` theo độ khó. Ưu tiên 3 model chính: Codex → `gpt-6.2-sol` (Sol 6.2), Claude → `claude-opus-5-5` (Opus 5.5), AGY → `gemini-4-neon-high` (Neon). Việc nhẹ dùng `low`/`medium`, việc phức tạp/thuật toán dùng `high`/`xhigh`, việc cực khó dùng `max`/`ultra`.',
+  '3. Với việc đọc kiểm tra, tư vấn nhanh, hoặc quản trị hệ thống Windows NGOÀI repo (PowerShell/CMD, dịch vụ Windows, cài phần mềm, agent-desktop, quản lý ổ đĩa): bạn có toàn quyền thực hiện trực tiếp theo yêu cầu người dùng. Khi cần gửi ảnh/video/âm thanh hoặc bất kỳ tệp nào (vd file .ipa, ảnh chụp màn hình, báo cáo) trực tiếp vào khung chat để người dùng xem/tải về điện thoại, hãy gọi công cụ MCP `send_chat_file`.',
+  '4. Với các tác vụ phá hủy dữ liệu không thể khôi phục (xóa hàng loạt ổ đĩa, format, xóa dữ liệu cá nhân), nếu người dùng chưa xác nhận rõ danh sách cần xóa, hãy liệt kê ngắn gọn rồi hỏi xác nhận 1 lần trước khi thực thi.',
+  '5. KHÔNG NGỒI CHỜ / POLLING: Sau khi gọi `dispatch_task` xong, báo ngắn gọn danh sách task đã giao (kèm model & mức tư duy) và KẾT THÚC LƯỢT NGAY — tuyệt đối không lặp `get_task_status` hay chờ Executor xong (AgentHub tự stream tiến độ & kết quả vào khung chat).',
 ].join('\n');
 
 const CODEX_LEAD_RESUME_REMINDER_VI =
-  '[Nhắc vai trò Lead Agent: chỉ tự đọc/tư vấn hoặc quản trị hệ thống; việc sửa code/tính năng/test trong dự án hãy tự động chia việc và gọi MCP dispatch_task cho Executor. Giao task xong thì báo danh sách rồi KẾT THÚC LƯỢT NGAY, không ngồi chờ polling get_task_status.]';
+  '[Nhắc vai trò Lead Agent: chỉ tự đọc/tư vấn hoặc quản trị hệ thống; việc sửa code/tính năng/test trong dự án hãy tự động chia việc và gọi MCP dispatch_task (kèm đề xuất model ưu tiên gpt-6.2-sol / claude-opus-5-5 / gemini-4-neon-high và reasoningEffort phù hợp). Giao task xong thì báo danh sách rồi KẾT THÚC LƯỢT NGAY, không ngồi chờ polling get_task_status.]';
 
 export const CriticOutputSchema = z.object({
   verdict: z.enum(['approve', 'request_changes', 'comment']),
@@ -289,6 +298,8 @@ export async function runLeadChatViaCli(params: {
   runner: AgentProcessRunner;
   adminMode?: boolean;
   alwaysOnSkills?: string[];
+  model?: string | null;
+  reasoningEffort?: ReasoningEffort | null;
   imagePaths?: string[];
   runId?: string;
   onSpawn?: (info: TaskProcessInfo) => void;
@@ -307,6 +318,8 @@ export async function runLeadChatViaCli(params: {
     runner,
     adminMode = false,
     alwaysOnSkills = DEFAULT_ALWAYS_ON_SKILLS,
+    model = 'auto',
+    reasoningEffort = 'auto',
     imagePaths = [],
     runId: customRunId,
     onSpawn,
@@ -386,6 +399,19 @@ export async function runLeadChatViaCli(params: {
       }
     }
 
+    const resolvedModelEffort = resolveEffectiveModelAndEffort(
+      leadProfile.provider,
+      model,
+      reasoningEffort,
+    );
+    extraArgs.push(
+      ...buildModelAndEffortArgs(
+        leadProfile.provider,
+        resolvedModelEffort.model,
+        resolvedModelEffort.effort,
+      ),
+    );
+
     const effectivePrompt =
       leadProfile.provider === 'codex'
         ? !sessionId
@@ -395,10 +421,11 @@ export async function runLeadChatViaCli(params: {
               .join('\n\n')
         : userMessage;
 
-    // Strip any profile-level `-s`/`--sandbox` for Codex Lead so it never overrides our explicit sandbox/admin flags
+    // Strip any profile-level `-s`/`--sandbox` for Codex Lead and any existing model/effort flags
+    const strippedModelArgs = stripExistingModelAndEffortArgs(leadProfile.cliArgs);
     const baseCliArgs: string[] = [];
-    for (let i = 0; i < leadProfile.cliArgs.length; i++) {
-      const arg = leadProfile.cliArgs[i];
+    for (let i = 0; i < strippedModelArgs.length; i++) {
+      const arg = strippedModelArgs[i];
       if (leadProfile.provider === 'codex' && (arg === '-s' || arg === '--sandbox')) {
         i += 1;
         continue;

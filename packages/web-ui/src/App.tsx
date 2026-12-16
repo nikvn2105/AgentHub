@@ -196,6 +196,10 @@ export const App: React.FC = () => {
       'leadAgentId',
       'executorTarget',
       'criticAgentId',
+      'leadModel',
+      'leadReasoningEffort',
+      'executorModel',
+      'executorReasoningEffort',
       'autonomyMode',
       'agentAdminMode',
     ]);

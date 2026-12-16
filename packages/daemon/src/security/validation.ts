@@ -1,5 +1,12 @@
 import path from 'node:path';
-import { AgentProfile, AutonomyMode, CodexPoolConfig, HubSettings, PoolStrategy } from '@agenthub/shared';
+import {
+  AgentProfile,
+  AutonomyMode,
+  CodexPoolConfig,
+  HubSettings,
+  PoolStrategy,
+  ReasoningEffort,
+} from '@agenthub/shared';
 
 export const ALLOWED_CLI_BASENAMES = new Set([
   'codex',
@@ -17,6 +24,16 @@ const SHELL_META_REGEX = /[;&|`$<>()\r\n]/;
 
 const ALLOWED_PROVIDERS = new Set(['codex', 'agy', 'claude', 'custom']);
 const ALLOWED_AUTONOMY_MODES = new Set<AutonomyMode>(['advisory', 'supervised', 'autonomous']);
+const ALLOWED_REASONING_EFFORTS = new Set<ReasoningEffort>([
+  'auto',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+]);
+const MODEL_SLUG_REGEX = /^[a-zA-Z0-9._:-]{1,80}$/;
 const ALLOWED_POOL_STRATEGIES = new Set<PoolStrategy>([
   'highest_remaining',
   'soonest_reset',
@@ -27,6 +44,10 @@ const ALLOWED_SETTINGS_KEYS = new Set([
   'leadAgentId',
   'criticAgentId',
   'executorTarget',
+  'leadModel',
+  'leadReasoningEffort',
+  'executorModel',
+  'executorReasoningEffort',
   'autonomyMode',
   'maxHandoffLoops',
   'maxConcurrentTasks',
@@ -139,6 +160,28 @@ export function validateSettingsPatch(
       return { ok: false, error: 'executorTarget phải là chuỗi không rỗng.' };
     }
     patch.executorTarget = rawBody.executorTarget.trim();
+  }
+
+  for (const key of ['leadModel', 'executorModel'] as const) {
+    if (key in rawBody) {
+      const val = typeof rawBody[key] === 'string' ? rawBody[key].trim() : '';
+      if (val && !MODEL_SLUG_REGEX.test(val)) {
+        return { ok: false, error: `${key} chứa ký tự không hợp lệ.` };
+      }
+      patch[key] = val || 'auto';
+    }
+  }
+
+  for (const key of ['leadReasoningEffort', 'executorReasoningEffort'] as const) {
+    if (key in rawBody) {
+      if (
+        typeof rawBody[key] !== 'string' ||
+        !ALLOWED_REASONING_EFFORTS.has(rawBody[key] as ReasoningEffort)
+      ) {
+        return { ok: false, error: `${key} không hợp lệ (auto|low|medium|high|xhigh|max|ultra).` };
+      }
+      patch[key] = rawBody[key] as ReasoningEffort;
+    }
   }
 
   if ('autonomyMode' in rawBody) {

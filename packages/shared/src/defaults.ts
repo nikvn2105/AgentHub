@@ -1,6 +1,138 @@
 import os from 'node:os';
 import path from 'node:path';
-import { AgentProfile, HubSettings } from './types.js';
+import {
+  AgentProfile,
+  AgentProvider,
+  HubSettings,
+  ProviderModelOption,
+  ReasoningEffort,
+} from './types.js';
+
+export const PROVIDER_PRIORITY_MODEL: Record<AgentProvider, string> = {
+  codex: 'gpt-6.2-sol',
+  claude: 'claude-opus-5-5',
+  agy: 'gemini-4-neon-high',
+  custom: '',
+};
+
+export const PROVIDER_MODEL_CATALOG: Record<AgentProvider, ProviderModelOption[]> = {
+  codex: [
+    {
+      id: 'gpt-6.2-sol',
+      label: 'GPT-6.2-Sol ★ Ưu tiên',
+      priority: true,
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    },
+    {
+      id: 'gpt-6.3-astra',
+      label: 'GPT-6.3-Astra',
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    },
+    {
+      id: 'gpt-6.2-astra',
+      label: 'GPT-6.2-Astra',
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    },
+    {
+      id: 'gpt-6.1-sol',
+      label: 'GPT-6.1-Sol',
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    },
+    {
+      id: 'gpt-6.1-terra',
+      label: 'GPT-6.1-Terra',
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    },
+    {
+      id: 'gpt-6-sol',
+      label: 'GPT-6-Sol',
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    },
+    {
+      id: 'gpt-6-luna',
+      label: 'GPT-6-Luna',
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    },
+    {
+      id: 'gpt-reserve',
+      label: 'GPT-Reserve',
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    },
+  ],
+  claude: [
+    {
+      id: 'claude-opus-5-5',
+      label: 'Claude Opus 5.5 ★ Ưu tiên',
+      priority: true,
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    },
+    {
+      id: 'claude-sonnet-5-5',
+      label: 'Claude Sonnet 5.5',
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    },
+    {
+      id: 'opus',
+      label: 'Opus (alias mới nhất)',
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    },
+    {
+      id: 'sonnet',
+      label: 'Sonnet (alias mới nhất)',
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    },
+    {
+      id: 'haiku',
+      label: 'Haiku (nhanh)',
+      efforts: ['low', 'medium', 'high'],
+    },
+  ],
+  agy: [
+    {
+      id: 'gemini-4-neon-high',
+      label: 'Gemini 4 Neon ★ Ưu tiên',
+      priority: true,
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    },
+    {
+      id: 'gemini-pro-orchestrator-neon',
+      label: 'Orchestrator (Neon)',
+      priority: true,
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    },
+    {
+      id: 'gemini-4-carbon-high',
+      label: 'Gemini 4 Carbon',
+      efforts: ['low', 'medium', 'high'],
+    },
+    {
+      id: 'gemini-4-hydrogen-high',
+      label: 'Gemini 4 Hydrogen',
+      efforts: ['low', 'medium', 'high', 'xhigh'],
+    },
+    {
+      id: 'claude-opus-5-5-high',
+      label: 'Claude Opus 5.5 (AGY)',
+      efforts: ['low', 'medium', 'high'],
+    },
+    {
+      id: 'claude-sonnet-5-5-high',
+      label: 'Claude Sonnet 5.5 (AGY)',
+      efforts: ['low', 'medium', 'high'],
+    },
+  ],
+  custom: [],
+};
+
+export const REASONING_EFFORT_OPTIONS: Array<{ id: ReasoningEffort; label: string }> = [
+  { id: 'auto', label: 'Tự động (Lead đề xuất)' },
+  { id: 'low', label: 'Low — Nhanh, nhẹ' },
+  { id: 'medium', label: 'Medium — Cân bằng' },
+  { id: 'high', label: 'High — Sâu, phức tạp' },
+  { id: 'xhigh', label: 'XHigh — Rất sâu' },
+  { id: 'max', label: 'Max — Tối đa' },
+  { id: 'ultra', label: 'Ultra — Tối đa (Codex)' },
+];
 
 export function resolveCodexHomePath(
   accountId: string,
@@ -91,6 +223,10 @@ export function createDefaultSettings(): HubSettings {
     leadAgentId: 'claude',
     criticAgentId: 'agy',
     executorTarget: 'codex-pool',
+    leadModel: 'auto',
+    leadReasoningEffort: 'auto',
+    executorModel: 'auto',
+    executorReasoningEffort: 'auto',
     autonomyMode: 'supervised',
     maxHandoffLoops: 3,
     maxConcurrentTasks: 3,
