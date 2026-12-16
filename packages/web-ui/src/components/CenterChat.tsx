@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Send,
   ShieldCheck,
@@ -278,6 +278,19 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   const [creatingProject, setCreatingProject] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
   const [submittingProject, setSubmittingProject] = useState(false);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const lastMsgIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const lastId = messages.length > 0 ? messages[messages.length - 1].id : null;
+    if (lastId && lastId !== lastMsgIdRef.current) {
+      lastMsgIdRef.current = lastId;
+      const el = chatScrollRef.current;
+      if (el) {
+        el.scrollTop = el.scrollHeight;
+      }
+    }
+  }, [messages]);
 
   const handleCreateProjectSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -452,7 +465,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
       )}
 
       {/* Chat Stream */}
-      <div className="flex-1 overflow-y-auto p-4 space-y-3">
+      <div ref={chatScrollRef} className="flex-1 overflow-y-auto p-4 space-y-3">
         {hasOlderChat && onLoadOlderChat && (
           <div className="flex justify-center">
             <button

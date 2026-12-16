@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Terminal,
   GitCompare,
@@ -177,6 +177,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const [loadingFileDiff, setLoadingFileDiff] = useState(false);
   const [applyMode, setApplyMode] = useState<ApplyResultMode>('merge');
   const [applyFeedback, setApplyFeedback] = useState<string | null>(null);
+  const [stickToBottom, setStickToBottom] = useState(true);
+  const streamScrollRef = useRef<HTMLDivElement | null>(null);
 
   const taskId = task?.id ?? null;
 
@@ -244,6 +246,21 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
         .filter((c): c is StructuredStreamCard => c !== null),
     [mergedLogs],
   );
+
+  // Auto-scroll task stream/logs to newest running line unless user scrolled up
+  useEffect(() => {
+    if (!stickToBottom || tab !== 'stream') return;
+    const el = streamScrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [mergedLogs.length, structuredCards.length, streamMode, stickToBottom, tab]);
+
+  const handleStreamScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setStickToBottom(distanceFromBottom < 60);
+  };
 
   const loadDiffFiles = async (id: string) => {
     try {
@@ -434,7 +451,11 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             </div>
 
             {streamMode === 'cards' && structuredCards.length > 0 ? (
-              <div className="flex-1 overflow-y-auto space-y-2 pr-0.5">
+              <div
+                ref={streamScrollRef}
+                onScroll={handleStreamScroll}
+                className="flex-1 overflow-y-auto space-y-2 pr-0.5"
+              >
                 {structuredCards.map((card, idx) => (
                   <div
                     key={idx}
@@ -460,7 +481,11 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 ))}
               </div>
             ) : (
-              <div className="flex-1 rounded-xl bg-black/70 border border-hub-border p-2.5 font-mono text-[11px] overflow-y-auto space-y-1">
+              <div
+                ref={streamScrollRef}
+                onScroll={handleStreamScroll}
+                className="flex-1 rounded-xl bg-black/70 border border-hub-border p-2.5 font-mono text-[11px] overflow-y-auto space-y-1"
+              >
                 {mergedLogs.map((entry, idx) => (
                   <div
                     key={entry.seq ?? idx}

@@ -24,6 +24,7 @@ import { detectRateLimitOnExit, detectStructuredRateLimit } from '../quota/parse
 import { clampHandoffLoops } from '../security/validation.js';
 import { validateWorkspaceRepoPath } from '../security/workspace-guard.js';
 import { runCriticViaCli, runLeadChatViaCli } from './lead-critic-cli.js';
+import { parseStructuredStreamCard } from './stream-cards.js';
 import { TaskSemaphore } from './task-semaphore.js';
 
 export type WsBroadcaster = (event: WsEvent) => void;
@@ -781,6 +782,56 @@ export class LeadOrchestrator {
       task.updatedAt = task.completedAt;
       this.db.upsertTask(task);
       this.broadcast({ type: 'task_updated', task });
+
+      // Post final Executor response + Critic verdict back into the Chat stream
+      try {
+        const recent = this.db.getRecentTaskLogs(task.id, 80);
+        let finalReply = '';
+        for (let i = recent.length - 1; i >= 0; i--) {
+          const entry = recent[i];
+          if (entry.stream !== 'stdout') continue;
+          const card = parseStructuredStreamCard(entry.text, entry.timestamp);
+          if (card && (card.kind === 'text' || card.kind === 'error') && card.body.trim()) {
+            finalReply = card.body.trim();
+            break;
+          }
+        }
+        if (!finalReply) {
+          const plainStdout = recent
+            .filter((e) => e.stream === 'stdout' && !e.text.trim().startsWith('{'))
+            .slice(-6)
+            .map((e) => e.text)
+            .join('\n')
+            .trim();
+          finalReply = plainStdout;
+        }
+        const statusLabel: Record<string, string> = {
+          completed: 'Hoàn tất',
+          review_needed: 'Cần xem lại',
+          failed: 'Thất bại',
+          killed: 'Đã dừng',
+        };
+        const latestCritic = task.criticReviews[task.criticReviews.length - 1];
+        const parts = [`[${statusLabel[finalStatus] ?? finalStatus}] **${task.title}** (${task.executorAgentId})`];
+        if (finalReply) {
+          parts.push(finalReply.length > 2000 ? `${finalReply.slice(0, 2000)}…` : finalReply);
+        }
+        if (latestCritic) {
+          parts.push(`Critic (${latestCritic.verdict}): ${latestCritic.summary}`);
+        }
+        const chatReply = this.db.addChatMessage({
+          id: `chat_${crypto.randomBytes(6).toString('hex')}`,
+          role: 'lead',
+          agentId: task.executorAgentId,
+          content: parts.join('\n\n'),
+          taskId: task.id,
+          createdAt: task.completedAt,
+        });
+        this.broadcast({ type: 'chat_message', message: chatReply });
+      } catch {
+        // Non-fatal if chat summary fails
+      }
+
       this.killedTaskIds.delete(task.id);
     }
   }
