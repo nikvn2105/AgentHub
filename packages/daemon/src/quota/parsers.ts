@@ -1,5 +1,6 @@
 import {
   AgentProvider,
+  ContextUsage,
   QuotaConfidence,
   QuotaDelta,
   QuotaSnapshot,
@@ -222,6 +223,181 @@ function extractUsage(
   return { usage: next, matched: true };
 }
 
+function calcContextPct(usedTokens: number, contextWindow: number | null): number | null {
+  if (!contextWindow || contextWindow <= 0 || !Number.isFinite(usedTokens)) return null;
+  return Math.max(0, Math.min(100, Math.round((usedTokens / contextWindow) * 100)));
+}
+
+/**
+ * Parses real context-window & token usage from Codex rollout (`token_count`),
+ * Codex stdout (`turn.completed`), and Claude stream-json (`assistant` / `result`).
+ */
+export function parseContextUsageLine(
+  line: string,
+  previous?: ContextUsage | null,
+  now = new Date(),
+): ContextUsage | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('{')) return null;
+
+  let obj: Record<string, unknown>;
+  try {
+    obj = JSON.parse(trimmed) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+
+  const updatedAt =
+    typeof obj.timestamp === 'string' && !Number.isNaN(Date.parse(obj.timestamp))
+      ? new Date(obj.timestamp).toISOString()
+      : now.toISOString();
+
+  // 1. Codex rollout event_msg -> token_count
+  let tokenPayload: Record<string, unknown> | null = null;
+  if (
+    obj.type === 'event_msg' &&
+    obj.payload &&
+    typeof obj.payload === 'object' &&
+    (obj.payload as Record<string, unknown>).type === 'token_count'
+  ) {
+    tokenPayload = obj.payload as Record<string, unknown>;
+  } else if (obj.type === 'token_count') {
+    tokenPayload = obj;
+  }
+  if (tokenPayload) {
+    const info = tokenPayload.info as Record<string, unknown> | undefined;
+    if (info && typeof info === 'object') {
+      const last = info.last_token_usage as Record<string, unknown> | undefined;
+      const total = info.total_token_usage as Record<string, unknown> | undefined;
+      const rawWin = info.model_context_window;
+      const contextWindow =
+        typeof rawWin === 'number' && Number.isFinite(rawWin) && rawWin > 0
+          ? Math.round(rawWin)
+          : previous?.contextWindow ?? null;
+      const lastUsed =
+        typeof last?.total_tokens === 'number' && Number.isFinite(last.total_tokens)
+          ? Math.round(last.total_tokens)
+          : typeof last?.input_tokens === 'number' && Number.isFinite(last.input_tokens)
+            ? Math.round(
+                last.input_tokens + (typeof last.output_tokens === 'number' ? last.output_tokens : 0),
+              )
+            : null;
+      const totalTokens =
+        typeof total?.total_tokens === 'number' && Number.isFinite(total.total_tokens)
+          ? Math.round(total.total_tokens)
+          : previous?.totalTokens ?? null;
+      if (lastUsed !== null && lastUsed >= 0) {
+        return {
+          usedTokens: lastUsed,
+          contextWindow,
+          usedPct: calcContextPct(lastUsed, contextWindow),
+          totalTokens,
+          model: previous?.model ?? null,
+          updatedAt,
+        };
+      }
+    }
+  }
+
+  // 2. Codex stdout turn.completed usage (cumulative across sub-steps in a turn)
+  if (obj.type === 'turn.completed' && obj.usage && typeof obj.usage === 'object') {
+    const u = obj.usage as Record<string, unknown>;
+    const inTok = typeof u.input_tokens === 'number' && Number.isFinite(u.input_tokens) ? u.input_tokens : 0;
+    const outTok = typeof u.output_tokens === 'number' && Number.isFinite(u.output_tokens) ? u.output_tokens : 0;
+    const totalTokens = Math.round(inTok + outTok);
+    if (totalTokens > 0) {
+      if (previous && previous.usedTokens > 0 && previous.contextWindow) {
+        return {
+          ...previous,
+          totalTokens: Math.max(previous.totalTokens ?? 0, totalTokens),
+          updatedAt,
+        };
+      }
+      const contextWindow = previous?.contextWindow ?? null;
+      const usedTokens =
+        contextWindow && inTok > contextWindow
+          ? previous?.usedTokens ?? totalTokens
+          : Math.round(inTok || totalTokens);
+      return {
+        usedTokens,
+        contextWindow,
+        usedPct: calcContextPct(usedTokens, contextWindow),
+        totalTokens,
+        model: previous?.model ?? null,
+        updatedAt,
+      };
+    }
+  }
+
+  // 3. Claude stream-json assistant message usage (single step context size)
+  if (obj.type === 'assistant' && obj.message && typeof obj.message === 'object') {
+    const msg = obj.message as Record<string, unknown>;
+    const u = msg.usage as Record<string, unknown> | undefined;
+    if (u && typeof u === 'object') {
+      const inTok = typeof u.input_tokens === 'number' ? u.input_tokens : 0;
+      const cacheRead = typeof u.cache_read_input_tokens === 'number' ? u.cache_read_input_tokens : 0;
+      const cacheCreate = typeof u.cache_creation_input_tokens === 'number' ? u.cache_creation_input_tokens : 0;
+      const outTok = typeof u.output_tokens === 'number' ? u.output_tokens : 0;
+      const usedTokens = Math.round(inTok + cacheRead + cacheCreate);
+      if (usedTokens > 0) {
+        const model = typeof msg.model === 'string' ? msg.model : previous?.model ?? null;
+        const contextWindow = previous?.contextWindow ?? null;
+        return {
+          usedTokens,
+          contextWindow,
+          usedPct: calcContextPct(usedTokens, contextWindow),
+          totalTokens: Math.round(usedTokens + outTok),
+          model,
+          updatedAt,
+        };
+      }
+    }
+  }
+
+  // 4. Claude stream-json result event (includes modelUsage[model].contextWindow & usage.iterations)
+  if (obj.type === 'result' && (obj.usage || obj.modelUsage)) {
+    let contextWindow = previous?.contextWindow ?? null;
+    let model = previous?.model ?? null;
+    if (obj.modelUsage && typeof obj.modelUsage === 'object') {
+      for (const [mName, mVal] of Object.entries(obj.modelUsage as Record<string, unknown>)) {
+        if (mVal && typeof mVal === 'object') {
+          const cw = (mVal as Record<string, unknown>).contextWindow;
+          if (typeof cw === 'number' && Number.isFinite(cw) && cw > 0) {
+            contextWindow = Math.round(cw);
+            model = mName;
+            break;
+          }
+        }
+      }
+    }
+    const u = (obj.usage as Record<string, unknown> | undefined) ?? {};
+    const iterations = Array.isArray(u.iterations) ? (u.iterations as Array<Record<string, unknown>>) : [];
+    const lastIter = iterations.length > 0 ? iterations[iterations.length - 1] : null;
+    const src = lastIter ?? u;
+    const inTok = typeof src.input_tokens === 'number' ? src.input_tokens : 0;
+    const cacheRead = typeof src.cache_read_input_tokens === 'number' ? src.cache_read_input_tokens : 0;
+    const cacheCreate = typeof src.cache_creation_input_tokens === 'number' ? src.cache_creation_input_tokens : 0;
+    const usedTokens = Math.round(inTok + cacheRead + cacheCreate) || previous?.usedTokens || 0;
+    const totalIn =
+      (typeof u.input_tokens === 'number' ? u.input_tokens : 0) +
+      (typeof u.cache_read_input_tokens === 'number' ? u.cache_read_input_tokens : 0) +
+      (typeof u.cache_creation_input_tokens === 'number' ? u.cache_creation_input_tokens : 0) +
+      (typeof u.output_tokens === 'number' ? u.output_tokens : 0);
+    if (usedTokens > 0 || contextWindow !== null) {
+      return {
+        usedTokens,
+        contextWindow,
+        usedPct: calcContextPct(usedTokens, contextWindow),
+        totalTokens: totalIn > 0 ? Math.round(totalIn) : previous?.totalTokens ?? null,
+        model,
+        updatedAt,
+      };
+    }
+  }
+
+  return null;
+}
+
 /**
  * Parses a real Codex rollout JSONL line:
  *   {"timestamp":"...","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{...}},"rate_limits":{"primary":{...},"secondary":{...}}}}
@@ -276,7 +452,8 @@ export function parseCodexRolloutLine(
   const rawReached = rateLimits?.rate_limit_reached_type ?? rateLimits?.rateLimitReachedType;
   const reachedType = typeof rawReached === 'string' ? rawReached : null;
 
-  if (!primary && !secondary && !usageMatched && !reachedType) {
+  const contextUsage = parseContextUsageLine(trimmed, previous?.contextUsage ?? null, now);
+  if (!primary && !secondary && !usageMatched && !reachedType && !contextUsage) {
     return null;
   }
 
@@ -293,7 +470,7 @@ export function parseCodexRolloutLine(
       ? 'ok'
       : 'unknown';
 
-  return buildSnapshotFromWindows(
+  const snap = buildSnapshotFromWindows(
     agentId,
     source,
     observedAt,
@@ -303,6 +480,8 @@ export function parseCodexRolloutLine(
     status,
     trimmed,
   );
+  snap.contextUsage = contextUsage ?? previous?.contextUsage ?? null;
+  return snap;
 }
 
 /**
@@ -356,7 +535,7 @@ export function parseClaudeStreamLine(
     }
 
     const status: QuotaStatus = statusStr === 'rejected' ? 'rate_limited' : 'ok';
-    return buildSnapshotFromWindows(
+    const snap = buildSnapshotFromWindows(
       agentId,
       source,
       observedAt,
@@ -366,6 +545,25 @@ export function parseClaudeStreamLine(
       status,
       trimmed,
     );
+    snap.contextUsage = previous?.contextUsage ?? null;
+    return snap;
+  }
+
+  if (obj.type === 'assistant') {
+    const ctx = parseContextUsageLine(trimmed, previous?.contextUsage ?? null, now);
+    if (!ctx) return null;
+    const snap = buildSnapshotFromWindows(
+      agentId,
+      source,
+      observedAt,
+      primary,
+      secondary,
+      prevUsage,
+      primary || secondary ? 'ok' : 'unknown',
+      trimmed,
+    );
+    snap.contextUsage = ctx;
+    return snap;
   }
 
   if (obj.type === 'result') {
@@ -376,8 +574,9 @@ export function parseClaudeStreamLine(
         ? { total_cost_usd: obj.total_cost_usd }
         : undefined;
     const { usage, matched } = extractUsage(mergedUsageInput, prevUsage, true);
-    if (!matched) return null;
-    return buildSnapshotFromWindows(
+    const ctx = parseContextUsageLine(trimmed, previous?.contextUsage ?? null, now);
+    if (!matched && !ctx) return null;
+    const snap = buildSnapshotFromWindows(
       agentId,
       source,
       observedAt,
@@ -387,6 +586,8 @@ export function parseClaudeStreamLine(
       primary || secondary ? 'ok' : 'unknown',
       trimmed,
     );
+    snap.contextUsage = ctx ?? previous?.contextUsage ?? null;
+    return snap;
   }
 
   return null;

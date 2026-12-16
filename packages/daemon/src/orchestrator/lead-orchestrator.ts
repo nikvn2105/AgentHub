@@ -25,7 +25,11 @@ import { CodexPoolManager } from '../agents/codex-pool.js';
 import { AgentProcessRunner, LocalProcessRunner } from '../agents/process-runner.js';
 import { GitWorktreeManager } from '../git/worktree-manager.js';
 import { HybridQuotaEngine } from '../quota/quota-engine.js';
-import { detectRateLimitOnExit, detectStructuredRateLimit } from '../quota/parsers.js';
+import {
+  detectRateLimitOnExit,
+  detectStructuredRateLimit,
+  parseContextUsageLine,
+} from '../quota/parsers.js';
 import { clampHandoffLoops } from '../security/validation.js';
 import { validateWorkspaceRepoPath } from '../security/workspace-guard.js';
 import { runCriticViaCli, runLeadChatViaCli } from './lead-critic-cli.js';
@@ -76,6 +80,7 @@ function issueSignature(issues: CriticReview['issues']): string {
 
 export class LeadOrchestrator {
   private activeTasks = new Map<string, Promise<void>>();
+  private activeTaskRecords = new Map<string, TaskRecord>();
   private killedTaskIds = new Set<string>();
   private readonly logBuffer: TaskLogBuffer;
   private readonly semaphore = new TaskSemaphore();
@@ -94,6 +99,19 @@ export class LeadOrchestrator {
       `http://127.0.0.1:${this.db.getSettings().remotePort}/mcp`,
   ) {
     this.logBuffer = new TaskLogBuffer(db);
+    this.quota.onQuotaUpdate((snapshot) => {
+      if (!snapshot.contextUsage) return;
+      for (const activeTask of this.activeTaskRecords.values()) {
+        if (activeTask.executorAgentId !== snapshot.agentId) continue;
+        const prevUpdated = activeTask.contextUsage?.updatedAt ?? '';
+        if (snapshot.contextUsage.updatedAt >= prevUpdated) {
+          activeTask.contextUsage = snapshot.contextUsage;
+          activeTask.updatedAt = new Date().toISOString();
+          this.db.upsertTask(activeTask);
+          this.broadcast({ type: 'task_updated', task: activeTask });
+        }
+      }
+    });
     this.criticEvaluator =
       criticEvaluator ??
       ((criticProfile, task, diffText) =>
@@ -646,6 +664,13 @@ export class LeadOrchestrator {
         onStdout: (line) => {
           this.appendLog(task, 'stdout', line);
           onStdoutLine?.(line);
+          const ctx = parseContextUsageLine(line, task.contextUsage ?? null);
+          if (ctx) {
+            task.contextUsage = ctx;
+            task.updatedAt = new Date().toISOString();
+            this.db.upsertTask(task);
+            this.broadcast({ type: 'task_updated', task });
+          }
           const live = this.quota.ingestLiveLine(profile.id, line);
           if (live) {
             task.quotaLive = live;
@@ -707,6 +732,7 @@ export class LeadOrchestrator {
     let finalStatus: TaskRecord['status'] = 'completed';
     let lastIssueSig = '';
     const maxLoops = clampHandoffLoops(task.maxHandoffLoops);
+    this.activeTaskRecords.set(task.id, task);
 
     // Live chat message updated in-place as Executor streams text/actions, finalized in finally()
     const liveChatMsgId = `chat_task_${task.id}`;
@@ -1027,6 +1053,7 @@ export class LeadOrchestrator {
         // Non-fatal if chat summary fails
       }
 
+      this.activeTaskRecords.delete(task.id);
       this.killedTaskIds.delete(task.id);
     }
   }
@@ -1444,6 +1471,7 @@ export class LeadOrchestrator {
         completedAt: null,
       };
       leadTaskId = leadTask.id;
+      this.activeTaskRecords.set(leadTask.id, leadTask);
       this.db.upsertTask(leadTask);
       this.broadcast({ type: 'task_updated', task: leadTask });
 
@@ -1471,6 +1499,13 @@ export class LeadOrchestrator {
             },
             onStdoutLine: (line) => {
               this.appendLog(leadTask, 'stdout', line);
+              const ctx = parseContextUsageLine(line, leadTask.contextUsage ?? null);
+              if (ctx) {
+                leadTask.contextUsage = ctx;
+                leadTask.updatedAt = new Date().toISOString();
+                this.db.upsertTask(leadTask);
+                this.broadcast({ type: 'task_updated', task: leadTask });
+              }
             },
             onStderrLine: (line) => {
               this.appendLog(leadTask, 'stderr', line);
@@ -1506,6 +1541,7 @@ export class LeadOrchestrator {
           leadTask.updatedAt = leadTask.completedAt;
           this.db.upsertTask(leadTask);
           this.broadcast({ type: 'task_updated', task: leadTask });
+          this.activeTaskRecords.delete(leadTask.id);
           this.activeTasks.delete(leadTask.id);
         }
       })();

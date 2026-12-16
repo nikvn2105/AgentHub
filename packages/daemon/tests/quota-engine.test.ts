@@ -13,6 +13,7 @@ import {
   evaluateSnapshotConfidence,
   parseClaudeStreamLine,
   parseCodexRolloutLine,
+  parseContextUsageLine,
   parseStreamOrJsonlLine,
 } from '../src/quota/parsers.js';
 import { HybridQuotaEngine } from '../src/quota/quota-engine.js';
@@ -309,5 +310,50 @@ describe('Quota Engine, Real Fixtures, 429 Detection & Probe Migration', () => {
     } finally {
       migratedDb.close();
     }
+  });
+
+  it('parses real Codex rollout and Claude stream-json context window usage', () => {
+    const codexRollout = JSON.stringify({
+      timestamp: '2026-12-16T13:00:15.282Z',
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: { input_tokens: 33030514, output_tokens: 53081, total_tokens: 33083595 },
+          last_token_usage: { input_tokens: 273687, output_tokens: 505, total_tokens: 274192 },
+          model_context_window: 475000,
+        },
+        rate_limits: { primary: { used_percent: 53, window_minutes: 300, resets_at: 1797433395 } },
+      },
+    });
+    const codexCtx = parseContextUsageLine(codexRollout);
+    expect(codexCtx).not.toBeNull();
+    expect(codexCtx!.usedTokens).toBe(274192);
+    expect(codexCtx!.contextWindow).toBe(475000);
+    expect(codexCtx!.usedPct).toBe(58);
+    expect(codexCtx!.totalTokens).toBe(33083595);
+
+    const codexSnap = parseCodexRolloutLine('codex-3', codexRollout, null);
+    expect(codexSnap?.contextUsage?.usedPct).toBe(58);
+
+    const claudeResult = JSON.stringify({
+      type: 'result',
+      usage: {
+        input_tokens: 6,
+        cache_creation_input_tokens: 33467,
+        cache_read_input_tokens: 113880,
+        output_tokens: 7840,
+        iterations: [{ input_tokens: 2, cache_read_input_tokens: 50096, cache_creation_input_tokens: 759 }],
+      },
+      modelUsage: {
+        'claude-opus-5-5': { contextWindow: 1000000 },
+      },
+    });
+    const claudeCtx = parseContextUsageLine(claudeResult);
+    expect(claudeCtx).not.toBeNull();
+    expect(claudeCtx!.usedTokens).toBe(50857);
+    expect(claudeCtx!.contextWindow).toBe(1000000);
+    expect(claudeCtx!.usedPct).toBe(5);
+    expect(claudeCtx!.model).toBe('claude-opus-5-5');
   });
 });

@@ -17,11 +17,13 @@ import {
   Search,
   Clock,
   FilePenLine,
+  Brain,
 } from 'lucide-react';
 import {
   ApplyResultMode,
   DiffFileSummary,
   PaginatedTaskLogs,
+  QuotaSnapshot,
   StructuredStreamCard,
   TaskLogEntry,
   TaskRecord,
@@ -30,7 +32,9 @@ import { apiRequest, setShellToken } from '../api/client';
 import { AgentAvatar } from './AgentAvatar';
 import {
   deriveTaskTelemetry,
+  formatContextDisplay,
   formatDurationCompact,
+  formatTokensCompact,
   isTaskActiveStatus,
   useLiveClock,
 } from '../utils/agent-activity';
@@ -160,6 +164,7 @@ function detectLangLabel(filePath: string): string {
 interface RightInspectorProps {
   task: TaskRecord | null;
   tasks?: TaskRecord[];
+  snapshots?: Record<string, QuotaSnapshot>;
   onSelectTask?: (taskId: string) => void;
   onKillTask: (taskId: string) => Promise<void>;
   onRefreshDiff: (taskId: string) => Promise<void>;
@@ -191,6 +196,7 @@ type InspectorTab = 'stream' | 'diff' | 'quota' | 'critic';
 export const RightInspector: React.FC<RightInspectorProps> = ({
   task,
   tasks = [],
+  snapshots,
   onSelectTask,
   onKillTask,
   onRefreshDiff,
@@ -480,7 +486,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           <div className={`space-y-1 ${tasksExpanded ? 'max-h-48 overflow-y-auto pr-0.5' : ''}`}>
             {visibleTasks.map((t) => {
               const badge = taskStatusBadge(t.status);
-              const tel = deriveTaskTelemetry(t, nowMs);
+              const tel = deriveTaskTelemetry(t, nowMs, snapshots);
+              const ctxInfo = formatContextDisplay(tel.contextUsage);
               const selected = t.id === task.id;
               return (
                 <button
@@ -509,6 +516,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         {tel.fileEditCount > 0 && (
                           <span className="text-emerald-300">• {tel.fileEditCount} file</span>
                         )}
+                        {ctxInfo && (
+                          <span className={`font-mono ${ctxInfo.toneClass}`}>• {ctxInfo.short}</span>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -528,7 +538,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       {/* Header with Live Animated Dot Avatar + Telemetry */}
       {(() => {
         const activeTaskForTelemetry: TaskRecord = { ...task, logs: mergedLogs };
-        const tel = deriveTaskTelemetry(activeTaskForTelemetry, nowMs);
+        const tel = deriveTaskTelemetry(activeTaskForTelemetry, nowMs, snapshots);
+        const ctxInfo = formatContextDisplay(tel.contextUsage);
         const isLead = task.id.startsWith('lead_chat_');
         return (
           <div className="p-3 border-b border-hub-border space-y-2 shrink-0">
@@ -605,6 +616,40 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 </span>
               </div>
             </div>
+
+            {/* Context Window Counter Bar */}
+            {ctxInfo && (
+              <div
+                className="rounded-lg bg-hub-bg/70 border border-hub-border/80 px-2.5 py-1.5 space-y-1 text-[10px]"
+                title={
+                  tel.contextUsage?.totalTokens
+                    ? `Tổng token tích lũy phiên: ${formatTokensCompact(tel.contextUsage.totalTokens)}${tel.contextUsage.model ? ` • Model: ${tel.contextUsage.model}` : ''}`
+                    : undefined
+                }
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1 text-slate-400">
+                    <Brain className={`w-3 h-3 ${ctxInfo.toneClass}`} />
+                    Ngữ cảnh
+                    {tel.contextUsage?.model ? (
+                      <span className="text-slate-500">({tel.contextUsage.model})</span>
+                    ) : null}
+                  </span>
+                  <span className={`font-mono font-semibold ${ctxInfo.toneClass}`}>
+                    {ctxInfo.full}
+                    {ctxInfo.highWarning ? ' • Sắp đầy' : ''}
+                  </span>
+                </div>
+                {ctxInfo.pct !== null && (
+                  <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all duration-300 ${ctxInfo.barClass}`}
+                      style={{ width: `${Math.max(2, ctxInfo.pct)}%` }}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         );
       })()}

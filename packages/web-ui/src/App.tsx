@@ -532,6 +532,7 @@ export const App: React.FC = () => {
       {view === 'command' && (
         <LiveAgentStrip
           tasks={state.tasks}
+          snapshots={state.snapshots}
           selectedTaskId={selectedTask?.id ?? null}
           onSelectTask={(id) => {
             setSelectedTaskId(id);
@@ -580,6 +581,7 @@ export const App: React.FC = () => {
               <CenterChat
                 settings={state.settings}
                 profiles={state.profiles}
+                snapshots={state.snapshots}
                 skills={state.skills ?? []}
                 messages={state.chat}
                 approvals={state.approvals}
@@ -597,6 +599,7 @@ export const App: React.FC = () => {
               <RightInspector
                 task={selectedTask}
                 tasks={state.tasks}
+                snapshots={state.snapshots}
                 onSelectTask={setSelectedTaskId}
                 onKillTask={handleKillTask}
                 onRefreshDiff={handleRefreshDiff}
@@ -610,6 +613,7 @@ export const App: React.FC = () => {
                 <CenterChat
                   settings={state.settings}
                   profiles={state.profiles}
+                  snapshots={state.snapshots}
                   skills={state.skills ?? []}
                   messages={state.chat}
                   approvals={state.approvals}
@@ -633,6 +637,7 @@ export const App: React.FC = () => {
                 <RightInspector
                   task={selectedTask}
                   tasks={state.tasks}
+                  snapshots={state.snapshots}
                   onSelectTask={setSelectedTaskId}
                   onKillTask={handleKillTask}
                   onRefreshDiff={handleRefreshDiff}

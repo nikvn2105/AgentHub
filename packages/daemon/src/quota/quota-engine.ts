@@ -106,7 +106,12 @@ export class HybridQuotaEngine {
   }
 
   private emitSnapshot(snapshot: QuotaSnapshot): void {
-    const saved = this.db.saveQuotaSnapshot(snapshot);
+    const existing = this.cache.get(snapshot.agentId)?.snapshot ?? this.db.getLatestQuotaSnapshot(snapshot.agentId);
+    const merged: QuotaSnapshot =
+      snapshot.contextUsage || !existing?.contextUsage
+        ? snapshot
+        : { ...snapshot, contextUsage: existing.contextUsage };
+    const saved = this.db.saveQuotaSnapshot(merged);
     this.watcher.seedSnapshot(saved);
     const settings = this.db.getSettings();
     const profile = this.db.getProfile(saved.agentId);

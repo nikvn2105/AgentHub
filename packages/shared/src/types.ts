@@ -59,6 +59,15 @@ export interface TokenUsage {
   totalCostUsd: number;
 }
 
+export interface ContextUsage {
+  usedTokens: number;
+  contextWindow: number | null;
+  usedPct: number | null;
+  totalTokens?: number | null;
+  model?: string | null;
+  updatedAt: string;
+}
+
 export interface QuotaSnapshot {
   id?: string;
   agentId: string;
@@ -75,6 +84,7 @@ export interface QuotaSnapshot {
   secondaryRemainingPct: number | null;
   resetsAt: string | null;
   tokenUsage: TokenUsage;
+  contextUsage?: ContextUsage | null;
   rawOutput?: string;
   status: QuotaStatus;
 }
@@ -197,6 +207,7 @@ export interface TaskRecord {
   quotaLive: QuotaSnapshot | null;
   quotaAfter: QuotaSnapshot | null;
   quotaDelta: QuotaDelta | null;
+  contextUsage?: ContextUsage | null;
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;

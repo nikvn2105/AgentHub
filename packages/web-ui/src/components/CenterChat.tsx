@@ -20,6 +20,7 @@ import {
   Clock,
   Terminal,
   FilePenLine,
+  Brain,
 } from 'lucide-react';
 import {
   AgentProfile,
@@ -28,12 +29,14 @@ import {
   ChatMessage,
   DiffFileSummary,
   HubSettings,
+  QuotaSnapshot,
   TaskRecord,
 } from '@agenthub/shared';
 import { apiRequest } from '../api/client';
 import { AgentAvatar } from './AgentAvatar';
 import {
   deriveTaskTelemetry,
+  formatContextDisplay,
   formatDurationCompact,
   isTaskActiveStatus,
   useLiveClock,
@@ -231,6 +234,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onResolve 
 interface CenterChatProps {
   settings: HubSettings;
   profiles: AgentProfile[];
+  snapshots?: Record<string, QuotaSnapshot>;
   skills?: Array<{ name: string; description: string }>;
   messages: ChatMessage[];
   approvals: ApprovalRequest[];
@@ -299,6 +303,7 @@ const AUTONOMY_MODES: Array<{
 export const CenterChat: React.FC<CenterChatProps> = ({
   settings,
   profiles,
+  snapshots,
   skills = [],
   messages,
   approvals,
@@ -333,8 +338,17 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   const activeLeadHasMsg = activeLeadTask
     ? messages.some((m) => m.taskId === activeLeadTask.id && m.role !== 'user')
     : false;
-  const activeLeadTel = activeLeadTask ? deriveTaskTelemetry(activeLeadTask, nowMs) : null;
+  const activeLeadTel = activeLeadTask ? deriveTaskTelemetry(activeLeadTask, nowMs, snapshots) : null;
   const showPendingLeadBubble = (sending || Boolean(activeLeadTask)) && !activeLeadHasMsg;
+  const latestLeadTask = tasks.find(
+    (t) => t.id.startsWith('lead_chat_') && t.executorAgentId === settings.leadAgentId,
+  );
+  const leadContextInfo = formatContextDisplay(
+    activeLeadTask?.contextUsage ??
+      snapshots?.[settings.leadAgentId]?.contextUsage ??
+      latestLeadTask?.contextUsage ??
+      null,
+  );
 
   const handleCopyMessage = async (id: string, text: string) => {
     let copied = false;
@@ -586,23 +600,44 @@ export const CenterChat: React.FC<CenterChatProps> = ({
 
         {/* Compact Summary Bar when collapsed */}
         {!controlsExpanded && (
-          <button
-            type="button"
-            onClick={() => setControlsExpanded(true)}
-            className="w-full text-left flex items-center justify-between gap-2 px-2.5 py-1 rounded-lg bg-hub-bg/70 border border-hub-border text-[11px] text-slate-300 hover:border-blue-500/40"
-          >
-            <span className="truncate">
-              {settings.agentAdminMode && (
-                <span className="mr-1.5 px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold">
-                  ADMIN
-                </span>
-              )}
-              Lead: <strong className="text-blue-300">{settings.leadAgentId}</strong> • Exec:{' '}
-              <strong className="text-emerald-300">{settings.executorTarget}</strong> •{' '}
-              {AUTONOMY_MODES.find((m) => m.id === settings.autonomyMode)?.label ?? settings.autonomyMode}
-            </span>
-            <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-          </button>
+          <div className="space-y-1">
+            <button
+              type="button"
+              onClick={() => setControlsExpanded(true)}
+              className="w-full text-left flex items-center justify-between gap-2 px-2.5 py-1 rounded-lg bg-hub-bg/70 border border-hub-border text-[11px] text-slate-300 hover:border-blue-500/40"
+            >
+              <span className="truncate">
+                {settings.agentAdminMode && (
+                  <span className="mr-1.5 px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold">
+                    ADMIN
+                  </span>
+                )}
+                Lead: <strong className="text-blue-300">{settings.leadAgentId}</strong> • Exec:{' '}
+                <strong className="text-emerald-300">{settings.executorTarget}</strong> •{' '}
+                {AUTONOMY_MODES.find((m) => m.id === settings.autonomyMode)?.label ?? settings.autonomyMode}
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                {leadContextInfo && (
+                  <span
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-hub-card/90 border border-hub-border font-mono text-[10px] ${leadContextInfo.toneClass}`}
+                    title={`Ngữ cảnh phiên Lead (${settings.leadAgentId}): ${leadContextInfo.full}${leadContextInfo.highWarning ? ' — Sắp đầy, nên gõ /clear' : ''}`}
+                  >
+                    <Brain className="w-3 h-3" />
+                    <span>{leadContextInfo.full}</span>
+                  </span>
+                )}
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              </div>
+            </button>
+            {leadContextInfo && leadContextInfo.pct !== null && (
+              <div className="h-1 w-full rounded-full bg-hub-bg overflow-hidden px-0.5">
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${leadContextInfo.barClass}`}
+                  style={{ width: `${Math.max(2, leadContextInfo.pct)}%` }}
+                />
+              </div>
+            )}
+          </div>
         )}
 
         {skillsMsg && (
@@ -828,7 +863,8 @@ export const CenterChat: React.FC<CenterChatProps> = ({
         {messages.map((msg) => {
           const isUser = msg.role === 'user';
           const linkedTask = msg.taskId ? tasks.find((t) => t.id === msg.taskId) : null;
-          const tel = linkedTask ? deriveTaskTelemetry(linkedTask, nowMs) : null;
+          const tel = linkedTask ? deriveTaskTelemetry(linkedTask, nowMs, snapshots) : null;
+          const ctxInfo = tel ? formatContextDisplay(tel.contextUsage) : null;
           const displayAgentId = msg.agentId ?? linkedTask?.executorAgentId ?? settings.leadAgentId;
           const isLeadMsg =
             !linkedTask || linkedTask.id.startsWith('lead_chat_') || displayAgentId === settings.leadAgentId;
@@ -895,6 +931,15 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                           <span className="inline-flex items-center gap-0.5 text-emerald-300/90">
                             <FilePenLine className="w-2.5 h-2.5" />
                             {tel.fileEditCount}
+                          </span>
+                        )}
+                        {ctxInfo && (
+                          <span
+                            className={`inline-flex items-center gap-0.5 ${ctxInfo.toneClass}`}
+                            title={`Ngữ cảnh: ${ctxInfo.full}`}
+                          >
+                            <Brain className="w-2.5 h-2.5" />
+                            {ctxInfo.short}
                           </span>
                         )}
                       </div>

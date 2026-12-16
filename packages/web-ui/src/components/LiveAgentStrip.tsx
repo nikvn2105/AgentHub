@@ -1,8 +1,9 @@
 import React from 'react';
-import { Clock, FilePenLine, Terminal } from 'lucide-react';
-import { TaskRecord } from '@agenthub/shared';
+import { Brain, Clock, FilePenLine, Terminal } from 'lucide-react';
+import { QuotaSnapshot, TaskRecord } from '@agenthub/shared';
 import {
   deriveTaskTelemetry,
+  formatContextDisplay,
   formatDurationCompact,
   isTaskActiveStatus,
   useLiveClock,
@@ -11,6 +12,7 @@ import { AgentAvatar } from './AgentAvatar';
 
 interface LiveAgentStripProps {
   tasks: TaskRecord[];
+  snapshots?: Record<string, QuotaSnapshot>;
   selectedTaskId: string | null;
   onSelectTask: (taskId: string) => void;
 }
@@ -28,6 +30,7 @@ const MOOD_PILL_STYLE: Record<string, string> = {
 
 export const LiveAgentStrip: React.FC<LiveAgentStripProps> = ({
   tasks,
+  snapshots,
   selectedTaskId,
   onSelectTask,
 }) => {
@@ -55,7 +58,8 @@ export const LiveAgentStrip: React.FC<LiveAgentStripProps> = ({
       </span>
       <div className="flex items-center gap-2 min-w-0">
         {visibleTasks.map((task) => {
-          const tel = deriveTaskTelemetry(task, nowMs);
+          const tel = deriveTaskTelemetry(task, nowMs, snapshots);
+          const ctxInfo = formatContextDisplay(tel.contextUsage);
           const isLead = task.id.startsWith('lead_chat_');
           const selected = task.id === selectedTaskId;
           const moodCls = MOOD_PILL_STYLE[tel.mood] ?? MOOD_PILL_STYLE.idle;
@@ -105,6 +109,15 @@ export const LiveAgentStrip: React.FC<LiveAgentStripProps> = ({
                     <span className="inline-flex items-center gap-0.5 text-emerald-300/90 shrink-0">
                       <FilePenLine className="w-2.5 h-2.5" />
                       {tel.fileEditCount}
+                    </span>
+                  )}
+                  {ctxInfo && (
+                    <span
+                      className={`inline-flex items-center gap-0.5 font-mono shrink-0 ${ctxInfo.toneClass}`}
+                      title={`Ngữ cảnh: ${ctxInfo.full}`}
+                    >
+                      <Brain className="w-2.5 h-2.5" />
+                      {ctxInfo.short}
                     </span>
                   )}
                 </div>

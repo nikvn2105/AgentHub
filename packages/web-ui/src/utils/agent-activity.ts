@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { TaskLogEntry, TaskRecord } from '@agenthub/shared';
+import { ContextUsage, QuotaSnapshot, TaskLogEntry, TaskRecord } from '@agenthub/shared';
 
 export type AgentMood =
   | 'idle'
@@ -20,6 +20,75 @@ export interface TaskLiveTelemetry {
   editedFiles: string[];
   elapsedMs: number;
   isActive: boolean;
+  contextUsage: ContextUsage | null;
+}
+
+export function formatTokensCompact(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens < 0) return '0';
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000;
+    return m >= 10 ? `${Math.round(m)}M` : `${Number(m.toFixed(1))}M`;
+  }
+  if (tokens >= 1_000) {
+    const k = tokens / 1_000;
+    return k >= 100 ? `${Math.round(k)}k` : `${Number(k.toFixed(1))}k`;
+  }
+  return String(Math.round(tokens));
+}
+
+export interface ContextDisplayInfo {
+  short: string;
+  full: string;
+  pct: number | null;
+  toneClass: string;
+  barClass: string;
+  highWarning: boolean;
+}
+
+export function formatContextDisplay(ctx: ContextUsage | null | undefined): ContextDisplayInfo | null {
+  if (!ctx || (ctx.usedTokens <= 0 && !ctx.contextWindow)) return null;
+  const pct =
+    ctx.usedPct !== null && ctx.usedPct !== undefined
+      ? ctx.usedPct
+      : ctx.contextWindow && ctx.contextWindow > 0
+        ? Math.max(0, Math.min(100, Math.round((ctx.usedTokens / ctx.contextWindow) * 100)))
+        : null;
+  const usedStr = formatTokensCompact(ctx.usedTokens);
+  const winStr = ctx.contextWindow ? formatTokensCompact(ctx.contextWindow) : null;
+  const short = pct !== null ? `${pct}%` : usedStr;
+  const full = winStr ? `${usedStr} / ${winStr}${pct !== null ? ` (${pct}%)` : ''}` : `${usedStr} tok`;
+  const highWarning = pct !== null && pct >= 85;
+  const toneClass =
+    pct === null
+      ? 'text-cyan-300'
+      : pct >= 85
+        ? 'text-rose-300'
+        : pct >= 60
+          ? 'text-amber-300'
+          : 'text-cyan-300';
+  const barClass =
+    pct === null
+      ? 'bg-cyan-400'
+      : pct >= 85
+        ? 'bg-rose-500'
+        : pct >= 60
+          ? 'bg-amber-400'
+          : 'bg-cyan-400';
+  return { short, full, pct, toneClass, barClass, highWarning };
+}
+
+export function resolveTaskContextUsage(
+  task: TaskRecord,
+  snapshots?: Record<string, QuotaSnapshot>,
+): ContextUsage | null {
+  if (task.contextUsage && (task.contextUsage.usedTokens > 0 || task.contextUsage.contextWindow)) {
+    return task.contextUsage;
+  }
+  const snapCtx = snapshots?.[task.executorAgentId]?.contextUsage ?? null;
+  if (snapCtx && (snapCtx.usedTokens > 0 || snapCtx.contextWindow)) {
+    return snapCtx;
+  }
+  return null;
 }
 
 export function isTaskActiveStatus(status: TaskRecord['status']): boolean {
@@ -174,7 +243,11 @@ function classifyLogEntry(entry: TaskLogEntry): {
   return {};
 }
 
-export function deriveTaskTelemetry(task: TaskRecord, nowMs: number): TaskLiveTelemetry {
+export function deriveTaskTelemetry(
+  task: TaskRecord,
+  nowMs: number,
+  snapshots?: Record<string, QuotaSnapshot>,
+): TaskLiveTelemetry {
   const logs = task.logs ?? [];
   const startIso = task.process?.startedAt ?? task.createdAt;
   const startMs = Date.parse(startIso) || nowMs;
@@ -187,6 +260,7 @@ export function deriveTaskTelemetry(task: TaskRecord, nowMs: number): TaskLiveTe
   let latestMood: AgentMood | null = null;
   let latestDetail = '';
 
+  let fallbackLogContext: ContextUsage | null = null;
   // Deduplicate item.started + item.completed command counts cleanly by counting completed or unique steps
   let startedCmdPending = false;
   for (const entry of logs) {
@@ -197,6 +271,44 @@ export function deriveTaskTelemetry(task: TaskRecord, nowMs: number): TaskLiveTe
     const info = classifyLogEntry(entry);
     if (info.mood) latestMood = info.mood;
     if (info.detail) latestDetail = info.detail;
+    if (trimmed.includes('"usage"') && trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const uObj = JSON.parse(trimmed) as Record<string, unknown>;
+        if (uObj.type === 'turn.completed' && uObj.usage && typeof uObj.usage === 'object') {
+          const u = uObj.usage as Record<string, unknown>;
+          const total =
+            (typeof u.input_tokens === 'number' ? u.input_tokens : 0) +
+            (typeof u.output_tokens === 'number' ? u.output_tokens : 0);
+          if (total > 0) {
+            fallbackLogContext = {
+              usedTokens: Math.round(total),
+              contextWindow: null,
+              usedPct: null,
+              totalTokens: Math.round(total),
+              updatedAt: entry.timestamp,
+            };
+          }
+        } else if (uObj.type === 'assistant' && uObj.message && typeof uObj.message === 'object') {
+          const u = (uObj.message as { usage?: Record<string, unknown> }).usage;
+          if (u) {
+            const used =
+              (typeof u.input_tokens === 'number' ? u.input_tokens : 0) +
+              (typeof u.cache_read_input_tokens === 'number' ? u.cache_read_input_tokens : 0) +
+              (typeof u.cache_creation_input_tokens === 'number' ? u.cache_creation_input_tokens : 0);
+            if (used > 0) {
+              fallbackLogContext = {
+                usedTokens: Math.round(used),
+                contextWindow: null,
+                usedPct: null,
+                updatedAt: entry.timestamp,
+              };
+            }
+          }
+        }
+      } catch {
+        // Ignore truncated log lines
+      }
+    }
     if (info.isCommand) {
       if (isItemStarted) {
         startedCmdPending = true;
@@ -265,6 +377,7 @@ export function deriveTaskTelemetry(task: TaskRecord, nowMs: number): TaskLiveTe
     editedFiles: [...editedFilesSet],
     elapsedMs,
     isActive,
+    contextUsage: resolveTaskContextUsage(task, snapshots) ?? fallbackLogContext,
   };
 }
 
