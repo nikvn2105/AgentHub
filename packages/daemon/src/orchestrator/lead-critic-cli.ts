@@ -298,12 +298,14 @@ export async function runLeadChatViaCli(params: {
       }
     } else if (leadProfile.provider === 'codex') {
       extraArgs.push(
-        '-c',
-        'approval_policy="never"',
+        '--sandbox',
+        'read-only',
         '-c',
         `mcp_servers.agenthub.url=${JSON.stringify(mcpUrl)}`,
         '-c',
         'mcp_servers.agenthub.bearer_token_env_var="AGENTHUB_AGENT_TOKEN"',
+        '-c',
+        'mcp_servers.agenthub.default_tools_approval_mode="approve"',
       );
     }
 
