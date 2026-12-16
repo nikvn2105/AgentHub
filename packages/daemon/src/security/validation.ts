@@ -33,6 +33,7 @@ const ALLOWED_SETTINGS_KEYS = new Set([
   'maxConcurrentPerAccount',
   'worktreeRetentionDays',
   'requirePinForRemoteApproval',
+  'agentAdminMode',
   'quotaCeilingPct',
   'quotaCacheTtlSec',
   'codexPool',
@@ -186,6 +187,13 @@ export function validateSettingsPatch(
       return { ok: false, error: 'requirePinForRemoteApproval phải là boolean.' };
     }
     patch.requirePinForRemoteApproval = rawBody.requirePinForRemoteApproval;
+  }
+
+  if ('agentAdminMode' in rawBody) {
+    if (typeof rawBody.agentAdminMode !== 'boolean') {
+      return { ok: false, error: 'agentAdminMode phải là boolean.' };
+    }
+    patch.agentAdminMode = rawBody.agentAdminMode;
   }
 
   if ('quotaCeilingPct' in rawBody) {

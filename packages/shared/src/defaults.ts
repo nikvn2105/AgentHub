@@ -97,6 +97,7 @@ export function createDefaultSettings(): HubSettings {
     maxConcurrentPerAccount: 1,
     worktreeRetentionDays: 7,
     requirePinForRemoteApproval: false,
+    agentAdminMode: false,
     quotaCeilingPct: 95,
     quotaCacheTtlSec: 45,
     codexPool: {

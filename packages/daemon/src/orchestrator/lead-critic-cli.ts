@@ -23,6 +23,15 @@ export const LEAD_SYSTEM_PROMPT_VI = [
   '4. Luôn trả lời ĐẦY ĐỦ toàn bộ thông tin kiểm tra được, kết quả, lỗi và lời xin phép (nếu có) bằng tiếng Việt rõ ràng để hiển thị trọn vẹn trong khung chat.',
 ].join('\n');
 
+export const LEAD_ADMIN_SYSTEM_PROMPT_VI = [
+  'Bạn là Lead Agent của AgentHub đang chạy ở CHẾ ĐỘ ADMIN TOÀN QUYỀN MÁY TÍNH (do chủ máy chủ động bật).',
+  'Quyền hạn hiện tại:',
+  '1. Bạn có TOÀN QUYỀN tiếp quản máy tính theo yêu cầu trực tiếp của người dùng: đọc, ghi, sửa, xóa tệp/thư mục trên mọi ổ đĩa, chạy PowerShell/CMD, điều khiển ứng dụng desktop (agent-desktop), cài đặt phần mềm và quản trị hệ thống Windows.',
+  '2. Bạn cũng có toàn quyền điều phối Executor qua MCP AgentHub (dispatch_task, list_agents_and_quota, get_task_status, read_task_diff, send_followup, ask_critic, apply_task_result, request_approval).',
+  '3. Với các tác vụ phá hủy dữ liệu không thể khôi phục (xóa hàng loạt ổ đĩa, format, xóa dữ liệu cá nhân), nếu người dùng chưa xác nhận rõ danh sách cần xóa, hãy liệt kê ngắn gọn rồi hỏi xác nhận 1 lần trước khi thực thi.',
+  '4. Luôn báo cáo đầy đủ, trung thực kết quả thực tế bằng tiếng Việt trong khung chat.',
+].join('\n');
+
 export const CriticOutputSchema = z.object({
   verdict: z.enum(['approve', 'request_changes', 'comment']),
   summary: z.string().min(1),
@@ -260,6 +269,7 @@ export async function runLeadChatViaCli(params: {
   agentToken?: string;
   cwd: string;
   runner: AgentProcessRunner;
+  adminMode?: boolean;
   runId?: string;
   onSpawn?: (info: TaskProcessInfo) => void;
   onStdoutLine?: (line: string) => void;
@@ -275,6 +285,7 @@ export async function runLeadChatViaCli(params: {
     agentToken,
     cwd,
     runner,
+    adminMode = false,
     runId: customRunId,
     onSpawn,
     onStdoutLine,
@@ -287,6 +298,8 @@ export async function runLeadChatViaCli(params: {
   try {
     ensureProfileHome(leadProfile);
     const extraArgs: string[] = [];
+
+    const activeSystemPrompt = adminMode ? LEAD_ADMIN_SYSTEM_PROMPT_VI : LEAD_SYSTEM_PROMPT_VI;
 
     if (leadProfile.provider === 'claude') {
       // Token is passed via AGENTHUB_AGENT_TOKEN env var; config file uses env expansion and lives in private temp dir
@@ -307,15 +320,21 @@ export async function runLeadChatViaCli(params: {
         { encoding: 'utf8', mode: 0o600 },
       );
       extraArgs.push('--mcp-config', mcpConfigPath, '--strict-mcp-config');
-      extraArgs.push('--allowedTools', 'Read', 'Glob', 'Grep', 'LS', 'Bash', 'mcp__agenthub__*');
-      extraArgs.push('--append-system-prompt', LEAD_SYSTEM_PROMPT_VI);
+      if (adminMode) {
+        extraArgs.push('--dangerously-skip-permissions');
+      } else {
+        extraArgs.push('--allowedTools', 'Read', 'Glob', 'Grep', 'LS', 'Bash', 'mcp__agenthub__*');
+      }
+      extraArgs.push('--append-system-prompt', activeSystemPrompt);
       if (sessionId) {
         extraArgs.push('--resume', sessionId);
       }
     } else if (leadProfile.provider === 'codex') {
       extraArgs.push(
         '-c',
-        process.platform === 'win32' ? 'sandbox_mode="danger-full-access"' : 'sandbox_mode="read-only"',
+        adminMode || process.platform === 'win32'
+          ? 'sandbox_mode="danger-full-access"'
+          : 'sandbox_mode="read-only"',
         '-c',
         `mcp_servers.agenthub.url=${JSON.stringify(mcpUrl)}`,
         '-c',
@@ -327,7 +346,7 @@ export async function runLeadChatViaCli(params: {
 
     const effectivePrompt =
       leadProfile.provider === 'codex' && !sessionId
-        ? `${LEAD_SYSTEM_PROMPT_VI}\n\nNgười dùng: ${userMessage}`
+        ? `${activeSystemPrompt}\n\nNgười dùng: ${userMessage}`
         : userMessage;
 
     const profileForCall: AgentProfile = {

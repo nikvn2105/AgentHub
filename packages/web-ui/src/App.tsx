@@ -189,7 +189,13 @@ export const App: React.FC = () => {
   };
 
   const handleUpdateSettings = async (patch: Partial<HubSettings>) => {
-    const roleKeys = new Set(['leadAgentId', 'executorTarget', 'criticAgentId', 'autonomyMode']);
+    const roleKeys = new Set([
+      'leadAgentId',
+      'executorTarget',
+      'criticAgentId',
+      'autonomyMode',
+      'agentAdminMode',
+    ]);
     const patchKeys = Object.keys(patch);
     const isRoleOnlyPatch = patchKeys.length > 0 && patchKeys.every((k) => roleKeys.has(k));
     const endpoint = isRoleOnlyPatch ? '/api/session/roles' : '/api/settings';
@@ -201,6 +207,29 @@ export const App: React.FC = () => {
       });
       setState((prev) => (prev ? { ...prev, settings: res.settings } : prev));
     } catch (err: unknown) {
+      const e2 = err as Error & { requiresShellPin?: boolean };
+      if (e2.requiresShellPin) {
+        const pin = window.prompt('Nhập Shell PIN để bật Chế độ Admin toàn quyền máy tính:');
+        if (!pin) return;
+        try {
+          const unlocked = await apiRequest<{ shellToken: string }>('/api/remote/shell-unlock', {
+            method: 'POST',
+            body: JSON.stringify({ pin }),
+          });
+          setShellToken(unlocked.shellToken);
+          const res = await apiRequest<{ settings: HubSettings }>(endpoint, {
+            method: 'PUT',
+            body: JSON.stringify(patch),
+          });
+          setState((prev) => (prev ? { ...prev, settings: res.settings } : prev));
+          return;
+        } catch (pinErr: unknown) {
+          const msg = pinErr instanceof Error ? pinErr.message : 'Xác thực Shell PIN thất bại.';
+          setActionError(msg);
+          window.setTimeout(() => setActionError((cur) => (cur === msg ? null : cur)), 5000);
+          return;
+        }
+      }
       const msg = err instanceof Error ? err.message : 'Không thể cập nhật cài đặt.';
       setActionError(msg);
       window.setTimeout(() => setActionError((cur) => (cur === msg ? null : cur)), 5000);

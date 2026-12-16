@@ -217,6 +217,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           />
           <span className="text-slate-300">Bắt buộc nhập Shell PIN mỗi khi duyệt từ xa (iPhone)</span>
         </label>
+        <label className="flex items-center gap-2 sm:col-span-4 pt-1">
+          <input
+            type="checkbox"
+            checked={Boolean(settings.agentAdminMode)}
+            onChange={(e) => {
+              const next = e.target.checked;
+              if (
+                next &&
+                !window.confirm(
+                  'Bật Chế độ Admin toàn quyền máy tính? Agent sẽ có quyền thao tác toàn máy ngoài thư mục dự án.',
+                )
+              ) {
+                return;
+              }
+              void onUpdateSettings({ agentAdminMode: next });
+            }}
+          />
+          <span className={settings.agentAdminMode ? 'text-rose-300 font-semibold' : 'text-slate-300'}>
+            Chế độ Admin: cho phép Agent toàn quyền tiếp quản máy tính (đọc/ghi/xóa/PowerShell/agent-desktop toàn máy)
+          </span>
+        </label>
       </section>
 
       {/* Profiles List */}

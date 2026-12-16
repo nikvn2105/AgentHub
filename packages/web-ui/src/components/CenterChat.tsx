@@ -463,6 +463,11 @@ export const CenterChat: React.FC<CenterChatProps> = ({
             className="w-full text-left flex items-center justify-between gap-2 px-2.5 py-1 rounded-lg bg-hub-bg/70 border border-hub-border text-[11px] text-slate-300 hover:border-blue-500/40"
           >
             <span className="truncate">
+              {settings.agentAdminMode && (
+                <span className="mr-1.5 px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold">
+                  ADMIN
+                </span>
+              )}
               Lead: <strong className="text-blue-300">{settings.leadAgentId}</strong> • Exec:{' '}
               <strong className="text-emerald-300">{settings.executorTarget}</strong> •{' '}
               {AUTONOMY_MODES.find((m) => m.id === settings.autonomyMode)?.label ?? settings.autonomyMode}
@@ -578,6 +583,49 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                   </button>
                 );
               })}
+            </div>
+
+            {/* Full-Computer Agent Admin Mode toggle */}
+            <div
+              className={`rounded-xl border px-3 py-2 flex items-center justify-between gap-2 text-xs ${
+                settings.agentAdminMode
+                  ? 'bg-rose-600/15 border-rose-500/60 text-rose-100'
+                  : 'bg-hub-bg border-hub-border text-slate-300'
+              }`}
+            >
+              <div className="min-w-0">
+                <div className="font-semibold flex items-center gap-1.5">
+                  <ShieldAlert className={`w-3.5 h-3.5 ${settings.agentAdminMode ? 'text-rose-400' : 'text-slate-400'}`} />
+                  Chế độ Admin (Toàn quyền máy tính)
+                </div>
+                <div className="text-[10px] opacity-80">
+                  {settings.agentAdminMode
+                    ? 'Đang BẬT: Agent toàn quyền đọc/ghi/xóa/PowerShell/desktop trên toàn máy.'
+                    : 'Đang TẮT: Agent chỉ thao tác trong thư mục dự án.'}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !settings.agentAdminMode;
+                  if (
+                    next &&
+                    !window.confirm(
+                      'Bật Chế độ Admin toàn quyền máy tính? Agent sẽ được phép chạy PowerShell, sửa/xóa tệp và điều khiển toàn bộ máy tính ngoài thư mục dự án.',
+                    )
+                  ) {
+                    return;
+                  }
+                  void onUpdateSettings({ agentAdminMode: next });
+                }}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold shrink-0 transition ${
+                  settings.agentAdminMode
+                    ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                    : 'bg-hub-card hover:bg-hub-border border border-hub-border text-slate-200'
+                }`}
+              >
+                {settings.agentAdminMode ? 'Đang BẬT (Tắt)' : 'Bật Admin'}
+              </button>
             </div>
 
             <div className="flex items-center justify-between gap-2 text-xs">

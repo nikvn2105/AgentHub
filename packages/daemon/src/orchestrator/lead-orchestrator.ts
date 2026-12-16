@@ -171,6 +171,9 @@ export class LeadOrchestrator {
     } else {
       candidate = process.cwd();
     }
+    if (settings.agentAdminMode) {
+      return candidate;
+    }
     return validateWorkspaceRepoPath(candidate, settings.allowedWorkspaceRoots);
   }
 
@@ -543,40 +546,51 @@ export class LeadOrchestrator {
   ): Promise<{ exitCode: number | null; hit429: boolean; rateLimitReset: string | null }> {
     ensureProfileHome(profile);
     const cwd = task.worktreePath ?? task.repoPath;
-    const scopedPrompt = [
-      '[QUY TẮC PHẠM VI AGENTHUB]',
-      `- Bạn ĐƯỢC PHÉP đọc mọi thông tin, tệp, log, cấu hình trên máy để điều tra và kiểm tra.`,
-      `- Bạn CHỈ ĐƯỢC thao tác (tạo/sửa/xóa tệp, chạy lệnh thay đổi trạng thái) trong thư mục dự án/worktree hiện tại: ${cwd}`,
-      `- Nếu cần thao tác NGOÀI phạm vi thư mục dự án này, KHÔNG tự thực hiện; hãy nêu rõ lời xin phép (đường dẫn, thao tác/lệnh cụ thể, lý do) trong báo cáo kết quả để người dùng phê duyệt.`,
-      `- Trả về đầy đủ toàn bộ kết quả kiểm tra, thay đổi và đề xuất xin phép (nếu có).`,
-      '',
-      prompt,
-    ].join('\n');
+    const isAdminMode = Boolean(this.db.getSettings().agentAdminMode);
+    const scopedPrompt = isAdminMode
+      ? [
+          '[CHẾ ĐỘ ADMIN TOÀN QUYỀN MÁY TÍNH — AGENTHUB]',
+          `- Chủ máy đã chủ động bật Chế độ Admin toàn quyền máy tính. Bạn được phép đọc, ghi, sửa, xóa, cài đặt và chạy lệnh PowerShell/CMD/agent-desktop trên toàn bộ máy tính để hoàn thành yêu cầu.`,
+          `- Thư mục làm việc mặc định hiện tại: ${cwd}`,
+          `- Trả về đầy đủ toàn bộ kết quả thực hiện, thay đổi và lỗi (nếu có).`,
+          '',
+          prompt,
+        ].join('\n')
+      : [
+          '[QUY TẮC PHẠM VI AGENTHUB]',
+          `- Bạn ĐƯỢC PHÉP đọc mọi thông tin, tệp, log, cấu hình trên máy để điều tra và kiểm tra.`,
+          `- Bạn CHỈ ĐƯỢC thao tác (tạo/sửa/xóa tệp, chạy lệnh thay đổi trạng thái) trong thư mục dự án/worktree hiện tại: ${cwd}`,
+          `- Nếu cần thao tác NGOÀI phạm vi thư mục dự án này, KHÔNG tự thực hiện; hãy nêu rõ lời xin phép (đường dẫn, thao tác/lệnh cụ thể, lý do) trong báo cáo kết quả để người dùng phê duyệt.`,
+          `- Trả về đầy đủ toàn bộ kết quả kiểm tra, thay đổi và đề xuất xin phép (nếu có).`,
+          '',
+          prompt,
+        ].join('\n');
 
     const profileForRun: AgentProfile =
       profile.provider === 'claude'
         ? {
             ...profile,
-            cliArgs: [
-              ...profile.cliArgs,
-              '--allowedTools',
-              'Read',
-              'Glob',
-              'Grep',
-              'LS',
-              'Edit',
-              'Write',
-              'Bash',
-              '--permission-mode',
-              'acceptEdits',
-            ],
+            cliArgs: isAdminMode
+              ? [...profile.cliArgs, '--dangerously-skip-permissions']
+              : [
+                  ...profile.cliArgs,
+                  '--allowedTools',
+                  'Read',
+                  'Glob',
+                  'Grep',
+                  'LS',
+                  'Edit',
+                  'Write',
+                  'Bash',
+                  '--permission-mode',
+                  'acceptEdits',
+                ],
           }
         : profile;
 
     const invocation = buildTaskInvocation(profileForRun, scopedPrompt, cwd);
-    // On Windows, Codex CLI's workspace-write sandbox + approval_policy="never" blocks CreateProcess for powershell.exe/cmd.exe.
-    // Since AgentHub already isolates executor tasks inside a dedicated git worktree + approval gate, allow shell execution inside the worktree.
-    if (process.platform === 'win32' && profile.provider === 'codex') {
+    // On Windows (or in full-computer Admin Mode), Codex CLI's workspace-write sandbox + approval_policy="never" blocks CreateProcess for powershell.exe/cmd.exe.
+    if ((isAdminMode || process.platform === 'win32') && profile.provider === 'codex') {
       const sbIdx = invocation.args.indexOf('--sandbox');
       if (sbIdx !== -1 && invocation.args[sbIdx + 1] === 'workspace-write') {
         invocation.args[sbIdx + 1] = 'danger-full-access';
@@ -1313,6 +1327,7 @@ export class LeadOrchestrator {
             agentToken: this.agentToken,
             cwd,
             runner: this.runner,
+            adminMode: Boolean(settings.agentAdminMode),
             runId: leadTask.id,
             onSpawn: (info) => {
               leadTask.process = info;

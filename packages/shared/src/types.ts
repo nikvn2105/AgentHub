@@ -264,6 +264,7 @@ export interface HubSettings {
   maxConcurrentPerAccount?: number;
   worktreeRetentionDays?: number;
   requirePinForRemoteApproval?: boolean;
+  agentAdminMode?: boolean;
   quotaCeilingPct: number;
   quotaCacheTtlSec: number;
   codexPool: CodexPoolConfig;

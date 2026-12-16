@@ -470,8 +470,14 @@ export async function createAgentHubServer(
     res.json({ settings: updated });
   });
 
-  // Safe remote/admin session role & autonomy mode switch (strictly 4 fields only)
-  const SESSION_ROLE_KEYS = new Set(['leadAgentId', 'executorTarget', 'criticAgentId', 'autonomyMode']);
+  // Safe remote/admin session role, autonomy mode & agent admin mode switch
+  const SESSION_ROLE_KEYS = new Set([
+    'leadAgentId',
+    'executorTarget',
+    'criticAgentId',
+    'autonomyMode',
+    'agentAdminMode',
+  ]);
   const VALID_AUTONOMY_MODES = new Set(['advisory', 'supervised', 'autonomous']);
   app.put('/api/session/roles', (req: AuthenticatedRequest, res) => {
     const raw = req.body;
@@ -526,16 +532,53 @@ export async function createAgentHubServer(
       }
       patch.autonomyMode = body.autonomyMode as HubSettings['autonomyMode'];
     }
+    if (body.agentAdminMode !== undefined) {
+      if (typeof body.agentAdminMode !== 'boolean') {
+        res.status(400).json({ error: 'agentAdminMode phải là kiểu boolean.' });
+        return;
+      }
+      // Enabling full-computer Agent Admin Mode from remote requires Shell PIN if one is configured
+      if (body.agentAdminMode === true && req.auth?.scope === 'remote' && auth.hasShellPin()) {
+        const shellToken =
+          typeof req.headers['x-shell-token'] === 'string' ? req.headers['x-shell-token'] : undefined;
+        if (!auth.verifyShellAccess(shellToken)) {
+          res.status(403).json({
+            error: 'Yêu cầu xác nhận Shell PIN trước khi bật Chế độ Admin toàn quyền máy tính từ xa.',
+            requiresShellPin: true,
+          });
+          return;
+        }
+      }
+      patch.agentAdminMode = body.agentAdminMode;
+    }
 
     const updated: HubSettings = { ...current, ...patch };
     db.saveSettings(updated);
     db.recordAudit({
-      action: 'session_roles_updated',
+      action:
+        patch.agentAdminMode !== undefined
+          ? patch.agentAdminMode
+            ? 'agent_admin_mode_enabled'
+            : 'agent_admin_mode_disabled'
+          : 'session_roles_updated',
       actor: req.auth?.actor ?? 'local-admin',
       scope: req.auth?.scope ?? 'admin',
       deviceId: req.auth?.deviceId ?? null,
       details: patch,
     });
+    if (patch.agentAdminMode !== undefined && patch.agentAdminMode !== Boolean(current.agentAdminMode)) {
+      db.setKv(`lead_session_id:${updated.leadAgentId}`, null);
+      const sysMsg = db.addChatMessage({
+        id: `chat_${crypto.randomBytes(6).toString('hex')}`,
+        role: 'system',
+        agentId: null,
+        content: patch.agentAdminMode
+          ? '⚠️ ĐÃ BẬT CHẾ ĐỘ ADMIN TOÀN QUYỀN MÁY TÍNH: Agent được phép đọc, ghi, xóa, cài đặt và chạy lệnh PowerShell/CMD/agent-desktop trên toàn bộ máy tính.'
+          : 'Đã TẮT Chế độ Admin toàn quyền máy tính (quay về chỉ thao tác trong thư mục dự án).',
+        createdAt: new Date().toISOString(),
+      });
+      broadcast({ type: 'chat_message', message: sysMsg });
+    }
     logger.info({ patch, actor: req.auth?.actor, scope: req.auth?.scope }, 'Session roles updated');
     broadcast({ type: 'settings_updated', settings: updated });
     res.json({ settings: updated });
