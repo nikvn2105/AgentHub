@@ -1250,6 +1250,7 @@ export class LeadOrchestrator {
     // Detect explicit dispatch command (/dispatch <prompt>) or advisory discussion
     const dispatchMatch = userMessage.match(/^\/(?:dispatch|run|giao)\s+([\s\S]+)$/i);
     let dispatchResult: DispatchTaskResult | undefined;
+    let leadTaskId: string | null = null;
     let replyContent: string;
 
     if (dispatchMatch) {
@@ -1269,35 +1270,103 @@ export class LeadOrchestrator {
         settings.allowedWorkspaceRoots[0] ??
         process.cwd();
 
+      const nowIso = new Date().toISOString();
+      const leadTask: TaskRecord = {
+        id: `lead_chat_${crypto.randomBytes(6).toString('hex')}`,
+        title: `Lead: ${userMessage.replace(/\s+/g, ' ').trim().slice(0, 60)}`,
+        prompt: userMessage,
+        repoPath: cwd,
+        worktreePath: null,
+        branchName: null,
+        leadAgentId: leadProfile.id,
+        executorAgentId: leadProfile.id,
+        criticAgentId: null,
+        status: 'running',
+        autonomyMode: settings.autonomyMode,
+        handoffLoop: 0,
+        maxHandoffLoops: 0,
+        diffText: '',
+        criticReviews: [],
+        quotaBefore: null,
+        quotaLive: null,
+        quotaAfter: null,
+        quotaDelta: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        completedAt: null,
+      };
+      leadTaskId = leadTask.id;
+      this.db.upsertTask(leadTask);
+      this.broadcast({ type: 'task_updated', task: leadTask });
+
       const leadMsgId = `msg_${crypto.randomBytes(6).toString('hex')}`;
-      const { reply, sessionId } = await runLeadChatViaCli({
-        leadProfile,
-        userMessage,
-        sessionId: existingSessionId,
-        mcpUrl: this.getMcpUrl(),
-        agentToken: this.agentToken,
-        cwd,
-        runner: this.runner,
-        onQuotaLine: (line) => {
-          this.quota.ingestLiveLine(leadProfile.id, line);
-        },
-        onStreamChunk: (chunk) => {
-          this.broadcast({
-            type: 'chat_message',
-            message: {
-              id: leadMsgId,
-              role: 'lead',
-              agentId: leadProfile.id,
-              content: chunk,
-              createdAt: new Date().toISOString(),
+      let leadReply = '';
+      let leadSessionId: string | null = existingSessionId ?? null;
+
+      const execution = (async () => {
+        try {
+          const res = await runLeadChatViaCli({
+            leadProfile,
+            userMessage,
+            sessionId: existingSessionId,
+            mcpUrl: this.getMcpUrl(),
+            agentToken: this.agentToken,
+            cwd,
+            runner: this.runner,
+            runId: leadTask.id,
+            onSpawn: (info) => {
+              leadTask.process = info;
+              leadTask.updatedAt = new Date().toISOString();
+              this.db.upsertTask(leadTask);
+              this.broadcast({ type: 'task_updated', task: leadTask });
+            },
+            onStdoutLine: (line) => {
+              this.appendLog(leadTask, 'stdout', line);
+            },
+            onStderrLine: (line) => {
+              this.appendLog(leadTask, 'stderr', line);
+            },
+            onQuotaLine: (line) => {
+              this.quota.ingestLiveLine(leadProfile.id, line);
+            },
+            onStreamChunk: (chunk) => {
+              this.broadcast({
+                type: 'chat_message',
+                message: {
+                  id: leadMsgId,
+                  role: 'lead',
+                  agentId: leadProfile.id,
+                  content: chunk,
+                  taskId: leadTask.id,
+                  createdAt: new Date().toISOString(),
+                },
+              });
             },
           });
-        },
-      });
-      if (sessionId) {
-        this.db.setKv(sessionKey, sessionId);
+          leadReply = res.reply;
+          leadSessionId = res.sessionId;
+        } finally {
+          const wasKilled = this.killedTaskIds.has(leadTask.id);
+          if (wasKilled) {
+            this.appendLog(leadTask, 'system', 'Đã dừng phiên Lead Agent theo yêu cầu.');
+            this.killedTaskIds.delete(leadTask.id);
+          }
+          this.logBuffer.flush();
+          leadTask.status = wasKilled ? 'killed' : 'completed';
+          leadTask.completedAt = new Date().toISOString();
+          leadTask.updatedAt = leadTask.completedAt;
+          this.db.upsertTask(leadTask);
+          this.broadcast({ type: 'task_updated', task: leadTask });
+          this.activeTasks.delete(leadTask.id);
+        }
+      })();
+      this.activeTasks.set(leadTask.id, execution);
+      await execution;
+
+      if (leadSessionId) {
+        this.db.setKv(sessionKey, leadSessionId);
       }
-      replyContent = reply;
+      replyContent = leadReply;
     } else {
       replyContent = `Không tìm thấy Lead profile "${settings.leadAgentId}" đang hoạt động. Hãy kiểm tra Cài đặt.`;
     }
@@ -1307,7 +1376,7 @@ export class LeadOrchestrator {
       role: 'lead',
       agentId: settings.leadAgentId,
       content: replyContent,
-      taskId: dispatchResult?.task?.id ?? null,
+      taskId: dispatchResult?.task?.id ?? leadTaskId,
       approvalId: dispatchResult?.approval?.id ?? null,
       createdAt: new Date().toISOString(),
     };

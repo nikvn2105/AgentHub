@@ -8,6 +8,7 @@ import {
   CriticIssue,
   CriticReview,
   TaskLogEntry,
+  TaskProcessInfo,
   TaskRecord,
 } from '@agenthub/shared';
 import { buildTaskInvocation, ensureProfileHome } from '../agents/adapters.js';
@@ -259,6 +260,10 @@ export async function runLeadChatViaCli(params: {
   agentToken?: string;
   cwd: string;
   runner: AgentProcessRunner;
+  runId?: string;
+  onSpawn?: (info: TaskProcessInfo) => void;
+  onStdoutLine?: (line: string) => void;
+  onStderrLine?: (line: string) => void;
   onQuotaLine?: (line: string) => void;
   onStreamChunk?: (chunk: string) => void;
 }): Promise<{ reply: string; sessionId: string | null }> {
@@ -270,6 +275,10 @@ export async function runLeadChatViaCli(params: {
     agentToken,
     cwd,
     runner,
+    runId: customRunId,
+    onSpawn,
+    onStdoutLine,
+    onStderrLine,
     onQuotaLine,
     onStreamChunk,
   } = params;
@@ -360,11 +369,15 @@ export async function runLeadChatViaCli(params: {
     const chunks: string[] = [];
     let capturedSessionId = sessionId;
     const errLines: string[] = [];
-    const runId = `lead_chat_${crypto.randomBytes(4).toString('hex')}`;
+    const runId = customRunId ?? `lead_chat_${crypto.randomBytes(4).toString('hex')}`;
 
     await new Promise<void>((resolve) => {
       runner.spawnTask(runId, invocation, {
+        onSpawn: (info) => {
+          onSpawn?.(info);
+        },
         onStdout: (line) => {
+          onStdoutLine?.(line);
           onQuotaLine?.(line);
           const extracted = extractTextAndSessionFromCliLine(line);
           if (extracted.sessionId) capturedSessionId = extracted.sessionId;
@@ -374,9 +387,11 @@ export async function runLeadChatViaCli(params: {
           }
         },
         onStderr: (line) => {
+          onStderrLine?.(line);
           errLines.push(line);
         },
         onError: (err) => {
+          onStderrLine?.(err.message);
           errLines.push(err.message);
         },
         onExit: () => resolve(),
