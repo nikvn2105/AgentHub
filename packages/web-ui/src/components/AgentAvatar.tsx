@@ -159,13 +159,9 @@ export const AgentAvatar: React.FC<AgentAvatarProps> = ({
   const bodyAnimClass =
     mood === 'thinking'
       ? 'dot-anim-float'
-      : mood === 'working'
-        ? 'dot-anim-work'
-        : mood === 'writing'
-          ? 'dot-anim-write'
-          : mood === 'responding'
-            ? 'dot-anim-respond'
-            : '';
+      : mood === 'writing'
+        ? 'dot-anim-write'
+        : '';
 
   const ringStroke =
     mood === 'waiting'
@@ -182,13 +178,21 @@ export const AgentAvatar: React.FC<AgentAvatarProps> = ({
       style={{ width: px, height: px }}
       title={title ?? agentId ?? 'Agent'}
     >
-      {/* Ambient glow aura when active */}
+      {/* Ambient glow aura centered via HTML box (100% concentric on iOS Safari) */}
       {(isBusy || mood === 'waiting') && (
         <span
-          className="absolute inset-0 rounded-full pointer-events-none dot-anim-aura"
+          className="absolute inset-0.5 rounded-full pointer-events-none dot-anim-html-aura"
           style={{
             boxShadow: `0 0 ${Math.round(px * 0.42)}px ${mood === 'waiting' ? 'rgba(251,191,36,0.55)' : palette.glow}`,
           }}
+        />
+      )}
+
+      {/* Responding pulse wave centered via HTML box */}
+      {mood === 'responding' && (
+        <span
+          className="absolute inset-0 rounded-full pointer-events-none dot-anim-html-wave"
+          style={{ border: `1.5px solid ${ringStroke}` }}
         />
       )}
 
@@ -196,7 +200,7 @@ export const AgentAvatar: React.FC<AgentAvatarProps> = ({
         viewBox="0 0 64 64"
         width={px}
         height={px}
-        className="overflow-visible block"
+        className="overflow-visible block relative z-10"
         aria-hidden="true"
       >
         <defs>
@@ -211,7 +215,7 @@ export const AgentAvatar: React.FC<AgentAvatarProps> = ({
           </radialGradient>
         </defs>
 
-        {/* Outer status / orbit ring */}
+        {/* Outer spinning dashed ring using native SVG animateTransform around exact user-space (32, 32) */}
         {mood === 'working' && (
           <circle
             cx="32"
@@ -222,36 +226,35 @@ export const AgentAvatar: React.FC<AgentAvatarProps> = ({
             strokeWidth="2.4"
             strokeLinecap="round"
             strokeDasharray="16 10 6 10"
-            className="dot-anim-spin"
-            style={{ transformOrigin: '32px 32px' }}
-          />
+          >
+            <animateTransform
+              attributeName="transform"
+              type="rotate"
+              from="0 32 32"
+              to="360 32 32"
+              dur="3s"
+              repeatCount="indefinite"
+            />
+          </circle>
         )}
 
-        {mood === 'responding' && (
-          <circle
-            cx="32"
-            cy="32"
-            r="27"
-            fill="none"
-            stroke={ringStroke}
-            strokeWidth="2"
-            className="dot-anim-wave"
-            style={{ transformOrigin: '32px 32px' }}
-          />
-        )}
-
+        {/* Waiting / Thinking concentric breathing ring (opacity-only so center can never drift) */}
         {(mood === 'waiting' || mood === 'thinking') && (
           <circle
             cx="32"
             cy="32"
-            r="28"
+            r="28.5"
             fill="none"
             stroke={ringStroke}
-            strokeWidth="2"
-            strokeOpacity="0.7"
-            className="dot-anim-aura"
-            style={{ transformOrigin: '32px 32px' }}
-          />
+            strokeWidth="2.2"
+          >
+            <animate
+              attributeName="stroke-opacity"
+              values="0.35;0.95;0.35"
+              dur="2s"
+              repeatCount="indefinite"
+            />
+          </circle>
         )}
 
         {/* AGY signature cosmic tilted orbit */}
@@ -278,8 +281,8 @@ export const AgentAvatar: React.FC<AgentAvatarProps> = ({
           </g>
         )}
 
-        {/* Main tactile Dot companion sphere */}
-        <g className={bodyAnimClass} style={{ transformOrigin: '32px 32px' }}>
+        {/* Main tactile Dot companion sphere (exact center 32, 32) */}
+        <g className={bodyAnimClass}>
           <circle cx="32" cy="32" r="22" fill={`url(#orb-${uid})`} />
           {/* Soft glass highlight */}
           <ellipse cx="26" cy="22" rx="11" ry="7" fill={`url(#gloss-${uid})`} />
@@ -332,26 +335,30 @@ export const AgentAvatar: React.FC<AgentAvatarProps> = ({
             </g>
           ) : (
             /* Friendly calm eyes with natural blink */
-            <g className="dot-anim-blink" fill="#ffffff" style={{ transformOrigin: '32px 33px' }}>
-              <ellipse cx="24" cy="33" rx="3.4" ry="4.8" />
-              <ellipse cx="40" cy="33" rx="3.4" ry="4.8" />
-              <circle cx="22.8" cy="31.2" r="1.1" fill={palette.light} />
-              <circle cx="38.8" cy="31.2" r="1.1" fill={palette.light} />
+            <g fill="#ffffff">
+              <ellipse cx="24" cy="32" rx="3.4" ry="4.8">
+                <animate attributeName="ry" values="4.8;4.8;0.6;4.8;4.8" keyTimes="0;0.92;0.95;0.98;1" dur="4.4s" repeatCount="indefinite" />
+              </ellipse>
+              <ellipse cx="40" cy="32" rx="3.4" ry="4.8">
+                <animate attributeName="ry" values="4.8;4.8;0.6;4.8;4.8" keyTimes="0;0.92;0.95;0.98;1" dur="4.4s" repeatCount="indefinite" />
+              </ellipse>
+              <circle cx="22.8" cy="30.2" r="1.1" fill={palette.light} />
+              <circle cx="38.8" cy="30.2" r="1.1" fill={palette.light} />
             </g>
           )}
 
-          {/* Subtle cute mouth curve on responding / done */}
+          {/* Subtle cute mouth curve on responding */}
           {mood === 'responding' && (
             <ellipse
               cx="32"
-              cy="42"
+              cy="41"
               rx="4"
               ry="2.5"
               fill="#ffffff"
               fillOpacity="0.9"
-              className="dot-anim-talk"
-              style={{ transformOrigin: '32px 42px' }}
-            />
+            >
+              <animate attributeName="ry" values="1.4;3.2;1.4" dur="0.55s" repeatCount="indefinite" />
+            </ellipse>
           )}
         </g>
 
@@ -366,7 +373,7 @@ export const AgentAvatar: React.FC<AgentAvatarProps> = ({
 
         {/* Writing stylus spark (bottom-right) */}
         {mood === 'writing' && (
-          <g className="dot-anim-pen" style={{ transformOrigin: '52px 48px' }}>
+          <g className="dot-anim-pen">
             <circle cx="52" cy="49" r="9" fill="#0f172a" stroke="#38bdf8" strokeWidth="1.8" />
             <path
               d="M48 53 L50 47.5 L55.5 44 L57 45.5 L53.5 51 Z"
