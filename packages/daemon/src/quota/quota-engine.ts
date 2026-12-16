@@ -204,13 +204,14 @@ export class HybridQuotaEngine {
   }
 
   /**
-   * Layer 3 (Post-check & Delta): Scans rollout files (or explicit probe if configured),
-   * computes exact after - before delta, and persists the delta in SQLite.
+   * Layer 3 (Post-check & Delta): Computes task-scoped delta strictly from the task's
+   * before/after rollout or live stream snapshot (never subtracting unrelated historical totals).
    */
   async postCheckAndComputeDelta(
     taskId: string,
     agentId: string,
     beforeSnapshot: QuotaSnapshot,
+    taskLiveSnapshot?: QuotaSnapshot | null,
   ): Promise<{ after: QuotaSnapshot; delta: QuotaDelta }> {
     await this.watcher.scanOnce();
     const afterProbe = await this.preCheck(agentId, {
@@ -218,31 +219,33 @@ export class HybridQuotaEngine {
       source: 'rollout_file',
     });
 
-    // Merge token usage from live watcher if the post-check probe didn't include token counters
-    const latestFromDb = this.db.getLatestQuotaSnapshot(agentId);
+    // Prefer task-scoped live stream token usage when available; avoid merging unrelated cross-session totals
+    const scopedUsage = taskLiveSnapshot?.tokenUsage ?? afterProbe.tokenUsage;
+    const sameSession = Boolean(
+      scopedUsage &&
+        beforeSnapshot.tokenUsage &&
+        afterProbe.observedAt >= beforeSnapshot.observedAt &&
+        scopedUsage.inputTokens >= beforeSnapshot.tokenUsage.inputTokens,
+    );
+
+    const effectiveBefore: QuotaSnapshot = sameSession
+      ? beforeSnapshot
+      : {
+          ...beforeSnapshot,
+          tokenUsage: {
+            inputTokens: 0,
+            cacheReadInputTokens: 0,
+            outputTokens: 0,
+            totalCostUsd: 0,
+          },
+        };
+
     const mergedAfter: QuotaSnapshot = {
       ...afterProbe,
-      tokenUsage: {
-        inputTokens: Math.max(
-          afterProbe.tokenUsage.inputTokens,
-          latestFromDb?.tokenUsage.inputTokens ?? 0,
-        ),
-        cacheReadInputTokens: Math.max(
-          afterProbe.tokenUsage.cacheReadInputTokens,
-          latestFromDb?.tokenUsage.cacheReadInputTokens ?? 0,
-        ),
-        outputTokens: Math.max(
-          afterProbe.tokenUsage.outputTokens,
-          latestFromDb?.tokenUsage.outputTokens ?? 0,
-        ),
-        totalCostUsd: Math.max(
-          afterProbe.tokenUsage.totalCostUsd,
-          latestFromDb?.tokenUsage.totalCostUsd ?? 0,
-        ),
-      },
+      tokenUsage: { ...scopedUsage },
     };
 
-    const delta = computeQuotaDelta(taskId, beforeSnapshot, mergedAfter);
+    const delta = computeQuotaDelta(taskId, effectiveBefore, mergedAfter);
     this.db.saveQuotaDelta(delta);
     for (const listener of this.deltaListeners) {
       listener(delta);

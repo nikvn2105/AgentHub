@@ -62,4 +62,8 @@ export class TaskSemaphore {
   getActiveCounts(): { global: number; queued: number } {
     return { global: this.activeGlobal, queued: this.queue.length };
   }
+
+  getActiveByAccount(): ReadonlyMap<string, number> {
+    return this.activeByAccount;
+  }
 }

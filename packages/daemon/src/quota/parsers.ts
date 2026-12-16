@@ -112,7 +112,7 @@ export function evaluateSnapshotConfidence(
 
   // If an observed window has already passed its resetsAt, data is stale/low-confidence
   const windows = [snapshot.primary, snapshot.secondary].filter(
-    (w): w is QuotaWindow => w !== null,
+    (w): w is QuotaWindow => w != null,
   );
   for (const w of windows) {
     if (w.resetsAt) {
