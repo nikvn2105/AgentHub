@@ -208,6 +208,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const [taskSearch, setTaskSearch] = useState('');
   const [streamMode, setStreamMode] = useState<'cards' | 'raw'>('cards');
   const [confirmKill, setConfirmKill] = useState(false);
+  const [killingTask, setKillingTask] = useState(false);
+  const confirmKillTimerRef = useRef<number | null>(null);
   const [terminalInput, setTerminalInput] = useState('');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [needsPin, setNeedsPin] = useState(false);
@@ -227,6 +229,15 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const streamScrollRef = useRef<HTMLDivElement | null>(null);
 
   const taskId = task?.id ?? null;
+
+  useEffect(() => {
+    setConfirmKill(false);
+    setKillingTask(false);
+    if (confirmKillTimerRef.current !== null) {
+      window.clearTimeout(confirmKillTimerRef.current);
+      confirmKillTimerRef.current = null;
+    }
+  }, [taskId]);
 
   useEffect(() => {
     if (!taskId) {
@@ -583,26 +594,48 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   </div>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  if (confirmKill) {
-                    setConfirmKill(false);
-                    void onKillTask(task.id);
-                  } else {
-                    setConfirmKill(true);
-                    window.setTimeout(() => setConfirmKill(false), 4000);
-                  }
-                }}
-                className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1 shrink-0 ${
-                  confirmKill
-                    ? 'bg-rose-600 border-amber-300 text-white animate-pulse'
-                    : 'bg-rose-600/20 hover:bg-rose-600/30 border-rose-500/40 text-rose-300'
-                }`}
-                title="Bấm 2 lần để xác nhận dừng tiến trình"
-              >
-                <OctagonX className="w-3.5 h-3.5" /> {confirmKill ? 'Xác nhận dừng?' : 'Dừng'}
-              </button>
+              {tel.isActive && (
+                <button
+                  type="button"
+                  disabled={killingTask}
+                  onClick={() => {
+                    if (killingTask) return;
+                    if (confirmKill) {
+                      if (confirmKillTimerRef.current !== null) {
+                        window.clearTimeout(confirmKillTimerRef.current);
+                        confirmKillTimerRef.current = null;
+                      }
+                      setConfirmKill(false);
+                      setKillingTask(true);
+                      void onKillTask(task.id)
+                        .catch((err: unknown) => {
+                          setStatusMsg(err instanceof Error ? err.message : 'Không thể dừng tác vụ.');
+                        })
+                        .finally(() => setKillingTask(false));
+                    } else {
+                      setConfirmKill(true);
+                      if (confirmKillTimerRef.current !== null) {
+                        window.clearTimeout(confirmKillTimerRef.current);
+                      }
+                      confirmKillTimerRef.current = window.setTimeout(() => {
+                        setConfirmKill(false);
+                        confirmKillTimerRef.current = null;
+                      }, 4000);
+                    }
+                  }}
+                  className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1 shrink-0 disabled:opacity-50 ${
+                    killingTask
+                      ? 'bg-amber-600/30 border-amber-400/50 text-amber-200'
+                      : confirmKill
+                        ? 'bg-rose-600 border-amber-300 text-white animate-pulse'
+                        : 'bg-rose-600/20 hover:bg-rose-600/30 border-rose-500/40 text-rose-300'
+                  }`}
+                  title="Bấm 2 lần để xác nhận dừng tiến trình"
+                >
+                  <OctagonX className="w-3.5 h-3.5" />{' '}
+                  {killingTask ? 'Đang dừng...' : confirmKill ? 'Xác nhận dừng?' : 'Dừng'}
+                </button>
+              )}
             </div>
 
             {/* Compact 1-line activity summary + optional hairline context bar */}

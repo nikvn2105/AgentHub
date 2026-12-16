@@ -170,7 +170,22 @@ export class LocalProcessRunner implements AgentProcessRunner {
 
   private async stop(active: ActiveProcess, pid: number): Promise<number> {
     await terminateProcessTree(pid);
-    await this.waitForClose(active);
+    // On Windows, grandchild processes can occasionally keep inherited stdio pipes open
+    // briefly after the process tree is terminated; destroy pipes if close hasn't fired promptly.
+    const destroyPipes = () => {
+      active.child.stdin?.destroy();
+      active.child.stdout?.destroy();
+      active.child.stderr?.destroy();
+    };
+    const pipeTimer = setTimeout(destroyPipes, 1200);
+    try {
+      await this.waitForClose(active);
+    } catch (err) {
+      destroyPipes();
+      if (!active.exitSeen) throw err;
+    } finally {
+      clearTimeout(pipeTimer);
+    }
     return pid;
   }
 

@@ -341,7 +341,15 @@ export const App: React.FC = () => {
   };
 
   const handleKillTask = async (taskId: string) => {
-    await apiRequest(`/api/tasks/${taskId}/kill`, { method: 'POST' });
+    try {
+      setActionError(null);
+      await apiRequest(`/api/tasks/${taskId}/kill`, { method: 'POST' });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Không thể dừng tác vụ.';
+      setActionError(msg);
+      window.setTimeout(() => setActionError((cur) => (cur === msg ? null : cur)), 5000);
+      throw err;
+    }
   };
 
   const handleKillSwitch = async () => {

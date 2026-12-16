@@ -26,6 +26,7 @@ import {
 } from '../agents/skills-sync.js';
 import { CodexPoolManager } from '../agents/codex-pool.js';
 import { AgentProcessRunner, LocalProcessRunner } from '../agents/process-runner.js';
+import { terminateProcessTree } from '../agents/process-tree.js';
 import { GitWorktreeManager, resolveWorktreesBaseDir } from '../git/worktree-manager.js';
 import { MediaStore } from '../server/media.js';
 import { HybridQuotaEngine } from '../quota/quota-engine.js';
@@ -1374,14 +1375,83 @@ export class LeadOrchestrator {
   }
 
   async killTask(taskId: string): Promise<{ killed: boolean; pid: number | null }> {
+    this.killedTaskIds.add(taskId);
     const execution = this.activeTasks.get(taskId);
+    const task = this.db.getTask(taskId);
+
     if (!execution) {
+      if (
+        task &&
+        (task.status === 'pending_approval' ||
+          task.status === 'queued' ||
+          task.status === 'running' ||
+          task.status === 'fixing' ||
+          task.status === 'reviewing')
+      ) {
+        let killedPid: number | null = null;
+        if (task.process?.pid) {
+          try {
+            await terminateProcessTree(task.process.pid);
+            killedPid = task.process.pid;
+          } catch {
+            // Process may already be gone
+          }
+        }
+        // Reject any pending approval tied to this task
+        const now = new Date().toISOString();
+        for (const apr of this.db.listApprovals('pending')) {
+          if (apr.taskId === taskId) {
+            const rejected: ApprovalRequest = {
+              ...apr,
+              status: 'rejected',
+              resolvedAt: now,
+              resolvedBy: 'stop-task',
+              resolvedScope: 'admin',
+            };
+            this.db.upsertApproval(rejected);
+            this.broadcast({ type: 'approval_resolved', approval: rejected });
+          }
+        }
+        task.status = 'killed';
+        task.completedAt = now;
+        task.updatedAt = now;
+        this.appendLog(task, 'system', 'Đã dừng/hủy tác vụ theo yêu cầu người dùng.');
+        this.logBuffer.flush();
+        this.db.upsertTask(task);
+        this.broadcast({ type: 'task_updated', task });
+        this.killedTaskIds.delete(taskId);
+        return { killed: true, pid: killedPid };
+      }
       this.logBuffer.flush();
+      this.killedTaskIds.delete(taskId);
       return { killed: false, pid: null };
     }
-    this.killedTaskIds.add(taskId);
+
     const pid = await this.runner.killTask(taskId);
-    await execution;
+    // Do not hang indefinitely if the task is still waiting on a semaphore slot
+    let waitTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        execution,
+        new Promise<void>((resolve) => {
+          waitTimer = setTimeout(resolve, 6000);
+        }),
+      ]);
+    } finally {
+      if (waitTimer) clearTimeout(waitTimer);
+    }
+
+    // Ensure DB + UI immediately reflect 'killed' even if task was queued on semaphore
+    const afterTask = this.db.getTask(taskId);
+    if (afterTask && afterTask.status !== 'killed' && afterTask.status !== 'completed') {
+      const now = new Date().toISOString();
+      afterTask.status = 'killed';
+      afterTask.completedAt = now;
+      afterTask.updatedAt = now;
+      this.appendLog(afterTask, 'system', 'Đã dừng tác vụ theo yêu cầu người dùng.');
+      this.db.upsertTask(afterTask);
+      this.broadcast({ type: 'task_updated', task: afterTask });
+    }
     this.logBuffer.flush();
     return { killed: true, pid };
   }
