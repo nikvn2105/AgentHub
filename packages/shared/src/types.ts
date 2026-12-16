@@ -295,6 +295,7 @@ export type WsEvent = (
   | { type: 'approval_created'; approval: ApprovalRequest }
   | { type: 'approval_resolved'; approval: ApprovalRequest }
   | { type: 'chat_message'; message: ChatMessage }
+  | { type: 'chat_cleared' }
   | { type: 'settings_updated'; settings: HubSettings }
   | { type: 'profiles_updated'; profiles: AgentProfile[] }
   | { type: 'kill_switch'; triggeredAt: string; killedTaskIds: string[]; killedPids?: number[] }

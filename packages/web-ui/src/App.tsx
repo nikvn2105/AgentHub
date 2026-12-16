@@ -157,6 +157,8 @@ export const App: React.FC = () => {
                   ? prev.chat
                   : [...prev.chat, ev.message],
               };
+            case 'chat_cleared':
+              return { ...prev, chat: [] };
             case 'settings_updated':
               return { ...prev, settings: ev.settings };
             case 'profiles_updated':

@@ -728,6 +728,10 @@ export class AgentHubDatabase {
     return msg;
   }
 
+  clearChatMessages(): void {
+    this.run('DELETE FROM chat_messages');
+  }
+
   listChatMessages(limit = 200, beforeId?: string): ChatMessage[] {
     const safeLimit = Math.max(1, Math.min(500, Math.trunc(limit)));
     let rows: RowRecord[];

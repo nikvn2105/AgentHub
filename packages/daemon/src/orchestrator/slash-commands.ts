@@ -196,9 +196,11 @@ export async function handleSlashCommand(
 
   if (cmd === 'clear' || cmd === 'reset') {
     db.setKv(`lead_session_id:${settings.leadAgentId}`, null);
+    db.clearChatMessages();
+    broadcast({ type: 'chat_cleared' });
     return {
       handled: true,
-      reply: `Đã làm mới phiên hội thoại cho Lead Agent \`${settings.leadAgentId}\`. Tin nhắn tiếp theo sẽ bắt đầu một ngữ cảnh mới sạch sẽ.`,
+      reply: `Đã xóa sạch lịch sử chat và làm mới phiên hội thoại cho Lead Agent \`${settings.leadAgentId}\`.`,
     };
   }
 

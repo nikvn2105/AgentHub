@@ -48,8 +48,9 @@ describe('Chat Slash Commands', () => {
 
     ctx.db.setKv('lead_session_id:codex-3', 'old-session-id');
     const clear = await ctx.orchestrator.handleLeadChat('/clear');
-    expect(clear.leadMsg.content).toContain('làm mới phiên');
+    expect(clear.leadMsg.content).toContain('xóa sạch lịch sử chat');
     expect(ctx.db.getKv('lead_session_id:codex-3')).toBeNull();
+    expect(ctx.db.listChatMessages(50).length).toBe(1);
   });
 
   it('blocks /admin on from remote without Shell PIN unlock, and allows with admin scope', async () => {
