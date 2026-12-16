@@ -298,8 +298,8 @@ export async function runLeadChatViaCli(params: {
       }
     } else if (leadProfile.provider === 'codex') {
       extraArgs.push(
-        '--sandbox',
-        'read-only',
+        '-c',
+        'sandbox_mode="read-only"',
         '-c',
         `mcp_servers.agenthub.url=${JSON.stringify(mcpUrl)}`,
         '-c',
@@ -320,10 +320,16 @@ export async function runLeadChatViaCli(params: {
     };
     const invocation = buildTaskInvocation(profileForCall, effectivePrompt, cwd);
     if (leadProfile.provider === 'codex' && sessionId) {
-      // `codex exec resume <session_id> --json ... -`
+      // `codex exec resume [OPTIONS] <session_id> -`
       const execIdx = invocation.args.indexOf('exec');
       if (execIdx !== -1) {
-        invocation.args.splice(execIdx + 1, 0, 'resume', sessionId);
+        invocation.args.splice(execIdx + 1, 0, 'resume');
+        const stdinDashIdx = invocation.args.lastIndexOf('-');
+        if (stdinDashIdx !== -1) {
+          invocation.args.splice(stdinDashIdx, 0, sessionId);
+        } else {
+          invocation.args.push(sessionId);
+        }
       }
     }
     if (agentToken) {
