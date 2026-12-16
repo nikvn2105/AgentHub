@@ -44,15 +44,13 @@ function parseWindowObj(
 ): QuotaWindow | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
-  const usedVal = obj.used_percent ?? obj.usedPct ?? obj.used_pct;
+  // camelCase forms (usedPercent, windowDurationMins) come from `codex app-server` account/rateLimits/read.
+  const usedVal = obj.used_percent ?? obj.usedPercent ?? obj.usedPct ?? obj.used_pct;
   if (typeof usedVal !== 'number' || !Number.isFinite(usedVal)) return null;
   const usedPct = clampPct(usedVal);
+  const minutesVal = obj.window_minutes ?? obj.windowMinutes ?? obj.windowDurationMins;
   const windowMinutes =
-    typeof obj.window_minutes === 'number' && Number.isFinite(obj.window_minutes)
-      ? Math.trunc(obj.window_minutes)
-      : typeof obj.windowMinutes === 'number' && Number.isFinite(obj.windowMinutes)
-        ? Math.trunc(obj.windowMinutes)
-        : null;
+    typeof minutesVal === 'number' && Number.isFinite(minutesVal) ? Math.trunc(minutesVal) : null;
   const resetsAt = parseResetTimestamp(obj.resets_at ?? obj.resetsAt);
   const label =
     windowMinutes === 300
@@ -275,10 +273,8 @@ export function parseCodexRolloutLine(
 
   const prevUsage = previous ? { ...previous.tokenUsage } : emptyUsage();
   const { usage, matched: usageMatched } = extractUsage(totalUsageObj, prevUsage, true);
-  const reachedType =
-    rateLimits && typeof rateLimits.rate_limit_reached_type === 'string'
-      ? rateLimits.rate_limit_reached_type
-      : null;
+  const rawReached = rateLimits?.rate_limit_reached_type ?? rateLimits?.rateLimitReachedType;
+  const reachedType = typeof rawReached === 'string' ? rawReached : null;
 
   if (!primary && !secondary && !usageMatched && !reachedType) {
     return null;
