@@ -129,6 +129,24 @@ export const ROUTE_POLICIES: ReadonlyArray<RoutePolicy> = [
     description: 'Read git diff of task worktree',
   },
   {
+    method: 'GET',
+    pattern: '/api/tasks/:id/diff/files',
+    allowedScopes: ['admin', 'remote', 'agent'],
+    description: 'List changed files (--numstat) in task worktree',
+  },
+  {
+    method: 'GET',
+    pattern: '/api/tasks/:id/diff/file',
+    allowedScopes: ['admin', 'remote', 'agent'],
+    description: 'Read single-file diff in task worktree',
+  },
+  {
+    method: 'POST',
+    pattern: '/api/tasks/:id/apply',
+    allowedScopes: ['admin', 'remote'],
+    description: 'Apply approved task branch (merge, cherry-pick, or push-pr)',
+  },
+  {
     method: 'POST',
     pattern: '/api/tasks/:id/input',
     allowedScopes: ['admin', 'remote'],
@@ -207,6 +225,34 @@ export const ROUTE_POLICIES: ReadonlyArray<RoutePolicy> = [
     pattern: '/api/remote/shell-unlock',
     allowedScopes: ['admin', 'remote'],
     description: 'Unlock remote PTY shell session with Shell PIN',
+  },
+
+  // Web Push (iOS 16.4+ PWA)
+  {
+    method: 'GET',
+    pattern: '/api/push/vapid-public-key',
+    allowedScopes: ['admin', 'remote'],
+    description: 'Read VAPID public key for Web Push subscription',
+  },
+  {
+    method: 'POST',
+    pattern: '/api/push/subscribe',
+    allowedScopes: ['admin', 'remote'],
+    description: 'Register Web Push subscription',
+  },
+
+  // Diagnostics & Audit Log (Admin-only)
+  {
+    method: 'GET',
+    pattern: '/api/diagnostics',
+    allowedScopes: ['admin'],
+    description: 'Daemon diagnostics (PID, Node/CLI versions, data paths, MCP status)',
+  },
+  {
+    method: 'GET',
+    pattern: '/api/audit-log',
+    allowedScopes: ['admin'],
+    description: 'Read security & operations audit log',
   },
 
   // Local MCP Streamable HTTP endpoint (Admin + Agent only)
