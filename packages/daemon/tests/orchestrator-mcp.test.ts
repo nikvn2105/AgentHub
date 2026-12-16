@@ -1,4 +1,5 @@
 import { once } from 'node:events';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
@@ -117,6 +118,12 @@ describe('MCP SDK Streamable HTTP, Lead/Critic CLI, Permissions & Hard Limits', 
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agenthub-mcp-'));
+    execFileSync('git', ['init', '-b', 'main'], { cwd: tmpDir });
+    execFileSync('git', ['config', 'user.email', 'test@agenthub.local'], { cwd: tmpDir });
+    execFileSync('git', ['config', 'user.name', 'AgentHub Test'], { cwd: tmpDir });
+    fs.writeFileSync(path.join(tmpDir, 'README.md'), '# test\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: tmpDir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: tmpDir });
   });
 
   afterEach(async () => {
@@ -231,6 +238,7 @@ describe('MCP SDK Streamable HTTP, Lead/Critic CLI, Permissions & Hard Limits', 
       'send_followup',
       'ask_critic',
       'request_approval',
+      'apply_task_result',
     ]);
 
     const callRes = await client.callTool({ name: 'list_agents_and_quota', arguments: {} });

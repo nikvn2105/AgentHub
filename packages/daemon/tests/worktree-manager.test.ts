@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { GitWorktreeManager } from '../src/git/worktree-manager.js';
+import { GitWorktreeManager, resolveWorktreesBaseDir } from '../src/git/worktree-manager.js';
 
 describe('GitWorktreeManager', () => {
   let repoDir: string;
@@ -30,7 +30,8 @@ describe('GitWorktreeManager', () => {
     const wt = await manager.createWorktree(repoDir, 'task-wt-01');
     expect(fs.existsSync(wt.worktreePath)).toBe(true);
     expect(wt.branchName).toBe('agenthub/task-wt-01');
-    expect(wt.worktreePath).toContain(path.join('.agenthub', 'worktrees', 'task-wt-01'));
+    expect(wt.worktreePath.startsWith(resolveWorktreesBaseDir())).toBe(true);
+    expect(wt.worktreePath.startsWith(repoDir)).toBe(false);
 
     // Modify tracked file and create untracked file inside isolated worktree only
     fs.writeFileSync(path.join(wt.worktreePath, 'app.txt'), 'line 1\nline 2 from executor\n');
