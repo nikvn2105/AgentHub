@@ -330,11 +330,17 @@ export async function runLeadChatViaCli(params: {
         extraArgs.push('--resume', sessionId);
       }
     } else if (leadProfile.provider === 'codex') {
+      if (adminMode) {
+        extraArgs.push('--dangerously-bypass-approvals-and-sandbox');
+      } else {
+        extraArgs.push(
+          '-c',
+          process.platform === 'win32'
+            ? 'sandbox_mode="danger-full-access"'
+            : 'sandbox_mode="read-only"',
+        );
+      }
       extraArgs.push(
-        '-c',
-        adminMode || process.platform === 'win32'
-          ? 'sandbox_mode="danger-full-access"'
-          : 'sandbox_mode="read-only"',
         '-c',
         `mcp_servers.agenthub.url=${JSON.stringify(mcpUrl)}`,
         '-c',
@@ -349,9 +355,23 @@ export async function runLeadChatViaCli(params: {
         ? `${activeSystemPrompt}\n\nNgười dùng: ${userMessage}`
         : userMessage;
 
+    // Strip any profile-level `-s`/`--sandbox` for Codex Lead so it never overrides our explicit sandbox/admin flags
+    const baseCliArgs: string[] = [];
+    for (let i = 0; i < leadProfile.cliArgs.length; i++) {
+      const arg = leadProfile.cliArgs[i];
+      if (leadProfile.provider === 'codex' && (arg === '-s' || arg === '--sandbox')) {
+        i += 1;
+        continue;
+      }
+      if (leadProfile.provider === 'codex' && arg.startsWith('--sandbox=')) {
+        continue;
+      }
+      baseCliArgs.push(arg);
+    }
+
     const profileForCall: AgentProfile = {
       ...leadProfile,
-      cliArgs: [...leadProfile.cliArgs, ...extraArgs],
+      cliArgs: [...baseCliArgs, ...extraArgs],
     };
     const invocation = buildTaskInvocation(profileForCall, effectivePrompt, cwd);
     if (leadProfile.provider === 'codex' && sessionId) {

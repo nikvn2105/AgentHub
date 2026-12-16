@@ -589,11 +589,26 @@ export class LeadOrchestrator {
         : profile;
 
     const invocation = buildTaskInvocation(profileForRun, scopedPrompt, cwd);
-    // On Windows (or in full-computer Admin Mode), Codex CLI's workspace-write sandbox + approval_policy="never" blocks CreateProcess for powershell.exe/cmd.exe.
-    if ((isAdminMode || process.platform === 'win32') && profile.provider === 'codex') {
-      const sbIdx = invocation.args.indexOf('--sandbox');
-      if (sbIdx !== -1 && invocation.args[sbIdx + 1] === 'workspace-write') {
-        invocation.args[sbIdx + 1] = 'danger-full-access';
+    if (profile.provider === 'codex') {
+      if (isAdminMode) {
+        const cleaned: string[] = [];
+        for (let i = 0; i < invocation.args.length; i++) {
+          const arg = invocation.args[i];
+          if (arg === '-s' || arg === '--sandbox') {
+            i += 1;
+            continue;
+          }
+          if (arg.startsWith('--sandbox=')) continue;
+          cleaned.push(arg);
+        }
+        const execIdx = cleaned.indexOf('exec');
+        cleaned.splice(execIdx !== -1 ? execIdx + 1 : 0, 0, '--dangerously-bypass-approvals-and-sandbox');
+        invocation.args = cleaned;
+      } else if (process.platform === 'win32') {
+        const sbIdx = invocation.args.indexOf('--sandbox');
+        if (sbIdx !== -1 && invocation.args[sbIdx + 1] === 'workspace-write') {
+          invocation.args[sbIdx + 1] = 'danger-full-access';
+        }
       }
     }
     if (this.agentToken) {
