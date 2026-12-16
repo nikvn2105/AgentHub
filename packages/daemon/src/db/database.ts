@@ -4,6 +4,7 @@ import type { DatabaseSync as NodeDatabaseSync, SQLInputValue } from 'node:sqlit
 import {
   AgentProfile,
   ApprovalRequest,
+  AuditLogEntry,
   ChatMessage,
   HubSettings,
   PairedDevice,
@@ -11,11 +12,32 @@ import {
   QuotaSnapshot,
   TaskLogEntry,
   TaskRecord,
+  WorktreeBaseStrategy,
   createDefaultProfiles,
   createDefaultSettings,
 } from '@agenthub/shared';
 
-export const CURRENT_SCHEMA_VERSION = 4;
+export const CURRENT_SCHEMA_VERSION = 5;
+
+export interface WorktreeRecord {
+  taskId: string;
+  repoPath: string;
+  worktreePath: string;
+  branchName: string;
+  baseCommit: string;
+  baseStrategy: WorktreeBaseStrategy;
+  status: 'active' | 'applied' | 'cleaned' | 'failed';
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface PushSubscriptionRecord {
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  deviceId: string | null;
+  createdAt: string;
+}
 
 const LEGACY_INVALID_PROBES = new Set(['codex usage', 'agy status', 'claude /usage']);
 
@@ -176,6 +198,38 @@ export class AgentHubDatabase {
         mtime_ms REAL NOT NULL,
         file_id TEXT,
         updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS worktrees (
+        task_id TEXT PRIMARY KEY,
+        repo_path TEXT NOT NULL,
+        worktree_path TEXT NOT NULL,
+        branch_name TEXT NOT NULL,
+        base_commit TEXT NOT NULL,
+        base_strategy TEXT NOT NULL DEFAULT 'head',
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at TEXT NOT NULL,
+        completed_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS audit_log (
+        id TEXT PRIMARY KEY,
+        action TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        device_id TEXT,
+        target_id TEXT,
+        details_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_audit_log_created ON audit_log(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS push_subscriptions (
+        endpoint TEXT PRIMARY KEY,
+        p256dh TEXT NOT NULL,
+        auth TEXT NOT NULL,
+        device_id TEXT,
+        created_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS approvals (
@@ -674,12 +728,166 @@ export class AgentHubDatabase {
     return msg;
   }
 
-  listChatMessages(limit = 200): ChatMessage[] {
-    const rows = this.queryAll(
-      'SELECT data_json FROM chat_messages ORDER BY created_at ASC LIMIT ?',
-      [limit],
+  listChatMessages(limit = 200, beforeId?: string): ChatMessage[] {
+    const safeLimit = Math.max(1, Math.min(500, Math.trunc(limit)));
+    let rows: RowRecord[];
+    if (beforeId) {
+      const cursor = this.queryAll('SELECT created_at FROM chat_messages WHERE id = ?', [beforeId]);
+      if (cursor.length > 0) {
+        const cursorTs = String(cursor[0].created_at);
+        rows = this.queryAll(
+          'SELECT data_json FROM chat_messages WHERE created_at < ? OR (created_at = ? AND id < ?) ORDER BY created_at DESC, id DESC LIMIT ?',
+          [cursorTs, cursorTs, beforeId, safeLimit],
+        );
+      } else {
+        rows = [];
+      }
+    } else {
+      rows = this.queryAll(
+        'SELECT data_json FROM chat_messages ORDER BY created_at DESC, id DESC LIMIT ?',
+        [safeLimit],
+      );
+    }
+    return rows.reverse().map((r) => JSON.parse(String(r.data_json)) as ChatMessage);
+  }
+
+  upsertWorktree(record: WorktreeRecord): WorktreeRecord {
+    this.run(
+      'INSERT OR REPLACE INTO worktrees (task_id, repo_path, worktree_path, branch_name, base_commit, base_strategy, status, created_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [
+        record.taskId,
+        record.repoPath,
+        record.worktreePath,
+        record.branchName,
+        record.baseCommit,
+        record.baseStrategy,
+        record.status,
+        record.createdAt,
+        record.completedAt,
+      ],
     );
-    return rows.map((r) => JSON.parse(String(r.data_json)) as ChatMessage);
+    return record;
+  }
+
+  getWorktree(taskId: string): WorktreeRecord | null {
+    const rows = this.queryAll(
+      'SELECT task_id, repo_path, worktree_path, branch_name, base_commit, base_strategy, status, created_at, completed_at FROM worktrees WHERE task_id = ?',
+      [taskId],
+    );
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    return {
+      taskId: String(r.task_id),
+      repoPath: String(r.repo_path),
+      worktreePath: String(r.worktree_path),
+      branchName: String(r.branch_name),
+      baseCommit: String(r.base_commit),
+      baseStrategy: (String(r.base_strategy) === 'snapshot' ? 'snapshot' : 'head') as WorktreeBaseStrategy,
+      status: String(r.status) as WorktreeRecord['status'],
+      createdAt: String(r.created_at),
+      completedAt: r.completed_at ? String(r.completed_at) : null,
+    };
+  }
+
+  listWorktrees(status?: WorktreeRecord['status']): WorktreeRecord[] {
+    const rows = status
+      ? this.queryAll(
+          'SELECT task_id, repo_path, worktree_path, branch_name, base_commit, base_strategy, status, created_at, completed_at FROM worktrees WHERE status = ? ORDER BY created_at DESC',
+          [status],
+        )
+      : this.queryAll(
+          'SELECT task_id, repo_path, worktree_path, branch_name, base_commit, base_strategy, status, created_at, completed_at FROM worktrees ORDER BY created_at DESC',
+        );
+    return rows.map((r) => ({
+      taskId: String(r.task_id),
+      repoPath: String(r.repo_path),
+      worktreePath: String(r.worktree_path),
+      branchName: String(r.branch_name),
+      baseCommit: String(r.base_commit),
+      baseStrategy: (String(r.base_strategy) === 'snapshot' ? 'snapshot' : 'head') as WorktreeBaseStrategy,
+      status: String(r.status) as WorktreeRecord['status'],
+      createdAt: String(r.created_at),
+      completedAt: r.completed_at ? String(r.completed_at) : null,
+    }));
+  }
+
+  deleteWorktree(taskId: string): void {
+    this.run('DELETE FROM worktrees WHERE task_id = ?', [taskId]);
+  }
+
+  recordAudit(
+    input: Omit<AuditLogEntry, 'id' | 'createdAt' | 'targetId'> & {
+      id?: string;
+      createdAt?: string;
+      targetId?: string | null;
+    },
+  ): AuditLogEntry {
+    const entry: AuditLogEntry = {
+      id: input.id ?? crypto.randomUUID(),
+      action: input.action,
+      actor: input.actor,
+      scope: input.scope,
+      deviceId: input.deviceId,
+      targetId: input.targetId ?? null,
+      details: input.details,
+      createdAt: input.createdAt ?? new Date().toISOString(),
+    };
+    this.run(
+      'INSERT INTO audit_log (id, action, actor, scope, device_id, target_id, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [
+        entry.id,
+        entry.action,
+        entry.actor,
+        entry.scope,
+        entry.deviceId,
+        entry.targetId,
+        JSON.stringify(entry.details),
+        entry.createdAt,
+      ],
+    );
+    return entry;
+  }
+
+  listAuditLogs(limit = 100): AuditLogEntry[] {
+    const safeLimit = Math.max(1, Math.min(500, Math.trunc(limit)));
+    const rows = this.queryAll(
+      'SELECT id, action, actor, scope, device_id, target_id, details_json, created_at FROM audit_log ORDER BY created_at DESC LIMIT ?',
+      [safeLimit],
+    );
+    return rows.map((r) => ({
+      id: String(r.id),
+      action: String(r.action),
+      actor: String(r.actor),
+      scope: String(r.scope) as AuditLogEntry['scope'],
+      deviceId: r.device_id ? String(r.device_id) : null,
+      targetId: r.target_id ? String(r.target_id) : null,
+      details: JSON.parse(String(r.details_json)) as Record<string, unknown>,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  upsertPushSubscription(sub: PushSubscriptionRecord): void {
+    this.run(
+      'INSERT OR REPLACE INTO push_subscriptions (endpoint, p256dh, auth, device_id, created_at) VALUES (?, ?, ?, ?, ?)',
+      [sub.endpoint, sub.p256dh, sub.auth, sub.deviceId, sub.createdAt],
+    );
+  }
+
+  listPushSubscriptions(): PushSubscriptionRecord[] {
+    const rows = this.queryAll(
+      'SELECT endpoint, p256dh, auth, device_id, created_at FROM push_subscriptions ORDER BY created_at DESC',
+    );
+    return rows.map((r) => ({
+      endpoint: String(r.endpoint),
+      p256dh: String(r.p256dh),
+      auth: String(r.auth),
+      deviceId: r.device_id ? String(r.device_id) : null,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  deletePushSubscription(endpoint: string): void {
+    this.run('DELETE FROM push_subscriptions WHERE endpoint = ?', [endpoint]);
   }
 
   upsertPairedDevice(device: PairedDevice): PairedDevice {
