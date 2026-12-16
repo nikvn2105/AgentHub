@@ -114,6 +114,12 @@ export const ROUTE_POLICIES: ReadonlyArray<RoutePolicy> = [
     allowedScopes: ['admin', 'remote'],
     description: 'Switch active project workspace and reset Lead session',
   },
+  {
+    method: 'POST',
+    pattern: '/api/skills/reload',
+    allowedScopes: ['admin', 'remote'],
+    description: 'Sync shared skills from ~/.agents/skills into all Codex and Claude profiles',
+  },
 
   // Tasks & Orchestration
   {

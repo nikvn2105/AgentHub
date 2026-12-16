@@ -13,6 +13,7 @@ import {
   History,
   FolderPlus,
   FolderGit2,
+  Sparkles,
 } from 'lucide-react';
 import {
   AgentProfile,
@@ -278,6 +279,28 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   const [creatingProject, setCreatingProject] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
   const [submittingProject, setSubmittingProject] = useState(false);
+  const [reloadingSkills, setReloadingSkills] = useState(false);
+  const [skillsMsg, setSkillsMsg] = useState<string | null>(null);
+
+  const handleReloadSkills = async () => {
+    if (reloadingSkills) return;
+    setReloadingSkills(true);
+    setSkillsMsg(null);
+    try {
+      const res = await apiRequest<{ skills: string[]; linked: number; pruned: number; targetsSynced: number }>(
+        '/api/skills/reload',
+        { method: 'POST' },
+      );
+      setSkillsMsg(
+        `Đã đồng bộ ${res.skills.length} skills tới ${res.targetsSynced} profile (+${res.linked} mới, -${res.pruned} cũ).`,
+      );
+      window.setTimeout(() => setSkillsMsg(null), 5000);
+    } catch (err: unknown) {
+      setSkillsMsg(err instanceof Error ? err.message : 'Lỗi reload skills.');
+    } finally {
+      setReloadingSkills(false);
+    }
+  };
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const lastMsgIdRef = useRef<string | null>(null);
   const stickChatToBottomRef = useRef(true);
@@ -374,7 +397,22 @@ export const CenterChat: React.FC<CenterChatProps> = ({
           >
             <FolderPlus className="w-3.5 h-3.5" /> Phiên mới
           </button>
+          <button
+            type="button"
+            disabled={reloadingSkills}
+            onClick={() => void handleReloadSkills()}
+            className="px-2.5 py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 text-blue-300 font-medium flex items-center gap-1 shrink-0 disabled:opacity-50"
+            title="Đồng bộ lại toàn bộ skills từ ~/.agents/skills cho tất cả agent"
+          >
+            <Sparkles className="w-3.5 h-3.5" /> {reloadingSkills ? 'Đang tải...' : 'Reload Skills'}
+          </button>
         </div>
+
+        {skillsMsg && (
+          <div className="text-[11px] text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 rounded-lg px-2.5 py-1">
+            {skillsMsg}
+          </div>
+        )}
 
         {creatingProject && (
           <form onSubmit={handleCreateProjectSubmit} className="flex items-center gap-2 text-xs">

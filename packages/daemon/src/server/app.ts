@@ -18,6 +18,7 @@ import {
 import { AgentHubDatabase } from '../db/database.js';
 import { CodexPoolManager } from '../agents/codex-pool.js';
 import { resolveExecutable } from '../agents/executable.js';
+import { syncSharedSkills } from '../agents/skills-sync.js';
 import { AgentProcessRunner, LocalProcessRunner } from '../agents/process-runner.js';
 import { recoverInterruptedTasks } from '../agents/recover-tasks.js';
 import { GitWorktreeManager, resolveWorktreesBaseDir } from '../git/worktree-manager.js';
@@ -650,6 +651,23 @@ export async function createAgentHubServer(
     broadcast({ type: 'settings_updated', settings: updated });
     broadcast({ type: 'chat_message', message: sysMsg });
     res.json({ project: target, settings: updated });
+  });
+
+  app.post('/api/skills/reload', (req: AuthenticatedRequest, res) => {
+    const result = syncSharedSkills(db.listProfiles());
+    db.recordAudit({
+      action: 'skills_reloaded',
+      actor: req.auth?.actor ?? 'local-admin',
+      scope: req.auth?.scope ?? 'admin',
+      deviceId: req.auth?.deviceId ?? null,
+      details: {
+        skillCount: result.skills.length,
+        targetsSynced: result.targetsSynced,
+        linked: result.linked,
+        pruned: result.pruned,
+      },
+    });
+    res.json(result);
   });
 
   // Tasks
