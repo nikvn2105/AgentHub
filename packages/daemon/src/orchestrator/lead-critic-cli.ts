@@ -320,14 +320,18 @@ export async function runLeadChatViaCli(params: {
     };
     const invocation = buildTaskInvocation(profileForCall, effectivePrompt, cwd);
     if (leadProfile.provider === 'codex' && sessionId) {
-      // `codex exec resume [OPTIONS] <session_id> -` does NOT accept `-C` / `--cd` (cwd is passed via spawn options)
+      // `codex exec resume [OPTIONS] <session_id> -` does NOT accept `-C`/`--cd` or `-s`/`--sandbox`
       const filtered: string[] = [];
       for (let i = 0; i < invocation.args.length; i++) {
-        if (invocation.args[i] === '-C' || invocation.args[i] === '--cd') {
+        const arg = invocation.args[i];
+        if (arg === '-C' || arg === '--cd' || arg === '-s' || arg === '--sandbox') {
           i += 1; // skip value too
           continue;
         }
-        filtered.push(invocation.args[i]);
+        if (arg.startsWith('--sandbox=') || arg.startsWith('--cd=')) {
+          continue;
+        }
+        filtered.push(arg);
       }
       invocation.args = filtered;
 
