@@ -159,7 +159,23 @@ export class GitWorktreeManager {
       await this.cleanupWorktree(repoPath, safeId);
     }
 
-    await this.git(repoPath, ['worktree', 'add', '-b', branchName, worktreePath, baseCommit]);
+    let lastWtErr: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await this.git(repoPath, ['worktree', 'add', '-b', branchName, worktreePath, baseCommit]);
+        lastWtErr = null;
+        break;
+      } catch (err) {
+        lastWtErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (attempt < 2 && /lock|index\.lock|config\.lock|Permission denied|EBUSY/i.test(msg)) {
+          await new Promise((r) => setTimeout(r, attempt === 0 ? 350 : 900));
+          continue;
+        }
+        break;
+      }
+    }
+    if (lastWtErr) throw lastWtErr;
 
     const record: WorktreeRecord = {
       taskId: safeId,

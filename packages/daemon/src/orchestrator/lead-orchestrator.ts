@@ -1138,21 +1138,50 @@ export class LeadOrchestrator {
           return { approval: updated, task };
         }
 
-        const result = await this.executeApprovedOrAutonomousTask({
-          taskId: task.id,
-          title: task.title,
-          prompt: task.prompt,
-          repoPath: task.repoPath,
-          leadAgentId: task.leadAgentId,
-          executorTarget: task.executorAgentId,
-          criticAgentId: task.criticAgentId,
-          autonomyMode: approval.kind === 'non_git_workspace' ? task.autonomyMode : 'supervised',
-          baseStrategy: task.baseStrategy ?? 'head',
-          dirtyRepoWarning: task.dirtyRepoWarning ?? undefined,
-          allowNonGit:
-            approval.kind === 'non_git_workspace' || Boolean(approval.payload.allowNonGit),
-          urgency: task.urgency ?? 'normal',
-        });
+        let result: DispatchTaskResult;
+        try {
+          result = await this.executeApprovedOrAutonomousTask({
+            taskId: task.id,
+            title: task.title,
+            prompt: task.prompt,
+            repoPath: task.repoPath,
+            leadAgentId: task.leadAgentId,
+            executorTarget: task.executorAgentId,
+            criticAgentId: task.criticAgentId,
+            autonomyMode: approval.kind === 'non_git_workspace' ? task.autonomyMode : 'supervised',
+            baseStrategy: task.baseStrategy ?? 'head',
+            dirtyRepoWarning: task.dirtyRepoWarning ?? undefined,
+            allowNonGit:
+              approval.kind === 'non_git_workspace' || Boolean(approval.payload.allowNonGit),
+            urgency: task.urgency ?? 'normal',
+          });
+        } catch (err) {
+          result = {
+            status: 'error',
+            message: err instanceof Error ? err.message : String(err),
+          };
+        }
+
+        if (result.status !== 'dispatched') {
+          const failedAt = new Date().toISOString();
+          task.status = 'failed';
+          task.completedAt = failedAt;
+          task.updatedAt = failedAt;
+          this.appendLog(task, 'stderr', `Không thể khởi chạy sau khi phê duyệt: ${result.message}`);
+          this.logBuffer.flush();
+          this.db.upsertTask(task);
+          this.broadcast({ type: 'task_updated', task });
+          const failChat = this.db.addChatMessage({
+            id: `chat_${crypto.randomBytes(6).toString('hex')}`,
+            role: 'lead',
+            agentId: task.executorAgentId,
+            content: `[Thất bại khởi chạy] **${task.title}** (${task.executorAgentId})\n\n${result.message}`,
+            taskId: task.id,
+            createdAt: failedAt,
+          });
+          this.broadcast({ type: 'chat_message', message: failChat });
+          return { approval: updated, task };
+        }
         return { approval: updated, task: result.task ?? task };
       }
     }
