@@ -199,6 +199,34 @@ export const App: React.FC = () => {
     });
   };
 
+  const handleCreateProject = async (name: string) => {
+    try {
+      setActionError(null);
+      const res = await apiRequest<{ settings: HubSettings }>('/api/projects', {
+        method: 'POST',
+        body: JSON.stringify({ name }),
+      });
+      setState((prev) => (prev ? { ...prev, settings: res.settings } : prev));
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Không thể tạo dự án mới.';
+      setActionError(msg);
+    }
+  };
+
+  const handleSelectProject = async (repoId: string) => {
+    try {
+      setActionError(null);
+      const res = await apiRequest<{ settings: HubSettings }>('/api/projects/select', {
+        method: 'POST',
+        body: JSON.stringify({ repoId }),
+      });
+      setState((prev) => (prev ? { ...prev, settings: res.settings } : prev));
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Không thể chuyển dự án.';
+      setActionError(msg);
+    }
+  };
+
   const handleLoadOlderChat = async () => {
     if (!state || state.chat.length === 0 || loadingOlderChat) return;
     setLoadingOlderChat(true);
@@ -487,6 +515,8 @@ export const App: React.FC = () => {
                 loadingOlderChat={loadingOlderChat}
                 onLoadOlderChat={handleLoadOlderChat}
                 onSendChat={handleSendChat}
+                onCreateProject={handleCreateProject}
+                onSelectProject={handleSelectProject}
                 onUpdateSettings={handleUpdateSettings}
                 onResolveApproval={handleResolveApproval}
                 onSelectTask={setSelectedTaskId}
@@ -512,6 +542,8 @@ export const App: React.FC = () => {
                   loadingOlderChat={loadingOlderChat}
                   onLoadOlderChat={handleLoadOlderChat}
                   onSendChat={handleSendChat}
+                  onCreateProject={handleCreateProject}
+                  onSelectProject={handleSelectProject}
                   onUpdateSettings={handleUpdateSettings}
                   onResolveApproval={handleResolveApproval}
                   onSelectTask={(id) => {

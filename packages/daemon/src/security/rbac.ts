@@ -102,6 +102,18 @@ export const ROUTE_POLICIES: ReadonlyArray<RoutePolicy> = [
     allowedScopes: ['admin', 'remote'],
     description: 'Switch Lead/Executor/Critic agents and autonomy mode from Desktop or paired iPhone',
   },
+  {
+    method: 'POST',
+    pattern: '/api/projects',
+    allowedScopes: ['admin', 'remote'],
+    description: 'Create a new project folder inside AgentHub projects directory and start a fresh session',
+  },
+  {
+    method: 'POST',
+    pattern: '/api/projects/select',
+    allowedScopes: ['admin', 'remote'],
+    description: 'Switch active project workspace and reset Lead session',
+  },
 
   // Tasks & Orchestration
   {

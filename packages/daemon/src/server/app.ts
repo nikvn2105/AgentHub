@@ -540,6 +540,118 @@ export async function createAgentHubServer(
     res.json({ settings: updated });
   });
 
+  // Create new project folder inside AgentHub/projects and open a fresh Lead session
+  const resolveProjectsRoot = (): string => {
+    const base = process.env.AGENTHUB_PROJECTS_ROOT?.trim() || path.resolve(process.cwd(), 'projects');
+    fs.mkdirSync(base, { recursive: true });
+    return base;
+  };
+
+  app.post('/api/projects', async (req: AuthenticatedRequest, res) => {
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (!rawName || rawName.length > 80) {
+      res.status(400).json({ error: 'Tên dự án phải từ 1 đến 80 ký tự.' });
+      return;
+    }
+    if (/[<>:"/\\|?*\x00-\x1f]/.test(rawName) || rawName === '.' || rawName === '..' || rawName.includes('..')) {
+      res.status(400).json({ error: 'Tên dự án không được chứa ký tự đường dẫn (/, \\, .., :, *, ?, ", <, >, |).' });
+      return;
+    }
+    const projectsRoot = resolveProjectsRoot();
+    const projectDir = path.resolve(projectsRoot, rawName);
+    const rel = path.relative(projectsRoot, projectDir);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      res.status(400).json({ error: 'Tên dự án không hợp lệ.' });
+      return;
+    }
+
+    try {
+      fs.mkdirSync(projectDir, { recursive: true });
+      // Initialize git repo if not already a git repo so isolated worktrees work immediately
+      if (!fs.existsSync(path.join(projectDir, '.git'))) {
+        await execFileAsync('git', ['init', '-b', 'main'], { cwd: projectDir, windowsHide: true });
+        await execFileAsync('git', ['config', 'user.email', 'agenthub@local'], { cwd: projectDir, windowsHide: true });
+        await execFileAsync('git', ['config', 'user.name', 'AgentHub'], { cwd: projectDir, windowsHide: true });
+        const readmePath = path.join(projectDir, 'README.md');
+        if (!fs.existsSync(readmePath)) {
+          fs.writeFileSync(readmePath, `# ${rawName}\n`, 'utf8');
+        }
+        await execFileAsync('git', ['add', '.'], { cwd: projectDir, windowsHide: true });
+        await execFileAsync('git', ['commit', '-m', `Init project ${rawName}`], { cwd: projectDir, windowsHide: true });
+      }
+
+      const current = db.getSettings();
+      const existing = current.repos.find((r) => path.resolve(r.path).toLowerCase() === projectDir.toLowerCase());
+      const repoEntry = existing ?? {
+        id: `proj_${crypto.randomBytes(4).toString('hex')}`,
+        name: rawName,
+        path: projectDir,
+        defaultBranch: 'main',
+      };
+      const nextRepos = existing ? current.repos : [repoEntry, ...current.repos];
+      const nextAllowed = current.allowedWorkspaceRoots.some(
+        (root) => path.resolve(root).toLowerCase() === path.resolve(projectsRoot).toLowerCase(),
+      )
+        ? current.allowedWorkspaceRoots
+        : [...current.allowedWorkspaceRoots, projectsRoot];
+
+      const updated: HubSettings = {
+        ...current,
+        repos: nextRepos,
+        activeRepoId: repoEntry.id,
+        allowedWorkspaceRoots: nextAllowed,
+      };
+      db.saveSettings(updated);
+
+      // Reset Lead CLI session so the new project starts a clean conversation thread
+      db.setKv(`lead_session_id:${updated.leadAgentId}`, null);
+
+      const sysMsg = db.addChatMessage({
+        id: `chat_${crypto.randomBytes(6).toString('hex')}`,
+        role: 'system',
+        agentId: null,
+        content: `Đã mở phiên mới cho dự án "${repoEntry.name}" (${repoEntry.path}).`,
+        createdAt: new Date().toISOString(),
+      });
+      db.recordAudit({
+        action: 'project_created',
+        actor: req.auth?.actor ?? 'local-admin',
+        scope: req.auth?.scope ?? 'admin',
+        deviceId: req.auth?.deviceId ?? null,
+        targetId: repoEntry.id,
+        details: { name: repoEntry.name, path: repoEntry.path },
+      });
+      broadcast({ type: 'settings_updated', settings: updated });
+      broadcast({ type: 'chat_message', message: sysMsg });
+      res.status(201).json({ project: repoEntry, settings: updated });
+    } catch (err: unknown) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Không thể tạo thư mục dự án.' });
+    }
+  });
+
+  app.post('/api/projects/select', (req: AuthenticatedRequest, res) => {
+    const repoId = typeof req.body?.repoId === 'string' ? req.body.repoId.trim() : '';
+    const current = db.getSettings();
+    const target = current.repos.find((r) => r.id === repoId);
+    if (!target) {
+      res.status(404).json({ error: 'Không tìm thấy dự án.' });
+      return;
+    }
+    const updated: HubSettings = { ...current, activeRepoId: target.id };
+    db.saveSettings(updated);
+    db.setKv(`lead_session_id:${updated.leadAgentId}`, null);
+    const sysMsg = db.addChatMessage({
+      id: `chat_${crypto.randomBytes(6).toString('hex')}`,
+      role: 'system',
+      agentId: null,
+      content: `Đã chuyển sang phiên dự án "${target.name}" (${target.path}).`,
+      createdAt: new Date().toISOString(),
+    });
+    broadcast({ type: 'settings_updated', settings: updated });
+    broadcast({ type: 'chat_message', message: sysMsg });
+    res.json({ project: target, settings: updated });
+  });
+
   // Tasks
   app.get('/api/tasks', (_req, res) => {
     res.json({ tasks: db.listTasks(100) });

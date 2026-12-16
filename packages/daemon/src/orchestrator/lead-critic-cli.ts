@@ -299,6 +299,8 @@ export async function runLeadChatViaCli(params: {
     } else if (leadProfile.provider === 'codex') {
       extraArgs.push(
         '-c',
+        'approval_policy="never"',
+        '-c',
         `mcp_servers.agenthub.url=${JSON.stringify(mcpUrl)}`,
         '-c',
         'mcp_servers.agenthub.bearer_token_env_var="AGENTHUB_AGENT_TOKEN"',

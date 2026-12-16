@@ -11,6 +11,8 @@ import {
   User,
   FileCode2,
   History,
+  FolderPlus,
+  FolderGit2,
 } from 'lucide-react';
 import {
   AgentProfile,
@@ -222,6 +224,8 @@ interface CenterChatProps {
   loadingOlderChat?: boolean;
   onLoadOlderChat?: () => Promise<void>;
   onSendChat: (content: string) => Promise<void>;
+  onCreateProject: (name: string) => Promise<void>;
+  onSelectProject: (repoId: string) => Promise<void>;
   onUpdateSettings: (patch: Partial<HubSettings>) => Promise<void>;
   onResolveApproval: (id: string, decision: 'approved' | 'rejected') => Promise<void>;
   onSelectTask: (taskId: string) => void;
@@ -263,12 +267,30 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   loadingOlderChat,
   onLoadOlderChat,
   onSendChat,
+  onCreateProject,
+  onSelectProject,
   onUpdateSettings,
   onResolveApproval,
   onSelectTask,
 }) => {
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [creatingProject, setCreatingProject] = useState(false);
+  const [newProjectName, setNewProjectName] = useState('');
+  const [submittingProject, setSubmittingProject] = useState(false);
+
+  const handleCreateProjectSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newProjectName.trim() || submittingProject) return;
+    setSubmittingProject(true);
+    try {
+      await onCreateProject(newProjectName.trim());
+      setNewProjectName('');
+      setCreatingProject(false);
+    } finally {
+      setSubmittingProject(false);
+    }
+  };
 
   const pendingApprovals = approvals.filter((a) => a.status === 'pending');
 
@@ -288,6 +310,56 @@ export const CenterChat: React.FC<CenterChatProps> = ({
     <main className="flex flex-col h-full bg-hub-bg overflow-hidden">
       {/* Top Role & Autonomy Controls */}
       <div className="border-b border-hub-border bg-hub-panel/90 px-4 py-2.5 space-y-2.5 shrink-0">
+        {/* Project Session Switcher + New Project Session */}
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="flex items-center gap-1.5 flex-1 min-w-[180px]">
+            <FolderGit2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            <select
+              value={settings.activeRepoId ?? ''}
+              onChange={(e) => {
+                if (e.target.value) void onSelectProject(e.target.value);
+              }}
+              className="flex-1 rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100 truncate"
+            >
+              {settings.repos.length === 0 && (
+                <option value="">Chưa có dự án — bấm "+ Phiên mới"</option>
+              )}
+              {settings.repos.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <button
+            type="button"
+            onClick={() => setCreatingProject((v) => !v)}
+            className="px-2.5 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 font-medium flex items-center gap-1 shrink-0"
+          >
+            <FolderPlus className="w-3.5 h-3.5" /> Phiên mới
+          </button>
+        </div>
+
+        {creatingProject && (
+          <form onSubmit={handleCreateProjectSubmit} className="flex items-center gap-2 text-xs">
+            <input
+              value={newProjectName}
+              onChange={(e) => setNewProjectName(e.target.value)}
+              placeholder="Nhập tên dự án (tự tạo thư mục trong AgentHub/projects)..."
+              className="flex-1 rounded-lg bg-hub-bg border border-emerald-500/50 px-2.5 py-1.5 text-slate-100 placeholder:text-slate-500"
+              autoFocus
+              required
+            />
+            <button
+              type="submit"
+              disabled={submittingProject || !newProjectName.trim()}
+              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-semibold shrink-0"
+            >
+              {submittingProject ? 'Đang tạo...' : 'Tạo'}
+            </button>
+          </form>
+        )}
+
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
           <label className="flex flex-col gap-1">
             <span className="text-[10px] uppercase tracking-wider text-slate-400">
