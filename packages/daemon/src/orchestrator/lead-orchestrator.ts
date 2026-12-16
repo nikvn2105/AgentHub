@@ -982,6 +982,16 @@ export class LeadOrchestrator {
         this.appendLog(task, 'system', 'Kill Switch: Đã dừng task.');
       }
       this.logBuffer.flush();
+      // Pull final rollout token_count (last_token_usage / model_context_window) right before finalizing
+      try {
+        await this.quota.watcher.scanOnce();
+        const latestSnap = this.quota.getLatestSnapshots()[task.executorAgentId];
+        if (latestSnap?.contextUsage) {
+          task.contextUsage = latestSnap.contextUsage;
+        }
+      } catch {
+        // Non-fatal
+      }
       task.status = finalStatus;
       task.completedAt = new Date().toISOString();
       task.updatedAt = task.completedAt;
@@ -1536,6 +1546,15 @@ export class LeadOrchestrator {
             this.killedTaskIds.delete(leadTask.id);
           }
           this.logBuffer.flush();
+          try {
+            await this.quota.watcher.scanOnce();
+            const latestSnap = this.quota.getLatestSnapshots()[leadProfile.id];
+            if (latestSnap?.contextUsage) {
+              leadTask.contextUsage = latestSnap.contextUsage;
+            }
+          } catch {
+            // Non-fatal
+          }
           leadTask.status = wasKilled ? 'killed' : 'completed';
           leadTask.completedAt = new Date().toISOString();
           leadTask.updatedAt = leadTask.completedAt;

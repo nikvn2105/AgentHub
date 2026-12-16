@@ -81,12 +81,25 @@ export function resolveTaskContextUsage(
   task: TaskRecord,
   snapshots?: Record<string, QuotaSnapshot>,
 ): ContextUsage | null {
-  if (task.contextUsage && (task.contextUsage.usedTokens > 0 || task.contextUsage.contextWindow)) {
+  // Prefer valid context usage that includes a real contextWindow (ignore legacy cumulative 33M readings)
+  if (
+    task.contextUsage &&
+    task.contextUsage.contextWindow &&
+    task.contextUsage.contextWindow > 0 &&
+    task.contextUsage.usedTokens > 0
+  ) {
     return task.contextUsage;
   }
   const snapCtx = snapshots?.[task.executorAgentId]?.contextUsage ?? null;
-  if (snapCtx && (snapCtx.usedTokens > 0 || snapCtx.contextWindow)) {
+  if (snapCtx && snapCtx.contextWindow && snapCtx.contextWindow > 0 && snapCtx.usedTokens > 0) {
     return snapCtx;
+  }
+  if (
+    task.contextUsage &&
+    task.contextUsage.usedTokens > 0 &&
+    task.contextUsage.usedTokens <= 2_000_000
+  ) {
+    return task.contextUsage;
   }
   return null;
 }
@@ -274,21 +287,7 @@ export function deriveTaskTelemetry(
     if (trimmed.includes('"usage"') && trimmed.startsWith('{') && trimmed.endsWith('}')) {
       try {
         const uObj = JSON.parse(trimmed) as Record<string, unknown>;
-        if (uObj.type === 'turn.completed' && uObj.usage && typeof uObj.usage === 'object') {
-          const u = uObj.usage as Record<string, unknown>;
-          const total =
-            (typeof u.input_tokens === 'number' ? u.input_tokens : 0) +
-            (typeof u.output_tokens === 'number' ? u.output_tokens : 0);
-          if (total > 0) {
-            fallbackLogContext = {
-              usedTokens: Math.round(total),
-              contextWindow: null,
-              usedPct: null,
-              totalTokens: Math.round(total),
-              updatedAt: entry.timestamp,
-            };
-          }
-        } else if (uObj.type === 'assistant' && uObj.message && typeof uObj.message === 'object') {
+        if (uObj.type === 'assistant' && uObj.message && typeof uObj.message === 'object') {
           const u = (uObj.message as { usage?: Record<string, unknown> }).usage;
           if (u) {
             const used =

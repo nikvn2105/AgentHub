@@ -570,6 +570,15 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       <Clock className="w-3 h-3 text-slate-400" />
                       {formatDurationCompact(tel.elapsedMs, tel.isActive)}
                     </span>
+                    {ctxInfo && (
+                      <span
+                        className={`inline-flex items-center gap-0.5 font-mono font-semibold ${ctxInfo.toneClass}`}
+                        title={`Ngữ cảnh: ${ctxInfo.full}${tel.contextUsage?.totalTokens ? ` • Tổng phiên: ${formatTokensCompact(tel.contextUsage.totalTokens)}` : ''}${tel.contextUsage?.model ? ` • ${tel.contextUsage.model}` : ''}`}
+                      >
+                        <Brain className="w-3 h-3" />
+                        {ctxInfo.full}
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>
@@ -595,61 +604,37 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               </button>
             </div>
 
-            {/* Live activity summary bar (commands, files edited, current action) */}
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] rounded-lg bg-hub-bg/70 border border-hub-border/80 px-2.5 py-1.5">
-              <span className="text-slate-300 truncate max-w-[210px]" title={tel.detail}>
-                {tel.detail || (task.branchName ?? 'workspace')}
-              </span>
-              <div className="flex items-center gap-2 shrink-0 font-mono">
-                <span className="inline-flex items-center gap-1 text-sky-300" title="Số lệnh đã chạy">
-                  <Terminal className="w-3 h-3" /> {tel.commandCount} lệnh
+            {/* Compact 1-line activity summary + optional hairline context bar */}
+            <div className="rounded-lg bg-hub-bg/70 border border-hub-border/80 overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] px-2.5 py-1">
+                <span className="text-slate-300 truncate max-w-[200px]" title={tel.detail}>
+                  {tel.detail || (task.branchName ?? 'workspace')}
                 </span>
-                <span
-                  className="inline-flex items-center gap-1 text-emerald-300"
-                  title={
-                    tel.editedFiles.length > 0
-                      ? `Đã viết: ${tel.editedFiles.join(', ')}`
-                      : 'Số lượt sửa tệp'
-                  }
-                >
-                  <FilePenLine className="w-3 h-3" /> {tel.fileEditCount} file
-                </span>
-              </div>
-            </div>
-
-            {/* Context Window Counter Bar */}
-            {ctxInfo && (
-              <div
-                className="rounded-lg bg-hub-bg/70 border border-hub-border/80 px-2.5 py-1.5 space-y-1 text-[10px]"
-                title={
-                  tel.contextUsage?.totalTokens
-                    ? `Tổng token tích lũy phiên: ${formatTokensCompact(tel.contextUsage.totalTokens)}${tel.contextUsage.model ? ` • Model: ${tel.contextUsage.model}` : ''}`
-                    : undefined
-                }
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1 text-slate-400">
-                    <Brain className={`w-3 h-3 ${ctxInfo.toneClass}`} />
-                    Ngữ cảnh
-                    {tel.contextUsage?.model ? (
-                      <span className="text-slate-500">({tel.contextUsage.model})</span>
-                    ) : null}
+                <div className="flex items-center gap-2 shrink-0 font-mono">
+                  <span className="inline-flex items-center gap-1 text-sky-300" title="Số lệnh đã chạy">
+                    <Terminal className="w-3 h-3" /> {tel.commandCount} lệnh
                   </span>
-                  <span className={`font-mono font-semibold ${ctxInfo.toneClass}`}>
-                    {ctxInfo.full}
-                    {ctxInfo.highWarning ? ' • Sắp đầy' : ''}
+                  <span
+                    className="inline-flex items-center gap-1 text-emerald-300"
+                    title={
+                      tel.editedFiles.length > 0
+                        ? `Đã viết: ${tel.editedFiles.join(', ')}`
+                        : 'Số lượt sửa tệp'
+                    }
+                  >
+                    <FilePenLine className="w-3 h-3" /> {tel.fileEditCount} file
                   </span>
                 </div>
-                {ctxInfo.pct !== null && (
-                  <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
-                    <div
-                      className={`h-full rounded-full transition-all duration-300 ${ctxInfo.barClass}`}
-                      style={{ width: `${Math.max(2, ctxInfo.pct)}%` }}
-                    />
-                  </div>
-                )}
               </div>
-            )}
+              {ctxInfo && ctxInfo.pct !== null && (
+                <div className="h-[2px] w-full bg-slate-800/80">
+                  <div
+                    className={`h-full transition-all duration-300 ${ctxInfo.barClass}`}
+                    style={{ width: `${Math.max(2, ctxInfo.pct)}%` }}
+                  />
+                </div>
+              )}
+            </div>
           </div>
         );
       })()}

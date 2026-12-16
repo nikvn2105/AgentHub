@@ -336,6 +336,17 @@ describe('Quota Engine, Real Fixtures, 429 Detection & Probe Migration', () => {
     const codexSnap = parseCodexRolloutLine('codex-3', codexRollout, null);
     expect(codexSnap?.contextUsage?.usedPct).toBe(58);
 
+    // Cumulative Codex turn.completed (33M) must NEVER become context usedTokens
+    const codexTurnDone = JSON.stringify({
+      type: 'turn.completed',
+      usage: { input_tokens: 33304793, cached_input_tokens: 32637702, output_tokens: 53081 },
+    });
+    expect(parseContextUsageLine(codexTurnDone, null)).toBeNull();
+    const preserved = parseContextUsageLine(codexTurnDone, codexCtx);
+    expect(preserved?.usedTokens).toBe(274192);
+    expect(preserved?.usedPct).toBe(58);
+    expect(preserved?.totalTokens).toBe(33357874);
+
     const claudeResult = JSON.stringify({
       type: 'result',
       usage: {

@@ -299,34 +299,22 @@ export function parseContextUsageLine(
     }
   }
 
-  // 2. Codex stdout turn.completed usage (cumulative across sub-steps in a turn)
+  // 2. Codex stdout turn.completed usage is CUMULATIVE across the entire thread/turn
+  // (e.g. 33M tokens summed over 100+ calls), NOT single-request context window size.
+  // Only update totalTokens if we already have a real context window reading; never use it as usedTokens.
   if (obj.type === 'turn.completed' && obj.usage && typeof obj.usage === 'object') {
     const u = obj.usage as Record<string, unknown>;
     const inTok = typeof u.input_tokens === 'number' && Number.isFinite(u.input_tokens) ? u.input_tokens : 0;
     const outTok = typeof u.output_tokens === 'number' && Number.isFinite(u.output_tokens) ? u.output_tokens : 0;
     const totalTokens = Math.round(inTok + outTok);
-    if (totalTokens > 0) {
-      if (previous && previous.usedTokens > 0 && previous.contextWindow) {
-        return {
-          ...previous,
-          totalTokens: Math.max(previous.totalTokens ?? 0, totalTokens),
-          updatedAt,
-        };
-      }
-      const contextWindow = previous?.contextWindow ?? null;
-      const usedTokens =
-        contextWindow && inTok > contextWindow
-          ? previous?.usedTokens ?? totalTokens
-          : Math.round(inTok || totalTokens);
+    if (totalTokens > 0 && previous && previous.usedTokens > 0 && previous.contextWindow) {
       return {
-        usedTokens,
-        contextWindow,
-        usedPct: calcContextPct(usedTokens, contextWindow),
-        totalTokens,
-        model: previous?.model ?? null,
+        ...previous,
+        totalTokens: Math.max(previous.totalTokens ?? 0, totalTokens),
         updatedAt,
       };
     }
+    return null;
   }
 
   // 3. Claude stream-json assistant message usage (single step context size)
