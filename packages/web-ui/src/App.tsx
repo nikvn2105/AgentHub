@@ -40,14 +40,27 @@ export const App: React.FC = () => {
   const [killHoldProgress, setKillHoldProgress] = useState(0);
   const killHoldTimerRef = useRef<number | null>(null);
   const killArmTimerRef = useRef<number | null>(null);
+  const knownTaskIdsRef = useRef<Set<string>>(new Set());
 
   const loadState = useCallback(async () => {
     try {
       const data = await apiRequest<BootstrapState>('/api/state');
-      setState(data);
+      const sorted = [...data.tasks].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+      knownTaskIdsRef.current = new Set(sorted.map((t) => t.id));
+      setState({ ...data, tasks: sorted });
       setAuthError(null);
-      if (data.tasks.length > 0) {
-        setSelectedTaskId((prev) => prev ?? data.tasks[0].id);
+      if (sorted.length > 0) {
+        const newest = sorted[0];
+        const newestActive =
+          newest.status === 'running' ||
+          newest.status === 'fixing' ||
+          newest.status === 'pending_approval';
+        setSelectedTaskId((prev) => {
+          if (!prev || !sorted.some((t) => t.id === prev) || newestActive) {
+            return newest.id;
+          }
+          return prev;
+        });
       }
     } catch (err: unknown) {
       setAuthError(err instanceof Error ? err.message : 'Không thể kết nối AgentHub daemon.');
@@ -84,6 +97,13 @@ export const App: React.FC = () => {
   useEffect(() => {
     const disconnect = connectWebSocket(
       (ev: WsEvent) => {
+        if (ev.type === 'task_updated') {
+          const isBrandNew = !knownTaskIdsRef.current.has(ev.task.id);
+          knownTaskIdsRef.current.add(ev.task.id);
+          if (isBrandNew || ev.task.status === 'running' || ev.task.status === 'fixing') {
+            setSelectedTaskId(ev.task.id);
+          }
+        }
         setState((prev) => {
           if (!prev) return prev;
           switch (ev.type) {
@@ -104,14 +124,6 @@ export const App: React.FC = () => {
                     t.id === ev.task.id ? { ...ev.task, logs: t.logs ?? [] } : t,
                   )
                 : [{ ...ev.task, logs: [] }, ...prev.tasks];
-              if (!exists || ev.task.status === 'running') {
-                setSelectedTaskId((cur) => {
-                  if (!exists) return ev.task.id;
-                  const curTask = prev.tasks.find((t) => t.id === cur);
-                  if (!curTask || curTask.status !== 'running') return ev.task.id;
-                  return cur;
-                });
-              }
               return { ...prev, tasks: nextTasks };
             }
             case 'task_log':
@@ -537,6 +549,8 @@ export const App: React.FC = () => {
               />
               <RightInspector
                 task={selectedTask}
+                tasks={state.tasks}
+                onSelectTask={setSelectedTaskId}
                 onKillTask={handleKillTask}
                 onRefreshDiff={handleRefreshDiff}
                 onAskCritic={handleAskCritic}
@@ -570,6 +584,8 @@ export const App: React.FC = () => {
               {mobileTab === 'tasks' && (
                 <RightInspector
                   task={selectedTask}
+                  tasks={state.tasks}
+                  onSelectTask={setSelectedTaskId}
                   onKillTask={handleKillTask}
                   onRefreshDiff={handleRefreshDiff}
                   onAskCritic={handleAskCritic}
@@ -589,6 +605,7 @@ export const App: React.FC = () => {
                   }}
                   onRefreshQuota={handleRefreshQuota}
                   onUpdateSettings={handleUpdateSettings}
+                  hideTasks
                 />
               )}
 

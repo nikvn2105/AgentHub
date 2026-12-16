@@ -27,6 +27,7 @@ interface LeftSidebarProps {
   onSelectTask: (id: string) => void;
   onRefreshQuota: () => Promise<void>;
   onUpdateSettings: (patch: Partial<HubSettings>) => Promise<void>;
+  hideTasks?: boolean;
 }
 
 function statusBadge(status: TaskRecord['status']) {
@@ -57,6 +58,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onSelectTask,
   onRefreshQuota,
   onUpdateSettings,
+  hideTasks = false,
 }) => {
   const [refreshing, setRefreshing] = useState(false);
   const [addingRepo, setAddingRepo] = useState(false);
@@ -350,53 +352,55 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
       </section>
 
       {/* Active & Recent Tasks */}
-      <section className="space-y-2">
-        <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-          <Activity className="w-3.5 h-3.5 text-amber-400" />
-          Tác vụ ({tasks.length})
-        </h2>
+      {!hideTasks && (
+        <section className="space-y-2">
+          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+            <Activity className="w-3.5 h-3.5 text-amber-400" />
+            Tác vụ ({tasks.length})
+          </h2>
 
-        <div className="space-y-1.5">
-          {tasks.length === 0 ? (
-            <p className="text-xs text-slate-500 italic px-1">Chưa có tác vụ nào được giao.</p>
-          ) : (
-            tasks.map((t) => {
-              const badge = statusBadge(t.status);
-              const selected = t.id === selectedTaskId;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => onSelectTask(t.id)}
-                  className={`w-full text-left p-2.5 rounded-lg border transition space-y-1 ${
-                    selected
-                      ? 'bg-hub-card border-blue-500/60'
-                      : 'bg-hub-card/40 border-hub-border/60 hover:bg-hub-card'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-medium text-slate-100 truncate">{t.title}</span>
-                    <span
-                      className={`text-[10px] px-1.5 py-0.5 rounded border shrink-0 ${badge.cls}`}
-                    >
-                      {badge.text}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between text-[10px] text-slate-400">
-                    <span>Exec: {t.executorAgentId}</span>
-                    <span className="flex items-center gap-1">
-                      {t.status === 'completed' && <CheckCircle2 className="w-3 h-3 text-emerald-400" />}
-                      {t.status === 'pending_approval' && <AlertTriangle className="w-3 h-3 text-amber-400" />}
-                      {t.status === 'failed' && <XCircle className="w-3 h-3 text-rose-400" />}
-                      Vòng {t.handoffLoop}/{t.maxHandoffLoops}
-                    </span>
-                  </div>
-                </button>
-              );
-            })
-          )}
-        </div>
-      </section>
+          <div className="space-y-1.5">
+            {tasks.length === 0 ? (
+              <p className="text-xs text-slate-500 italic px-1">Chưa có tác vụ nào được giao.</p>
+            ) : (
+              tasks.map((t) => {
+                const badge = statusBadge(t.status);
+                const selected = t.id === selectedTaskId;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => onSelectTask(t.id)}
+                    className={`w-full text-left p-2.5 rounded-lg border transition space-y-1 ${
+                      selected
+                        ? 'bg-hub-card border-blue-500/60'
+                        : 'bg-hub-card/40 border-hub-border/60 hover:bg-hub-card'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-slate-100 truncate">{t.title}</span>
+                      <span
+                        className={`text-[10px] px-1.5 py-0.5 rounded border shrink-0 ${badge.cls}`}
+                      >
+                        {badge.text}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-[10px] text-slate-400">
+                      <span>Exec: {t.executorAgentId}</span>
+                      <span className="flex items-center gap-1">
+                        {t.status === 'completed' && <CheckCircle2 className="w-3 h-3 text-emerald-400" />}
+                        {t.status === 'pending_approval' && <AlertTriangle className="w-3 h-3 text-amber-400" />}
+                        {t.status === 'failed' && <XCircle className="w-3 h-3 text-rose-400" />}
+                        Vòng {t.handoffLoop}/{t.maxHandoffLoops}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </section>
+      )}
     </aside>
   );
 };

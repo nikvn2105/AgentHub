@@ -11,6 +11,10 @@ import {
   Layers,
   FileCode2,
   GitMerge,
+  Activity,
+  ChevronDown,
+  ChevronUp,
+  Search,
 } from 'lucide-react';
 import {
   ApplyResultMode,
@@ -146,20 +150,46 @@ function detectLangLabel(filePath: string): string {
 
 interface RightInspectorProps {
   task: TaskRecord | null;
+  tasks?: TaskRecord[];
+  onSelectTask?: (taskId: string) => void;
   onKillTask: (taskId: string) => Promise<void>;
   onRefreshDiff: (taskId: string) => Promise<void>;
   onAskCritic: (taskId: string) => Promise<void>;
+}
+
+function taskStatusBadge(status: TaskRecord['status']) {
+  switch (status) {
+    case 'running':
+    case 'fixing':
+      return { text: 'Đang chạy', cls: 'bg-blue-500/20 text-blue-300 border-blue-500/40' };
+    case 'reviewing':
+      return { text: 'Critic duyệt', cls: 'bg-purple-500/20 text-purple-300 border-purple-500/40' };
+    case 'pending_approval':
+      return { text: 'Chờ duyệt', cls: 'bg-amber-500/20 text-amber-300 border-amber-500/40' };
+    case 'completed':
+      return { text: 'Hoàn tất', cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' };
+    case 'failed':
+    case 'killed':
+    case 'rejected':
+      return { text: status, cls: 'bg-rose-500/20 text-rose-300 border-rose-500/40' };
+    default:
+      return { text: status, cls: 'bg-slate-700/40 text-slate-300 border-slate-600/40' };
+  }
 }
 
 type InspectorTab = 'stream' | 'diff' | 'quota' | 'critic';
 
 export const RightInspector: React.FC<RightInspectorProps> = ({
   task,
+  tasks = [],
+  onSelectTask,
   onKillTask,
   onRefreshDiff,
   onAskCritic,
 }) => {
   const [tab, setTab] = useState<InspectorTab>('stream');
+  const [tasksExpanded, setTasksExpanded] = useState(false);
+  const [taskSearch, setTaskSearch] = useState('');
   const [streamMode, setStreamMode] = useState<'cards' | 'raw'>('cards');
   const [confirmKill, setConfirmKill] = useState(false);
   const [terminalInput, setTerminalInput] = useState('');
@@ -322,11 +352,29 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     }
   };
 
+  const sortedTasks = useMemo(() => {
+    return [...tasks].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  }, [tasks]);
+
+  const visibleTasks = useMemo(() => {
+    const q = taskSearch.trim().toLowerCase();
+    const filtered = q
+      ? sortedTasks.filter(
+          (t) =>
+            t.title.toLowerCase().includes(q) ||
+            t.id.toLowerCase().includes(q) ||
+            t.executorAgentId.toLowerCase().includes(q) ||
+            t.status.toLowerCase().includes(q),
+        )
+      : sortedTasks;
+    return tasksExpanded ? filtered : filtered.slice(0, 2);
+  }, [sortedTasks, tasksExpanded, taskSearch]);
+
   if (!task) {
     return (
       <aside className="flex flex-col items-center justify-center h-full bg-hub-panel border-l border-hub-border p-6 text-center text-slate-400">
         <Terminal className="w-8 h-8 mb-2 text-slate-600" />
-        <p className="text-xs">Chọn một tác vụ bên trái hoặc trong Chat để kiểm tra chi tiết.</p>
+        <p className="text-xs">Chưa có tác vụ nào. Hãy giao việc từ khung Chat.</p>
       </aside>
     );
   }
@@ -372,6 +420,82 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
   return (
     <aside className="flex flex-col h-full bg-hub-panel border-l border-hub-border overflow-hidden">
+      {/* Task Switcher (default 2 newest tasks, expandable with search for older tasks) */}
+      {onSelectTask && sortedTasks.length > 0 && (
+        <div className="px-3 py-2 border-b border-hub-border bg-hub-bg/70 space-y-1.5 shrink-0">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1">
+              <Activity className="w-3 h-3 text-amber-400" />
+              Tác vụ ({sortedTasks.length})
+            </span>
+            {sortedTasks.length > 2 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setTasksExpanded((v) => !v);
+                  if (tasksExpanded) setTaskSearch('');
+                }}
+                className="text-[11px] text-blue-400 hover:text-blue-300 flex items-center gap-0.5"
+              >
+                {tasksExpanded ? (
+                  <>
+                    Thu gọn <ChevronUp className="w-3 h-3" />
+                  </>
+                ) : (
+                  <>
+                    Mở rộng / Tìm ({sortedTasks.length - 2} cũ) <ChevronDown className="w-3 h-3" />
+                  </>
+                )}
+              </button>
+            )}
+          </div>
+
+          {tasksExpanded && (
+            <div className="relative">
+              <Search className="w-3 h-3 text-slate-500 absolute left-2 top-1/2 -translate-y-1/2" />
+              <input
+                value={taskSearch}
+                onChange={(e) => setTaskSearch(e.target.value)}
+                placeholder="Tìm task theo tên, ID, agent..."
+                className="w-full rounded-lg bg-hub-panel border border-hub-border pl-7 pr-2.5 py-1 text-[11px] text-slate-100 placeholder:text-slate-500"
+              />
+            </div>
+          )}
+
+          <div className={`space-y-1 ${tasksExpanded ? 'max-h-48 overflow-y-auto pr-0.5' : ''}`}>
+            {visibleTasks.map((t) => {
+              const badge = taskStatusBadge(t.status);
+              const selected = t.id === task.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => onSelectTask(t.id)}
+                  className={`w-full text-left px-2 py-1.5 rounded-lg border transition flex items-center justify-between gap-2 ${
+                    selected
+                      ? 'bg-hub-card border-blue-500/60'
+                      : 'bg-hub-card/40 border-hub-border/60 hover:bg-hub-card'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-medium text-slate-100 truncate">{t.title}</div>
+                    <div className="text-[10px] text-slate-400 truncate">
+                      {t.executorAgentId} • Vòng {t.handoffLoop}/{t.maxHandoffLoops}
+                    </div>
+                  </div>
+                  <span className={`text-[10px] px-1.5 py-0.5 rounded border shrink-0 ${badge.cls}`}>
+                    {badge.text}
+                  </span>
+                </button>
+              );
+            })}
+            {tasksExpanded && visibleTasks.length === 0 && (
+              <p className="text-[11px] text-slate-500 italic px-1">Không tìm thấy task khớp.</p>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Header */}
       <div className="p-3 border-b border-hub-border flex items-center justify-between gap-2 shrink-0">
         <div className="min-w-0">
