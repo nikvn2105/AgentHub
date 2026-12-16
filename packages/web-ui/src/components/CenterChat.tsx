@@ -17,6 +17,7 @@ import {
   ChevronDown,
   ChevronUp,
   SlidersHorizontal,
+  Copy,
 } from 'lucide-react';
 import {
   AgentProfile,
@@ -285,6 +286,40 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   const [reloadingSkills, setReloadingSkills] = useState(false);
   const [skillsMsg, setSkillsMsg] = useState<string | null>(null);
   const [controlsExpanded, setControlsExpanded] = useState(false);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+
+  const handleCopyMessage = async (id: string, text: string) => {
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied) {
+      // Fallback for iPhone over HTTP where navigator.clipboard is restricted
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      try {
+        document.execCommand('copy');
+        copied = true;
+      } catch {
+        copied = false;
+      }
+      document.body.removeChild(ta);
+    }
+    if (copied) {
+      setCopiedMsgId(id);
+      window.setTimeout(() => setCopiedMsgId((cur) => (cur === id ? null : cur)), 2000);
+    }
+  };
 
   const handleReloadSkills = async () => {
     if (reloadingSkills) return;
@@ -633,6 +668,29 @@ export const CenterChat: React.FC<CenterChatProps> = ({
               >
                 <div className="whitespace-pre-wrap text-xs sm:text-sm leading-relaxed">
                   {msg.content}
+                </div>
+
+                <div className="flex items-center justify-end">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyMessage(msg.id, msg.content)}
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] transition ${
+                      isUser
+                        ? 'text-blue-100/80 hover:text-white hover:bg-blue-500/40'
+                        : 'text-slate-400 hover:text-slate-100 hover:bg-hub-bg/60'
+                    }`}
+                    title="Sao chép nội dung tin nhắn"
+                  >
+                    {copiedMsgId === msg.id ? (
+                      <>
+                        <Check className="w-3 h-3 text-emerald-300" /> Đã chép
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3" /> Sao chép
+                      </>
+                    )}
+                  </button>
                 </div>
 
                 {/* Inline Live Sub-task Card */}

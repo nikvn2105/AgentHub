@@ -104,6 +104,14 @@ export const App: React.FC = () => {
                     t.id === ev.task.id ? { ...ev.task, logs: t.logs ?? [] } : t,
                   )
                 : [{ ...ev.task, logs: [] }, ...prev.tasks];
+              if (!exists || ev.task.status === 'running') {
+                setSelectedTaskId((cur) => {
+                  if (!exists) return ev.task.id;
+                  const curTask = prev.tasks.find((t) => t.id === cur);
+                  if (!curTask || curTask.status !== 'running') return ev.task.id;
+                  return cur;
+                });
+              }
               return { ...prev, tasks: nextTasks };
             }
             case 'task_log':
@@ -253,10 +261,13 @@ export const App: React.FC = () => {
 
   const handleResolveApproval = async (id: string, decision: 'approved' | 'rejected') => {
     try {
-      await apiRequest(`/api/approvals/${id}/resolve`, {
+      const res = await apiRequest<{ task?: { id: string } }>(`/api/approvals/${id}/resolve`, {
         method: 'POST',
         body: JSON.stringify({ decision }),
       });
+      if (decision === 'approved' && res.task?.id) {
+        setSelectedTaskId(res.task.id);
+      }
       await loadState();
     } catch (err: unknown) {
       const e2 = err as Error & { requiresShellPin?: boolean };
@@ -268,10 +279,13 @@ export const App: React.FC = () => {
           body: JSON.stringify({ pin }),
         });
         setShellToken(unlocked.shellToken);
-        await apiRequest(`/api/approvals/${id}/resolve`, {
+        const res = await apiRequest<{ task?: { id: string } }>(`/api/approvals/${id}/resolve`, {
           method: 'POST',
           body: JSON.stringify({ decision }),
         });
+        if (decision === 'approved' && res.task?.id) {
+          setSelectedTaskId(res.task.id);
+        }
         await loadState();
         return;
       }
