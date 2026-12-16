@@ -236,6 +236,30 @@ interface CenterChatProps {
   onSelectTask: (taskId: string) => void;
 }
 
+const SLASH_COMMAND_SUGGESTIONS: Array<{
+  cmd: string;
+  insert: string;
+  desc: string;
+  instant: boolean;
+}> = [
+  { cmd: '/help', insert: '/help', desc: 'Xem toàn bộ lệnh nhanh', instant: true },
+  { cmd: '/pc', insert: '/pc', desc: 'Xem CPU, RAM & ổ đĩa PC (0 quota)', instant: true },
+  { cmd: '/quota', insert: '/quota', desc: 'Xem % quota 5h & tuần của mọi agent', instant: true },
+  { cmd: '/status', insert: '/status', desc: 'Xem trạng thái tác vụ & thẻ chờ duyệt', instant: true },
+  { cmd: '/new', insert: '/new ', desc: 'Tạo dự án mới trong AgentHub/projects', instant: false },
+  { cmd: '/clear', insert: '/clear', desc: 'Làm mới phiên hội thoại Lead hiện tại', instant: true },
+  { cmd: '/dispatch', insert: '/dispatch ', desc: 'Giao thẳng task cho Executor', instant: false },
+  { cmd: '/plan', insert: '/plan ', desc: 'Lập kế hoạch từng bước trước khi giao', instant: false },
+  { cmd: '/mode', insert: '/mode ', desc: 'Đổi chế độ: advisory | supervised | autonomous', instant: false },
+  { cmd: '/lead', insert: '/lead ', desc: 'Đổi Lead Agent (vd: codex-3, claude)', instant: false },
+  { cmd: '/exec', insert: '/exec ', desc: 'Đổi Executor (vd: codex-pool, claude)', instant: false },
+  { cmd: '/admin', insert: '/admin ', desc: 'Bật/tắt Chế độ Admin: on | off', instant: false },
+  { cmd: '/stop', insert: '/stop', desc: 'Dừng tác vụ đang chạy gần nhất', instant: true },
+  { cmd: '/diff', insert: '/diff', desc: 'Xem danh sách file thay đổi mới nhất', instant: true },
+  { cmd: '/apply', insert: '/apply merge', desc: 'Tạo thẻ duyệt áp dụng kết quả worktree', instant: false },
+  { cmd: '/skills', insert: '/skills', desc: 'Đồng bộ lại toàn bộ skills', instant: true },
+];
+
 const AUTONOMY_MODES: Array<{
   id: AutonomyMode;
   label: string;
@@ -287,6 +311,8 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   const [skillsMsg, setSkillsMsg] = useState<string | null>(null);
   const [controlsExpanded, setControlsExpanded] = useState(false);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [slashPaletteOpen, setSlashPaletteOpen] = useState(false);
+  const inputRef = useRef<HTMLInputElement | null>(null);
 
   const handleCopyMessage = async (id: string, text: string) => {
     let copied = false;
@@ -392,11 +418,19 @@ export const CenterChat: React.FC<CenterChatProps> = ({
 
   const pendingApprovals = approvals.filter((a) => a.status === 'pending');
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const text = input.trim();
+  const slashMatches =
+    slashPaletteOpen || (input.startsWith('/') && !input.includes(' '))
+      ? SLASH_COMMAND_SUGGESTIONS.filter(
+          (item) =>
+            !input.startsWith('/') ||
+            item.cmd.toLowerCase().startsWith(input.trim().toLowerCase()),
+        )
+      : [];
+
+  const sendTextNow = async (text: string) => {
     if (!text || sending) return;
     setInput('');
+    setSlashPaletteOpen(false);
     setSending(true);
     try {
       await onSendChat(text);
@@ -405,6 +439,11 @@ export const CenterChat: React.FC<CenterChatProps> = ({
     } finally {
       setSending(false);
     }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await sendTextNow(input.trim());
   };
 
   return (
@@ -770,30 +809,82 @@ export const CenterChat: React.FC<CenterChatProps> = ({
         })}
       </div>
 
-      {/* Composer */}
-      <form
-        onSubmit={handleSubmit}
-        className="p-3 border-t border-hub-border bg-hub-panel/90 flex items-center gap-2 shrink-0"
-      >
-        <input
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          placeholder={
-            sending
-              ? 'Lead Agent đang xử lý...'
-              : 'Nhắn với Lead Agent hoặc gõ /dispatch <yêu cầu>...'
-          }
-          className="flex-1 rounded-xl bg-hub-bg border border-hub-border px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
-        />
-        <button
-          type="submit"
-          disabled={sending || !input.trim()}
-          className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-sm font-medium flex items-center gap-1.5"
-        >
-          <Send className="w-4 h-4" />
-          <span className="hidden sm:inline">Gửi</span>
-        </button>
-      </form>
+      {/* Slash Command Palette + Composer */}
+      <div className="border-t border-hub-border bg-hub-panel/90 shrink-0 relative">
+        {slashMatches.length > 0 && (
+          <div className="max-h-56 overflow-y-auto border-b border-hub-border bg-hub-card/95 px-2 py-1.5 space-y-1">
+            <div className="flex items-center justify-between px-1.5 pb-0.5 text-[10px] text-slate-400">
+              <span>Lệnh nhanh (chạm để chọn)</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setSlashPaletteOpen(false);
+                  if (input === '/') setInput('');
+                }}
+                className="text-slate-400 hover:text-slate-200"
+              >
+                Đóng
+              </button>
+            </div>
+            {slashMatches.map((item) => (
+              <button
+                key={item.cmd}
+                type="button"
+                onClick={() => {
+                  if (item.instant) {
+                    void sendTextNow(item.insert);
+                  } else {
+                    setInput(item.insert);
+                    setSlashPaletteOpen(false);
+                    inputRef.current?.focus();
+                  }
+                }}
+                className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-blue-600/20 border border-transparent hover:border-blue-500/30 flex items-center justify-between gap-2 text-xs transition"
+              >
+                <span className="font-mono font-semibold text-blue-300 shrink-0">{item.cmd}</span>
+                <span className="text-[11px] text-slate-300 truncate">{item.desc}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} className="p-3 flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSlashPaletteOpen((v) => !v)}
+            className={`w-9 h-10 rounded-xl border font-mono text-sm font-bold shrink-0 flex items-center justify-center transition ${
+              slashPaletteOpen
+                ? 'bg-blue-600 border-blue-500 text-white'
+                : 'bg-hub-bg border-hub-border text-blue-300 hover:border-blue-500/50'
+            }`}
+            title="Mở danh sách lệnh nhanh /"
+          >
+            /
+          </button>
+          <input
+            ref={inputRef}
+            value={input}
+            onChange={(e) => {
+              setInput(e.target.value);
+              if (e.target.value.startsWith('/')) setSlashPaletteOpen(true);
+            }}
+            placeholder={
+              sending
+                ? 'Lead Agent đang xử lý...'
+                : 'Nhắn với Lead Agent hoặc gõ / để xem lệnh...'
+            }
+            className="flex-1 rounded-xl bg-hub-bg border border-hub-border px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
+          />
+          <button
+            type="submit"
+            disabled={sending || !input.trim()}
+            className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-sm font-medium flex items-center gap-1.5 shrink-0"
+          >
+            <Send className="w-4 h-4" />
+            <span className="hidden sm:inline">Gửi</span>
+          </button>
+        </form>
+      </div>
     </main>
   );
 };

@@ -1006,13 +1006,21 @@ export async function createAgentHubServer(
     res.json({ entries: db.listAuditLogs(limit) });
   });
 
-  app.post('/api/chat', async (req, res) => {
+  app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
     const content = String(req.body?.content ?? '').trim();
     if (!content) {
       res.status(400).json({ error: 'Nội dung tin nhắn không được để trống.' });
       return;
     }
-    const result = await orchestrator.handleLeadChat(content);
+    const shellToken =
+      typeof req.headers['x-shell-token'] === 'string' ? req.headers['x-shell-token'] : undefined;
+    const result = await orchestrator.handleLeadChat(content, {
+      actor: req.auth?.actor ?? 'local-admin',
+      scope: req.auth?.scope ?? 'admin',
+      deviceId: req.auth?.deviceId ?? null,
+      hasShellPin: auth.hasShellPin(),
+      hasShellUnlock: auth.verifyShellAccess(shellToken),
+    });
     res.json(result);
   });
 

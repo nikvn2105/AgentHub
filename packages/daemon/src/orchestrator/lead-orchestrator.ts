@@ -24,6 +24,7 @@ import { detectRateLimitOnExit, detectStructuredRateLimit } from '../quota/parse
 import { clampHandoffLoops } from '../security/validation.js';
 import { validateWorkspaceRepoPath } from '../security/workspace-guard.js';
 import { runCriticViaCli, runLeadChatViaCli } from './lead-critic-cli.js';
+import { handleSlashCommand, SlashChatAuthContext } from './slash-commands.js';
 import { parseStructuredStreamCard } from './stream-cards.js';
 import { TaskSemaphore } from './task-semaphore.js';
 
@@ -1259,7 +1260,10 @@ export class LeadOrchestrator {
     return { killedTaskIds, killedPids, failedTaskIds };
   }
 
-  async handleLeadChat(userMessage: string): Promise<{
+  async handleLeadChat(
+    userMessage: string,
+    authContext?: SlashChatAuthContext,
+  ): Promise<{
     userMsg: ChatMessage;
     leadMsg: ChatMessage;
     dispatchResult?: DispatchTaskResult;
@@ -1276,8 +1280,39 @@ export class LeadOrchestrator {
     this.db.addChatMessage(userMsg);
     this.broadcast({ type: 'chat_message', message: userMsg });
 
+    // 1. Built-in instant slash commands (/help, /quota, /status, /pc, /mode, /admin, /new, /clear, /skills, /stop, /diff, /apply, /plan)
+    const slashResult = await handleSlashCommand(
+      userMessage,
+      {
+        db: this.db,
+        broadcast: this.broadcast,
+        getQuotaSnapshots: () => this.quota.getLatestSnapshots(),
+        killTask: (id) => this.killTask(id),
+        readTaskDiffStat: (id) => this.readTaskDiffStat(id),
+        requestApplyResult: (id, mode, branch) => this.requestApplyResult(id, mode, branch),
+      },
+      authContext,
+    );
+
+    if (slashResult.handled) {
+      const leadMsg: ChatMessage = {
+        id: `msg_${crypto.randomBytes(6).toString('hex')}`,
+        role: 'lead',
+        agentId: 'agenthub',
+        content: slashResult.reply,
+        taskId: slashResult.taskId ?? null,
+        approvalId: slashResult.approvalId ?? null,
+        createdAt: new Date().toISOString(),
+      };
+      this.db.addChatMessage(leadMsg);
+      this.broadcast({ type: 'chat_message', message: leadMsg });
+      return { userMsg, leadMsg };
+    }
+
+    const effectiveUserMessage = slashResult.rewrittenPrompt ?? userMessage;
+
     // Detect explicit dispatch command (/dispatch <prompt>) or advisory discussion
-    const dispatchMatch = userMessage.match(/^\/(?:dispatch|run|giao)\s+([\s\S]+)$/i);
+    const dispatchMatch = effectiveUserMessage.match(/^\/(?:dispatch|run|giao)\s+([\s\S]+)$/i);
     let dispatchResult: DispatchTaskResult | undefined;
     let leadTaskId: string | null = null;
     let replyContent: string;
@@ -1303,7 +1338,7 @@ export class LeadOrchestrator {
       const leadTask: TaskRecord = {
         id: `lead_chat_${crypto.randomBytes(6).toString('hex')}`,
         title: `Lead: ${userMessage.replace(/\s+/g, ' ').trim().slice(0, 60)}`,
-        prompt: userMessage,
+        prompt: effectiveUserMessage,
         repoPath: cwd,
         worktreePath: null,
         branchName: null,
@@ -1336,7 +1371,7 @@ export class LeadOrchestrator {
         try {
           const res = await runLeadChatViaCli({
             leadProfile,
-            userMessage,
+            userMessage: effectiveUserMessage,
             sessionId: existingSessionId,
             mcpUrl: this.getMcpUrl(),
             agentToken: this.agentToken,
