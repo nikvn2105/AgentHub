@@ -1,8 +1,11 @@
 import crypto from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
 import {
   AgentProfile,
   ApplyResultMode,
   ApprovalRequest,
+  ChatAttachment,
   ChatMessage,
   CriticReview,
   DiffFileSummary,
@@ -23,7 +26,8 @@ import {
 } from '../agents/skills-sync.js';
 import { CodexPoolManager } from '../agents/codex-pool.js';
 import { AgentProcessRunner, LocalProcessRunner } from '../agents/process-runner.js';
-import { GitWorktreeManager } from '../git/worktree-manager.js';
+import { GitWorktreeManager, resolveWorktreesBaseDir } from '../git/worktree-manager.js';
+import { MediaStore } from '../server/media.js';
 import { HybridQuotaEngine } from '../quota/quota-engine.js';
 import {
   detectRateLimitOnExit,
@@ -97,6 +101,9 @@ export class LeadOrchestrator {
     private readonly agentToken?: string,
     private readonly getMcpUrl: () => string = () =>
       `http://127.0.0.1:${this.db.getSettings().remotePort}/mcp`,
+    private readonly mediaStore: MediaStore = new MediaStore(
+      path.join(os.tmpdir(), 'agenthub-media-default'),
+    ),
   ) {
     this.logBuffer = new TaskLogBuffer(db);
     this.quota.onQuotaUpdate((snapshot) => {
@@ -1407,9 +1414,48 @@ export class LeadOrchestrator {
     return { killedTaskIds, killedPids, failedTaskIds };
   }
 
+  publishAgentFileToChat(params: {
+    filePath: string;
+    caption?: string;
+    agentId?: string;
+    taskId?: string | null;
+    fileName?: string;
+  }): { message: ChatMessage; attachment: ChatAttachment } {
+    const settings = this.db.getSettings();
+    const resolved = path.resolve(params.filePath);
+    const baseLower = path.basename(resolved).toLowerCase();
+    if (baseLower === 'local.token' || baseLower === 'agenthub.sqlite' || baseLower.endsWith('.sqlite-wal')) {
+      throw new Error('Không được phép chia sẻ tệp nhạy cảm nội bộ của AgentHub.');
+    }
+    if (!settings.agentAdminMode) {
+      const allowedRoots = [
+        ...settings.allowedWorkspaceRoots,
+        resolveWorktreesBaseDir(),
+        this.mediaStore.getMediaDir(),
+      ].filter(Boolean);
+      validateWorkspaceRepoPath(path.dirname(resolved), allowedRoots);
+    }
+
+    const { attachment } = this.mediaStore.importFromLocalFile(resolved, params.fileName);
+    const content = params.caption?.trim() || `Đã gửi tệp đính kèm: **${attachment.name}**`;
+    const msg: ChatMessage = {
+      id: `chat_${crypto.randomBytes(6).toString('hex')}`,
+      role: 'lead',
+      agentId: params.agentId?.trim() || settings.leadAgentId,
+      content,
+      attachments: [attachment],
+      taskId: params.taskId ?? null,
+      createdAt: new Date().toISOString(),
+    };
+    this.db.addChatMessage(msg);
+    this.broadcast({ type: 'chat_message', message: msg });
+    return { message: msg, attachment };
+  }
+
   async handleLeadChat(
     userMessage: string,
     authContext?: SlashChatAuthContext,
+    attachments: ChatAttachment[] = [],
   ): Promise<{
     userMsg: ChatMessage;
     leadMsg: ChatMessage;
@@ -1417,15 +1463,40 @@ export class LeadOrchestrator {
   }> {
     const settings = this.db.getSettings();
     const leadProfile = this.db.getProfile(settings.leadAgentId);
+    const displayUserContent =
+      userMessage.trim() ||
+      (attachments.length > 0
+        ? `[Đính kèm ${attachments.length} tệp: ${attachments.map((a) => a.name).join(', ')}]`
+        : '');
     const userMsg: ChatMessage = {
       id: `msg_${crypto.randomBytes(6).toString('hex')}`,
       role: 'user',
       agentId: null,
-      content: userMessage,
+      content: displayUserContent,
+      ...(attachments.length > 0 ? { attachments } : {}),
       createdAt: new Date().toISOString(),
     };
     this.db.addChatMessage(userMsg);
     this.broadcast({ type: 'chat_message', message: userMsg });
+
+    // Resolve local paths & images for attached files so Lead CLI can read/view them directly
+    const attachmentNotes: string[] = [];
+    const imagePaths: string[] = [];
+    for (const att of attachments) {
+      const found = this.mediaStore.getMedia(att.id);
+      if (!found) continue;
+      const sizeKb = Math.max(1, Math.round(found.attachment.size / 1024));
+      attachmentNotes.push(
+        `- ${found.attachment.name} (${found.attachment.mimeType}, ${sizeKb} KB): ${found.localPath}`,
+      );
+      if (found.attachment.kind === 'image') {
+        imagePaths.push(found.localPath);
+      }
+    }
+    const promptWithAttachments =
+      attachmentNotes.length > 0
+        ? `${displayUserContent}\n\n[Tệp đính kèm từ người dùng — bạn có thể đọc/xem trực tiếp tại đường dẫn dưới đây]\n${attachmentNotes.join('\n')}`
+        : userMessage;
 
     // 1. Built-in instant slash commands (/help, /quota, /status, /pc, /mode, /admin, /new, /clear, /skills, /stop, /diff, /apply, /plan)
     const slashResult = await handleSlashCommand(
@@ -1456,7 +1527,7 @@ export class LeadOrchestrator {
       return { userMsg, leadMsg };
     }
 
-    const effectiveUserMessage = slashResult.rewrittenPrompt ?? userMessage;
+    const effectiveUserMessage = slashResult.rewrittenPrompt ?? promptWithAttachments;
 
     // Detect explicit dispatch command (/dispatch <prompt>) or advisory discussion
     const dispatchMatch = effectiveUserMessage.match(/^\/(?:dispatch|run|giao)\s+([\s\S]+)$/i);
@@ -1529,6 +1600,7 @@ export class LeadOrchestrator {
             runner: this.runner,
             adminMode: Boolean(settings.agentAdminMode),
             alwaysOnSkills: settings.alwaysOnSkills ?? DEFAULT_ALWAYS_ON_SKILLS,
+            imagePaths,
             runId: leadTask.id,
             onSpawn: (info) => {
               leadTask.process = info;

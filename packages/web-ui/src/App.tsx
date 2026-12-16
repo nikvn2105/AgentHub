@@ -7,7 +7,7 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import { ChatMessage, HubSettings, WsEvent } from '@agenthub/shared';
+import { ChatAttachment, ChatMessage, HubSettings, WsEvent } from '@agenthub/shared';
 import {
   BootstrapState,
   apiRequest,
@@ -244,10 +244,13 @@ export const App: React.FC = () => {
     await loadState();
   };
 
-  const handleSendChat = async (content: string) => {
+  const handleSendChat = async (content: string, attachments?: ChatAttachment[]) => {
     await apiRequest('/api/chat', {
       method: 'POST',
-      body: JSON.stringify({ content }),
+      body: JSON.stringify({
+        content,
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      }),
     });
   };
 

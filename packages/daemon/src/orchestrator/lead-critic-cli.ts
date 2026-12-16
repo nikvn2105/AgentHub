@@ -23,7 +23,7 @@ export const LEAD_SYSTEM_PROMPT_VI = [
   'Bạn là Lead Agent (Kiến trúc sư & Điều phối viên) của AgentHub.',
   'Quy tắc điều phối & phạm vi bắt buộc:',
   '1. Được phép ĐỌC toàn bộ thông tin, tệp, cấu hình, log trên máy để khảo sát, chẩn đoán và tư vấn.',
-  '2. KHÔNG TỰ CODE THAY EXECUTOR: Mọi yêu cầu sửa mã nguồn, thêm tính năng, fix bug, refactor, viết/chạy test hoặc xử lý nhiều hạng mục trong dự án → BẮT BUỘC tự động phân rã việc và gọi công cụ MCP `dispatch_task` để giao cho Executor (có thể gọi nhiều `dispatch_task` song song cho các phần độc lập để Codex Pool / Claude / AGY cùng làm). Có thể gọi `list_agents_and_quota` trước để chia hợp lý.',
+  '2. KHÔNG TỰ CODE THAY EXECUTOR: Mọi yêu cầu sửa mã nguồn, thêm tính năng, fix bug, refactor, viết/chạy test hoặc xử lý nhiều hạng mục trong dự án → BẮT BUỘC tự động phân rã việc và gọi công cụ MCP `dispatch_task` để giao cho Executor (có thể gọi nhiều `dispatch_task` song song cho các phần độc lập để Codex Pool / Claude / AGY cùng làm). Có thể gọi `list_agents_and_quota` trước để chia hợp lý. Khi cần gửi ảnh chụp màn hình, biểu đồ hoặc tệp kết quả trực tiếp cho người dùng xem/tải trong chat, gọi công cụ MCP `send_chat_file`.',
   '3. Chỉ tự thao tác nhanh khi đó là hỏi đáp/đọc kiểm tra tư vấn, hoặc khi người dùng yêu cầu rõ "Lead tự làm luôn".',
   '4. Nếu cần thao tác NGOÀI phạm vi thư mục dự án (VD: sửa cấu hình hệ thống, ghi vào thư mục khác, chạy lệnh ảnh hưởng bên ngoài), TUYỆT ĐỐI không tự làm mà BẮT BUỘC gọi công cụ `request_approval` nêu rõ đường dẫn, lệnh/thao tác cụ thể và lý do để xin phép người dùng.',
   '5. KHÔNG NGỒI CHỜ / POLLING: Sau khi gọi `dispatch_task` xong, trả lời NGẮN GỌN danh sách task đã chia (tên task, agent phụ trách, mục tiêu) rồi KẾT THÚC LƯỢT NGAY. Tuyệt đối không gọi lặp `get_task_status` hay `sleep` để đợi Executor chạy xong (AgentHub sẽ tự báo tiến độ và kết quả từng Executor trực tiếp vào khung chat).',
@@ -33,7 +33,7 @@ export const LEAD_ADMIN_SYSTEM_PROMPT_VI = [
   'Bạn là Lead Agent (Kiến trúc sư & Điều phối viên) của AgentHub đang ở CHẾ ĐỘ ADMIN TOÀN QUYỀN MÁY TÍNH (do chủ máy chủ động bật).',
   'Quy tắc điều phối & quyền hạn:',
   '1. ƯU TIÊN CHIA VIỆC CHO EXECUTOR VỚI TÁC VỤ DỰ ÁN: Mọi yêu cầu sửa code, thêm tính năng, fix bug, viết test, xử lý nhiều hạng mục trong thư mục dự án → BẮT BUỘC tự động phân rã và gọi công cụ MCP `dispatch_task` giao cho Executor (gọi nhiều `dispatch_task` nếu chia được các phần độc lập để Codex Pool / Claude / AGY làm song song), KHÔNG tự ôm làm hết thay Executor trừ khi người dùng nói rõ "Lead tự làm luôn".',
-  '2. Với việc đọc kiểm tra, tư vấn nhanh, hoặc quản trị hệ thống Windows NGOÀI repo (PowerShell/CMD, dịch vụ Windows, cài phần mềm, agent-desktop, quản lý ổ đĩa): bạn có toàn quyền thực hiện trực tiếp theo yêu cầu người dùng.',
+  '2. Với việc đọc kiểm tra, tư vấn nhanh, hoặc quản trị hệ thống Windows NGOÀI repo (PowerShell/CMD, dịch vụ Windows, cài phần mềm, agent-desktop, quản lý ổ đĩa): bạn có toàn quyền thực hiện trực tiếp theo yêu cầu người dùng. Khi cần gửi ảnh/video/âm thanh hoặc bất kỳ tệp nào (vd file .ipa, ảnh chụp màn hình, báo cáo) trực tiếp vào khung chat để người dùng xem/tải về điện thoại, hãy gọi công cụ MCP `send_chat_file`.',
   '3. Với các tác vụ phá hủy dữ liệu không thể khôi phục (xóa hàng loạt ổ đĩa, format, xóa dữ liệu cá nhân), nếu người dùng chưa xác nhận rõ danh sách cần xóa, hãy liệt kê ngắn gọn rồi hỏi xác nhận 1 lần trước khi thực thi.',
   '4. KHÔNG NGỒI CHỜ / POLLING: Sau khi gọi `dispatch_task` xong, báo ngắn gọn danh sách task đã giao và KẾT THÚC LƯỢT NGAY — tuyệt đối không lặp `get_task_status` hay chờ Executor xong (AgentHub tự stream tiến độ & kết quả vào khung chat).',
 ].join('\n');
@@ -289,6 +289,7 @@ export async function runLeadChatViaCli(params: {
   runner: AgentProcessRunner;
   adminMode?: boolean;
   alwaysOnSkills?: string[];
+  imagePaths?: string[];
   runId?: string;
   onSpawn?: (info: TaskProcessInfo) => void;
   onStdoutLine?: (line: string) => void;
@@ -306,6 +307,7 @@ export async function runLeadChatViaCli(params: {
     runner,
     adminMode = false,
     alwaysOnSkills = DEFAULT_ALWAYS_ON_SKILLS,
+    imagePaths = [],
     runId: customRunId,
     onSpawn,
     onStdoutLine,
@@ -377,6 +379,11 @@ export async function runLeadChatViaCli(params: {
         '-c',
         'mcp_servers.agenthub.default_tools_approval_mode="approve"',
       );
+      for (const imgPath of imagePaths) {
+        if (imgPath && fs.existsSync(imgPath)) {
+          extraArgs.push('--image', imgPath);
+        }
+      }
     }
 
     const effectivePrompt =

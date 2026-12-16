@@ -21,19 +21,24 @@ import {
   Terminal,
   FilePenLine,
   Brain,
+  Paperclip,
+  Image as ImageIcon,
+  FileText,
 } from 'lucide-react';
 import {
   AgentProfile,
   ApprovalRequest,
   AutonomyMode,
+  ChatAttachment,
   ChatMessage,
   DiffFileSummary,
   HubSettings,
   QuotaSnapshot,
   TaskRecord,
 } from '@agenthub/shared';
-import { apiRequest } from '../api/client';
+import { apiRequest, uploadMediaFile } from '../api/client';
 import { AgentAvatar } from './AgentAvatar';
+import { ChatMediaList, formatBytes } from './ChatMedia';
 import { MarkdownMessage } from './MarkdownMessage';
 import {
   deriveTaskTelemetry,
@@ -243,7 +248,7 @@ interface CenterChatProps {
   hasOlderChat?: boolean;
   loadingOlderChat?: boolean;
   onLoadOlderChat?: () => Promise<void>;
-  onSendChat: (content: string) => Promise<void>;
+  onSendChat: (content: string, attachments?: ChatAttachment[]) => Promise<void>;
   onCreateProject: (name: string) => Promise<void>;
   onSelectProject: (repoId: string) => Promise<void>;
   onUpdateSettings: (patch: Partial<HubSettings>) => Promise<void>;
@@ -329,7 +334,14 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   const [controlsExpanded, setControlsExpanded] = useState(false);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [slashPaletteOpen, setSlashPaletteOpen] = useState(false);
+  const [pendingAttachments, setPendingAttachments] = useState<
+    Array<{ attachment: ChatAttachment; previewUrl?: string }>
+  >([]);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [dragActive, setDragActive] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const hasActiveTasks = sending || tasks.some((t) => isTaskActiveStatus(t.status));
   const nowMs = useLiveClock(hasActiveTasks);
@@ -532,15 +544,53 @@ export const CenterChat: React.FC<CenterChatProps> = ({
     );
   })();
 
+  const handleFilesSelected = async (files: FileList | File[]) => {
+    const list = Array.from(files);
+    if (list.length === 0) return;
+    setUploadingFiles(true);
+    setUploadError(null);
+    try {
+      const uploaded: Array<{ attachment: ChatAttachment; previewUrl?: string }> = [];
+      for (const file of list.slice(0, 6)) {
+        const attachment = await uploadMediaFile(file);
+        const previewUrl = attachment.kind === 'image' ? URL.createObjectURL(file) : undefined;
+        uploaded.push({ attachment, previewUrl });
+      }
+      setPendingAttachments((prev) => [...prev, ...uploaded]);
+    } catch (err: unknown) {
+      setUploadError(err instanceof Error ? err.message : 'Tải tệp lên thất bại.');
+    } finally {
+      setUploadingFiles(false);
+    }
+  };
+
+  const removePendingAttachment = (id: string) => {
+    setPendingAttachments((prev) => {
+      const found = prev.find((item) => item.attachment.id === id);
+      if (found?.previewUrl) URL.revokeObjectURL(found.previewUrl);
+      return prev.filter((item) => item.attachment.id !== id);
+    });
+  };
+
   const sendTextNow = async (text: string) => {
-    if (!text || sending) return;
+    const currentAttachments = pendingAttachments;
+    if ((!text && currentAttachments.length === 0) || sending || uploadingFiles) return;
     setInput('');
+    setPendingAttachments([]);
     setSlashPaletteOpen(false);
+    setUploadError(null);
     setSending(true);
     try {
-      await onSendChat(text);
+      await onSendChat(
+        text,
+        currentAttachments.map((item) => item.attachment),
+      );
+      for (const item of currentAttachments) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      }
     } catch {
       setInput((cur) => (cur ? cur : text));
+      setPendingAttachments(currentAttachments);
     } finally {
       setSending(false);
     }
@@ -552,7 +602,25 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   };
 
   return (
-    <main className="flex flex-col h-full bg-hub-bg overflow-hidden">
+    <main
+      className={`flex flex-col h-full bg-hub-bg overflow-hidden relative ${
+        dragActive ? 'ring-2 ring-inset ring-blue-500/70' : ''
+      }`}
+      onDragOver={(e) => {
+        e.preventDefault();
+        if (!dragActive) setDragActive(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragActive(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragActive(false);
+        if (e.dataTransfer?.files?.length) {
+          void handleFilesSelected(e.dataTransfer.files);
+        }
+      }}
+    >
       {/* Top Role & Autonomy Controls */}
       <div className="border-b border-hub-border bg-hub-panel/90 px-4 py-2.5 space-y-2.5 shrink-0">
         {/* Project Session Switcher + New Project Session */}
@@ -949,12 +1017,16 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                 )}
 
                 {isUser ? (
-                  <div className="whitespace-pre-wrap text-xs sm:text-sm leading-relaxed">
-                    {msg.content}
-                  </div>
+                  msg.content ? (
+                    <div className="whitespace-pre-wrap text-xs sm:text-sm leading-relaxed">
+                      {msg.content}
+                    </div>
+                  ) : null
                 ) : (
                   <MarkdownMessage content={msg.content} isStreaming={Boolean(tel?.isActive)} />
                 )}
+
+                <ChatMediaList attachments={msg.attachments} isUser={isUser} />
 
                 <div className="flex items-center justify-end">
                   <button
@@ -1109,7 +1181,61 @@ export const CenterChat: React.FC<CenterChatProps> = ({
           </div>
         )}
 
+        {/* Pending uploaded attachments preview strip */}
+        {(pendingAttachments.length > 0 || uploadingFiles || uploadError) && (
+          <div className="px-3 pt-2 pb-1 border-b border-hub-border/70 bg-hub-bg/60 space-y-1.5">
+            {uploadError && <div className="text-[11px] text-rose-300">{uploadError}</div>}
+            <div className="flex flex-wrap items-center gap-2">
+              {pendingAttachments.map(({ attachment, previewUrl }) => (
+                <div
+                  key={attachment.id}
+                  className="inline-flex items-center gap-1.5 pl-1.5 pr-2 py-1 rounded-xl bg-hub-card border border-hub-border text-[11px] text-slate-200 max-w-[220px]"
+                >
+                  {previewUrl ? (
+                    <img
+                      src={previewUrl}
+                      alt={attachment.name}
+                      className="w-7 h-7 rounded-lg object-cover shrink-0"
+                    />
+                  ) : attachment.kind === 'image' ? (
+                    <ImageIcon className="w-4 h-4 text-sky-300 shrink-0" />
+                  ) : (
+                    <FileText className="w-4 h-4 text-sky-300 shrink-0" />
+                  )}
+                  <div className="min-w-0">
+                    <div className="truncate font-medium text-[11px]">{attachment.name}</div>
+                    <div className="text-[9px] text-slate-400">{formatBytes(attachment.size)}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => removePendingAttachment(attachment.id)}
+                    className="p-0.5 rounded hover:bg-rose-500/25 text-slate-400 hover:text-rose-200 shrink-0"
+                    title="Gỡ tệp"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+              {uploadingFiles && (
+                <span className="text-[11px] text-blue-300 animate-pulse">Đang tải tệp lên...</span>
+              )}
+            </div>
+          </div>
+        )}
+
         <form onSubmit={handleSubmit} className="p-3 flex items-center gap-2">
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files?.length) {
+                void handleFilesSelected(e.target.files);
+              }
+              e.target.value = '';
+            }}
+          />
           <button
             type="button"
             onClick={() => setSlashPaletteOpen((v) => !v)}
@@ -1122,6 +1248,15 @@ export const CenterChat: React.FC<CenterChatProps> = ({
           >
             /
           </button>
+          <button
+            type="button"
+            disabled={uploadingFiles}
+            onClick={() => fileInputRef.current?.click()}
+            className="w-9 h-10 rounded-xl border bg-hub-bg border-hub-border text-slate-300 hover:text-blue-300 hover:border-blue-500/50 disabled:opacity-40 shrink-0 flex items-center justify-center transition"
+            title="Đính kèm ảnh, video, âm thanh hoặc tệp (tối đa 50 MB)"
+          >
+            <Paperclip className="w-4 h-4" />
+          </button>
           <input
             ref={inputRef}
             value={input}
@@ -1129,16 +1264,23 @@ export const CenterChat: React.FC<CenterChatProps> = ({
               setInput(e.target.value);
               if (e.target.value.startsWith('/')) setSlashPaletteOpen(true);
             }}
+            onPaste={(e) => {
+              const items = e.clipboardData?.files;
+              if (items && items.length > 0) {
+                e.preventDefault();
+                void handleFilesSelected(items);
+              }
+            }}
             placeholder={
               sending
                 ? 'Lead Agent đang xử lý...'
-                : 'Nhắn với Lead Agent hoặc gõ / để xem lệnh...'
+                : 'Nhắn với Lead Agent, dán ảnh hoặc gõ /...'
             }
-            className="flex-1 rounded-xl bg-hub-bg border border-hub-border px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
+            className="flex-1 min-w-0 rounded-xl bg-hub-bg border border-hub-border px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
           />
           <button
             type="submit"
-            disabled={sending || !input.trim()}
+            disabled={sending || uploadingFiles || (!input.trim() && pendingAttachments.length === 0)}
             className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-sm font-medium flex items-center gap-1.5 shrink-0"
           >
             <Send className="w-4 h-4" />

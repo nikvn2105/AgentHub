@@ -195,6 +195,33 @@ export class LocalMcpServer {
       },
     );
 
+    server.registerTool(
+      'send_chat_file',
+      {
+        description:
+          'Gửi trực tiếp một tệp ảnh, video, âm thanh hoặc tài liệu từ máy tính vào khung Chat AgentHub để người dùng xem/tải ngay trên Desktop hoặc iPhone.',
+        inputSchema: {
+          filePath: z.string().min(1),
+          caption: z.string().optional(),
+          fileName: z.string().optional(),
+          taskId: z.string().optional(),
+        },
+      },
+      async ({ filePath, caption, fileName, taskId }) => {
+        const res = this.orchestrator.publishAgentFileToChat({
+          filePath,
+          caption,
+          fileName,
+          taskId: taskId ?? null,
+        });
+        return textResult({
+          ok: true,
+          messageId: res.message.id,
+          attachment: res.attachment,
+        });
+      },
+    );
+
     return server;
   }
 

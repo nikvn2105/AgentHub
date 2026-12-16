@@ -239,11 +239,23 @@ export interface ApprovalRequest {
   resolvedDeviceId?: string | null;
 }
 
+export type ChatAttachmentKind = 'image' | 'audio' | 'video' | 'file';
+
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  kind: ChatAttachmentKind;
+  url: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'lead' | 'system';
   agentId: string | null;
   content: string;
+  attachments?: ChatAttachment[];
   taskId?: string | null;
   approvalId?: string | null;
   createdAt: string;

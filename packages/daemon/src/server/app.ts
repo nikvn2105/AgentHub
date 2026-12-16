@@ -10,6 +10,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import {
   AgentProfile,
   ApplyResultMode,
+  ChatAttachment,
   HubSettings,
   TaskUrgency,
   WorktreeBaseStrategy,
@@ -32,6 +33,7 @@ import { WebPushService } from '../observability/push-service.js';
 import { CriticEvaluator, LeadOrchestrator } from '../orchestrator/lead-orchestrator.js';
 import { LocalMcpServer } from '../orchestrator/mcp-server.js';
 import { RemoteAuthManager } from '../security/remote-auth.js';
+import { MAX_MEDIA_BYTES, MediaStore } from './media.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -174,6 +176,11 @@ export async function createAgentHubServer(
     quota.startWatcher();
   }
 
+  const mediaDir = options.dbPath
+    ? path.join(path.dirname(options.dbPath), 'media')
+    : path.join(os.tmpdir(), `agenthub-media-${crypto.randomBytes(4).toString('hex')}`);
+  const mediaStore = new MediaStore(mediaDir);
+
   let httpServerRef: http.Server | null = null;
   const orchestrator = new LeadOrchestrator(
     db,
@@ -192,6 +199,7 @@ export async function createAgentHubServer(
           : db.getSettings().remotePort;
       return `http://127.0.0.1:${activePort}/mcp`;
     },
+    mediaStore,
   );
   const mcp = new LocalMcpServer(orchestrator);
 
@@ -1018,21 +1026,112 @@ export async function createAgentHubServer(
     res.json({ entries: db.listAuditLogs(limit) });
   });
 
+  app.post(
+    '/api/media/upload',
+    express.raw({ type: 'application/octet-stream', limit: MAX_MEDIA_BYTES }),
+    (req: AuthenticatedRequest, res) => {
+      try {
+        let buffer: Buffer;
+        let fileName: string;
+        let mimeType: string | undefined;
+
+        if (Buffer.isBuffer(req.body)) {
+          buffer = req.body;
+          const rawHeaderName =
+            typeof req.headers['x-file-name'] === 'string' ? req.headers['x-file-name'] : 'upload.bin';
+          try {
+            fileName = decodeURIComponent(rawHeaderName);
+          } catch {
+            fileName = rawHeaderName;
+          }
+          mimeType =
+            typeof req.headers['x-file-mime'] === 'string' ? req.headers['x-file-mime'] : undefined;
+        } else if (req.body && typeof req.body === 'object' && typeof req.body.dataBase64 === 'string') {
+          buffer = Buffer.from(req.body.dataBase64, 'base64');
+          fileName = typeof req.body.name === 'string' ? req.body.name : 'upload.bin';
+          mimeType = typeof req.body.mimeType === 'string' ? req.body.mimeType : undefined;
+        } else {
+          res.status(400).json({ error: 'Thiếu dữ liệu tệp tải lên.' });
+          return;
+        }
+
+        const saved = mediaStore.saveBuffer(fileName, mimeType, buffer);
+        res.status(201).json({ attachment: saved.attachment });
+      } catch (err: unknown) {
+        res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
+
+  app.get('/api/media/:id', (req, res) => {
+    const found = mediaStore.getMedia(req.params.id);
+    if (!found) {
+      res.status(404).json({ error: 'Không tìm thấy tệp đính kèm.' });
+      return;
+    }
+    const safeDispName = encodeURIComponent(found.attachment.name);
+    const disposition = found.inlineSafe
+      ? `inline; filename*=UTF-8''${safeDispName}`
+      : `attachment; filename*=UTF-8''${safeDispName}`;
+    res.setHeader('Content-Type', found.attachment.mimeType);
+    res.setHeader('Content-Length', String(found.attachment.size));
+    res.setHeader('Content-Disposition', disposition);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    const stream = fs.createReadStream(found.localPath);
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(500).end();
+    });
+    stream.pipe(res);
+  });
+
+  app.post('/api/chat/agent-file', (req: AuthenticatedRequest, res) => {
+    const filePath = typeof req.body?.filePath === 'string' ? req.body.filePath.trim() : '';
+    if (!filePath) {
+      res.status(400).json({ error: 'Thiếu đường dẫn filePath.' });
+      return;
+    }
+    try {
+      const result = orchestrator.publishAgentFileToChat({
+        filePath,
+        caption: typeof req.body?.caption === 'string' ? req.body.caption : undefined,
+        agentId: typeof req.body?.agentId === 'string' ? req.body.agentId : undefined,
+        taskId: typeof req.body?.taskId === 'string' ? req.body.taskId : null,
+        fileName: typeof req.body?.fileName === 'string' ? req.body.fileName : undefined,
+      });
+      res.status(201).json(result);
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
     const content = String(req.body?.content ?? '').trim();
-    if (!content) {
-      res.status(400).json({ error: 'Nội dung tin nhắn không được để trống.' });
+    const rawAttachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+    const verifiedAttachments: ChatAttachment[] = [];
+    for (const item of rawAttachments) {
+      const id = item && typeof item === 'object' ? String((item as Record<string, unknown>).id ?? '') : '';
+      if (!id) continue;
+      const found = mediaStore.getMedia(id);
+      if (found) verifiedAttachments.push(found.attachment);
+    }
+    if (!content && verifiedAttachments.length === 0) {
+      res.status(400).json({ error: 'Nội dung tin nhắn hoặc tệp đính kèm không được để trống.' });
       return;
     }
     const shellToken =
       typeof req.headers['x-shell-token'] === 'string' ? req.headers['x-shell-token'] : undefined;
-    const result = await orchestrator.handleLeadChat(content, {
-      actor: req.auth?.actor ?? 'local-admin',
-      scope: req.auth?.scope ?? 'admin',
-      deviceId: req.auth?.deviceId ?? null,
-      hasShellPin: auth.hasShellPin(),
-      hasShellUnlock: auth.verifyShellAccess(shellToken),
-    });
+    const result = await orchestrator.handleLeadChat(
+      content,
+      {
+        actor: req.auth?.actor ?? 'local-admin',
+        scope: req.auth?.scope ?? 'admin',
+        deviceId: req.auth?.deviceId ?? null,
+        hasShellPin: auth.hasShellPin(),
+        hasShellUnlock: auth.verifyShellAccess(shellToken),
+      },
+      verifiedAttachments,
+    );
     res.json(result);
   });
 

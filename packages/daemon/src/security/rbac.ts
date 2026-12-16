@@ -221,9 +221,27 @@ export const ROUTE_POLICIES: ReadonlyArray<RoutePolicy> = [
     description: 'Approve or reject pending approval request',
   },
 
-  // Chat
+  // Chat & Multimedia Attachments
   { method: 'GET', pattern: '/api/chat', allowedScopes: ['admin', 'remote'], description: 'Read chat history' },
   { method: 'POST', pattern: '/api/chat', allowedScopes: ['admin', 'remote'], description: 'Send chat message to Lead' },
+  {
+    method: 'POST',
+    pattern: '/api/chat/agent-file',
+    allowedScopes: ['admin', 'agent'],
+    description: 'Publish a local image or file directly into the chat stream from an agent',
+  },
+  {
+    method: 'POST',
+    pattern: '/api/media/upload',
+    allowedScopes: ['admin', 'remote'],
+    description: 'Upload multimedia/file attachment for chat',
+  },
+  {
+    method: 'GET',
+    pattern: '/api/media/:id',
+    allowedScopes: ['admin', 'remote', 'agent'],
+    description: 'Download/view uploaded or agent-shared media attachment',
+  },
 
   // Remote pairing, devices & Shell PIN (management is Admin-only; unlock is Admin + Remote)
   {

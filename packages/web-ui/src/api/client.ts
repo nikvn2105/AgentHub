@@ -1,6 +1,7 @@
 import {
   AgentProfile,
   ApprovalRequest,
+  ChatAttachment,
   ChatMessage,
   HubSettings,
   PairedDevice,
@@ -225,6 +226,50 @@ export async function apiRequest<T>(
     throw err;
   }
   return data;
+}
+
+export async function uploadMediaFile(file: File, allowRefresh = true): Promise<ChatAttachment> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/octet-stream',
+    'x-file-name': encodeURIComponent(file.name || 'file.bin'),
+    'x-file-mime': file.type || 'application/octet-stream',
+  };
+  const token = await getActiveAuthToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const url = await resolveApiUrl('/api/media/upload');
+  const res = await fetch(url, { method: 'POST', headers, body: file });
+  const data = (await res.json().catch(() => ({}))) as {
+    attachment?: ChatAttachment;
+    error?: string;
+  };
+  if (res.status === 401 && allowRefresh && !isTauriEnvironment() && getRefreshToken()) {
+    const nextToken = await tryRefreshRemoteToken();
+    if (nextToken) return uploadMediaFile(file, false);
+  }
+  if (!res.ok || !data.attachment) {
+    throw new Error(data.error || `Tải tệp thất bại (HTTP ${res.status})`);
+  }
+  return data.attachment;
+}
+
+export async function fetchAuthorizedMediaBlob(
+  mediaUrl: string,
+  allowRefresh = true,
+): Promise<Blob> {
+  const headers: Record<string, string> = {};
+  const token = await getActiveAuthToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const url = await resolveApiUrl(mediaUrl);
+  const res = await fetch(url, { headers });
+  if (res.status === 401 && allowRefresh && !isTauriEnvironment() && getRefreshToken()) {
+    const nextToken = await tryRefreshRemoteToken();
+    if (nextToken) return fetchAuthorizedMediaBlob(mediaUrl, false);
+  }
+  if (!res.ok) {
+    throw new Error(`Không thể tải tệp (HTTP ${res.status})`);
+  }
+  return res.blob();
 }
 
 export function connectWebSocket(
