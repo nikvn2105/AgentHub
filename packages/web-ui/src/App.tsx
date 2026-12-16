@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Cpu,
   Settings,
@@ -6,19 +6,18 @@ import {
   OctagonAlert,
   Wifi,
   WifiOff,
-  Check,
-  X,
 } from 'lucide-react';
-import { HubSettings, WsEvent } from '@agenthub/shared';
+import { ChatMessage, HubSettings, WsEvent } from '@agenthub/shared';
 import {
   BootstrapState,
   apiRequest,
   connectWebSocket,
   setRefreshToken,
   setRemoteToken,
+  setShellToken,
 } from './api/client';
 import { LeftSidebar } from './components/LeftSidebar';
-import { CenterChat } from './components/CenterChat';
+import { ApprovalCard, CenterChat } from './components/CenterChat';
 import { RightInspector } from './components/RightInspector';
 import { SettingsView } from './components/SettingsView';
 import { RemotePairingView } from './components/RemotePairingView';
@@ -34,6 +33,12 @@ export const App: React.FC = () => {
   const [wsConnected, setWsConnected] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [manualPairCode, setManualPairCode] = useState('');
+  const [hasOlderChat, setHasOlderChat] = useState(true);
+  const [loadingOlderChat, setLoadingOlderChat] = useState(false);
+  const [killSwitchArmed, setKillSwitchArmed] = useState(false);
+  const [killHoldProgress, setKillHoldProgress] = useState(0);
+  const killHoldTimerRef = useRef<number | null>(null);
+  const killArmTimerRef = useRef<number | null>(null);
 
   const loadState = useCallback(async () => {
     try {
@@ -141,9 +146,10 @@ export const App: React.FC = () => {
         });
       },
       (connected) => setWsConnected(connected),
+      () => void loadState(),
     );
     return disconnect;
-  }, []);
+  }, [loadState]);
 
   const handleManualPair = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -181,12 +187,56 @@ export const App: React.FC = () => {
     });
   };
 
+  const handleLoadOlderChat = async () => {
+    if (!state || state.chat.length === 0 || loadingOlderChat) return;
+    setLoadingOlderChat(true);
+    try {
+      const oldestId = state.chat[0].id;
+      const res = await apiRequest<{ messages: ChatMessage[] }>(
+        `/api/chat?before=${encodeURIComponent(oldestId)}&limit=100`,
+      );
+      if (res.messages.length === 0) {
+        setHasOlderChat(false);
+      } else {
+        setState((prev) => {
+          if (!prev) return prev;
+          const existingIds = new Set(prev.chat.map((m) => m.id));
+          const older = res.messages.filter((m) => !existingIds.has(m.id));
+          return { ...prev, chat: [...older, ...prev.chat] };
+        });
+        if (res.messages.length < 100) setHasOlderChat(false);
+      }
+    } finally {
+      setLoadingOlderChat(false);
+    }
+  };
+
   const handleResolveApproval = async (id: string, decision: 'approved' | 'rejected') => {
-    await apiRequest(`/api/approvals/${id}/resolve`, {
-      method: 'POST',
-      body: JSON.stringify({ decision }),
-    });
-    await loadState();
+    try {
+      await apiRequest(`/api/approvals/${id}/resolve`, {
+        method: 'POST',
+        body: JSON.stringify({ decision }),
+      });
+      await loadState();
+    } catch (err: unknown) {
+      const e2 = err as Error & { requiresShellPin?: boolean };
+      if (e2.requiresShellPin) {
+        const pin = window.prompt('Nhập Shell PIN để xác nhận duyệt từ xa:');
+        if (!pin) return;
+        const unlocked = await apiRequest<{ shellToken: string }>('/api/remote/shell-unlock', {
+          method: 'POST',
+          body: JSON.stringify({ pin }),
+        });
+        setShellToken(unlocked.shellToken);
+        await apiRequest(`/api/approvals/${id}/resolve`, {
+          method: 'POST',
+          body: JSON.stringify({ decision }),
+        });
+        await loadState();
+        return;
+      }
+      throw err;
+    }
   };
 
   const handleKillTask = async (taskId: string) => {
@@ -194,7 +244,42 @@ export const App: React.FC = () => {
   };
 
   const handleKillSwitch = async () => {
+    setKillSwitchArmed(false);
+    setKillHoldProgress(0);
     await apiRequest('/api/kill-switch', { method: 'POST' });
+  };
+
+  const handleKillSwitchClick = () => {
+    if (killSwitchArmed) {
+      if (killArmTimerRef.current !== null) window.clearTimeout(killArmTimerRef.current);
+      void handleKillSwitch();
+      return;
+    }
+    setKillSwitchArmed(true);
+    if (killArmTimerRef.current !== null) window.clearTimeout(killArmTimerRef.current);
+    killArmTimerRef.current = window.setTimeout(() => setKillSwitchArmed(false), 5000);
+  };
+
+  const handleKillHoldStart = () => {
+    const start = Date.now();
+    if (killHoldTimerRef.current !== null) window.clearInterval(killHoldTimerRef.current);
+    killHoldTimerRef.current = window.setInterval(() => {
+      const pct = Math.min(100, Math.round(((Date.now() - start) / 1000) * 100));
+      setKillHoldProgress(pct);
+      if (pct >= 100) {
+        if (killHoldTimerRef.current !== null) window.clearInterval(killHoldTimerRef.current);
+        killHoldTimerRef.current = null;
+        void handleKillSwitch();
+      }
+    }, 50);
+  };
+
+  const handleKillHoldCancel = () => {
+    if (killHoldTimerRef.current !== null) {
+      window.clearInterval(killHoldTimerRef.current);
+      killHoldTimerRef.current = null;
+    }
+    setKillHoldProgress(0);
   };
 
   const handleRefreshDiff = async (taskId: string) => {
@@ -307,12 +392,26 @@ export const App: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={() => void handleKillSwitch()}
-            className="ml-1 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold flex items-center gap-1"
-            title="Kill Switch: Ngắt khẩn cấp toàn bộ tiến trình đang chạy"
+            onClick={handleKillSwitchClick}
+            onPointerDown={handleKillHoldStart}
+            onPointerUp={handleKillHoldCancel}
+            onPointerLeave={handleKillHoldCancel}
+            onPointerCancel={handleKillHoldCancel}
+            className={`ml-1 px-2.5 py-1 rounded-lg text-white text-xs font-semibold flex items-center gap-1 select-none transition ${
+              killSwitchArmed
+                ? 'bg-rose-500 ring-2 ring-amber-300 animate-pulse'
+                : 'bg-rose-600 hover:bg-rose-500'
+            }`}
+            title="Kill Switch: Giữ 1 giây hoặc bấm 2 lần để ngắt khẩn cấp toàn bộ tiến trình"
           >
             <OctagonAlert className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Kill Switch</span>
+            <span>
+              {killHoldProgress > 0
+                ? `Giữ (${killHoldProgress}%)`
+                : killSwitchArmed
+                  ? 'Bấm lại để DỪNG TẤT CẢ'
+                  : 'Kill Switch'}
+            </span>
           </button>
         </div>
       </header>
@@ -358,6 +457,9 @@ export const App: React.FC = () => {
                 messages={state.chat}
                 approvals={state.approvals}
                 tasks={state.tasks}
+                hasOlderChat={hasOlderChat}
+                loadingOlderChat={loadingOlderChat}
+                onLoadOlderChat={handleLoadOlderChat}
                 onSendChat={handleSendChat}
                 onUpdateSettings={handleUpdateSettings}
                 onResolveApproval={handleResolveApproval}
@@ -380,6 +482,9 @@ export const App: React.FC = () => {
                   messages={state.chat}
                   approvals={state.approvals}
                   tasks={state.tasks}
+                  hasOlderChat={hasOlderChat}
+                  loadingOlderChat={loadingOlderChat}
+                  onLoadOlderChat={handleLoadOlderChat}
                   onSendChat={handleSendChat}
                   onUpdateSettings={handleUpdateSettings}
                   onResolveApproval={handleResolveApproval}
@@ -424,29 +529,7 @@ export const App: React.FC = () => {
                     <p className="text-xs text-slate-500">Không có yêu cầu nào đang chờ duyệt.</p>
                   ) : (
                     pendingApprovals.map((apr) => (
-                      <div
-                        key={apr.id}
-                        className="rounded-xl bg-hub-card border border-amber-500/40 p-3.5 space-y-2.5"
-                      >
-                        <div className="text-xs font-semibold text-amber-300">{apr.title}</div>
-                        <div className="text-xs text-slate-300">{apr.summary}</div>
-                        <div className="flex gap-2">
-                          <button
-                            type="button"
-                            onClick={() => void handleResolveApproval(apr.id, 'approved')}
-                            className="flex-1 py-2 rounded-lg bg-emerald-600 text-white text-xs font-semibold flex items-center justify-center gap-1"
-                          >
-                            <Check className="w-3.5 h-3.5" /> Duyệt
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleResolveApproval(apr.id, 'rejected')}
-                            className="flex-1 py-2 rounded-lg bg-rose-600/20 border border-rose-500/40 text-rose-300 text-xs font-semibold flex items-center justify-center gap-1"
-                          >
-                            <X className="w-3.5 h-3.5" /> Từ chối
-                          </button>
-                        </div>
-                      </div>
+                      <ApprovalCard key={apr.id} approval={apr} onResolve={handleResolveApproval} />
                     ))
                   )}
                 </div>

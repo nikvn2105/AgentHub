@@ -8,9 +8,141 @@ import {
   Lock,
   Send,
   RefreshCw,
+  Layers,
+  FileCode2,
+  GitMerge,
 } from 'lucide-react';
-import { PaginatedTaskLogs, TaskLogEntry, TaskRecord } from '@agenthub/shared';
+import {
+  ApplyResultMode,
+  DiffFileSummary,
+  PaginatedTaskLogs,
+  StructuredStreamCard,
+  TaskLogEntry,
+  TaskRecord,
+} from '@agenthub/shared';
 import { apiRequest, setShellToken } from '../api/client';
+
+function parseStreamCardClient(entry: TaskLogEntry): StructuredStreamCard | null {
+  const trimmed = entry.text.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+  try {
+    const obj = JSON.parse(trimmed) as Record<string, unknown>;
+    const type = String(obj.type ?? '');
+    if (type === 'item.completed' || type === 'item.started') {
+      const item = (obj.item ?? {}) as Record<string, unknown>;
+      const itemType = String(item.type ?? '');
+      if (itemType === 'reasoning') {
+        return {
+          kind: 'thinking',
+          title: 'Suy nghĩ',
+          body: String(item.text ?? ''),
+          timestamp: entry.timestamp,
+        };
+      }
+      if (itemType === 'command_execution') {
+        return {
+          kind: 'shell',
+          title: `Lệnh: ${String(item.command ?? '')}`,
+          body: String(item.aggregated_output ?? item.status ?? ''),
+          timestamp: entry.timestamp,
+        };
+      }
+      if (itemType === 'file_change') {
+        return {
+          kind: 'file_edit',
+          title: 'Sửa file',
+          body: JSON.stringify(item.changes ?? item, null, 2),
+          timestamp: entry.timestamp,
+        };
+      }
+      if (itemType === 'agent_message' && typeof item.text === 'string') {
+        return {
+          kind: 'text',
+          title: 'Phản hồi Agent',
+          body: item.text,
+          timestamp: entry.timestamp,
+        };
+      }
+    }
+    if (type === 'turn.completed' && obj.usage) {
+      return {
+        kind: 'usage',
+        title: 'Token Usage',
+        body: JSON.stringify(obj.usage),
+        timestamp: entry.timestamp,
+      };
+    }
+    if (type === 'error' || type === 'turn.failed') {
+      return {
+        kind: 'error',
+        title: 'Lỗi CLI',
+        body: String(obj.message ?? JSON.stringify(obj.error ?? obj)),
+        timestamp: entry.timestamp,
+      };
+    }
+    // Claude stream-json assistant/tool_use/result
+    if (type === 'assistant' && obj.message && typeof obj.message === 'object') {
+      const msg = obj.message as { content?: Array<Record<string, unknown>> };
+      const blocks = Array.isArray(msg.content) ? msg.content : [];
+      const first = blocks[0];
+      if (first?.type === 'thinking') {
+        return {
+          kind: 'thinking',
+          title: 'Claude Thinking',
+          body: String(first.thinking ?? ''),
+          timestamp: entry.timestamp,
+        };
+      }
+      if (first?.type === 'tool_use') {
+        const name = String(first.name ?? 'tool');
+        return {
+          kind: name.toLowerCase().includes('bash') ? 'shell' : 'file_edit',
+          title: `Tool: ${name}`,
+          body: JSON.stringify(first.input ?? {}, null, 2),
+          timestamp: entry.timestamp,
+        };
+      }
+      if (first?.type === 'text') {
+        return {
+          kind: 'text',
+          title: 'Claude',
+          body: String(first.text ?? ''),
+          timestamp: entry.timestamp,
+        };
+      }
+    }
+    if (type === 'result') {
+      return {
+        kind: obj.is_error ? 'error' : 'usage',
+        title: obj.is_error ? 'Claude Error' : 'Claude Result',
+        body: String(obj.result ?? JSON.stringify(obj.usage ?? {})),
+        timestamp: entry.timestamp,
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function detectLangLabel(filePath: string): string {
+  const ext = filePath.split('.').pop()?.toLowerCase() ?? '';
+  const map: Record<string, string> = {
+    ts: 'TypeScript',
+    tsx: 'TSX',
+    js: 'JavaScript',
+    jsx: 'JSX',
+    rs: 'Rust',
+    json: 'JSON',
+    md: 'Markdown',
+    css: 'CSS',
+    html: 'HTML',
+    yml: 'YAML',
+    yaml: 'YAML',
+    toml: 'TOML',
+  };
+  return map[ext] ?? (ext ? ext.toUpperCase() : 'TEXT');
+}
 
 interface RightInspectorProps {
   task: TaskRecord | null;
@@ -28,6 +160,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onAskCritic,
 }) => {
   const [tab, setTab] = useState<InspectorTab>('stream');
+  const [streamMode, setStreamMode] = useState<'cards' | 'raw'>('cards');
+  const [confirmKill, setConfirmKill] = useState(false);
   const [terminalInput, setTerminalInput] = useState('');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [needsPin, setNeedsPin] = useState(false);
@@ -36,6 +170,13 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const [nextAfter, setNextAfter] = useState(0);
   const [hasMoreLogs, setHasMoreLogs] = useState(false);
   const [loadingLogs, setLoadingLogs] = useState(false);
+  const [diffFiles, setDiffFiles] = useState<DiffFileSummary[]>([]);
+  const [diffFilter, setDiffFilter] = useState('');
+  const [selectedDiffFile, setSelectedDiffFile] = useState<string | null>(null);
+  const [selectedFileDiffText, setSelectedFileDiffText] = useState<string>('');
+  const [loadingFileDiff, setLoadingFileDiff] = useState(false);
+  const [applyMode, setApplyMode] = useState<ApplyResultMode>('merge');
+  const [applyFeedback, setApplyFeedback] = useState<string | null>(null);
 
   const taskId = task?.id ?? null;
 
@@ -95,6 +236,71 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     const tail = liveLogs.filter((e) => e.seq === undefined || !seen.has(e.seq));
     return [...pagedLogs, ...tail];
   }, [pagedLogs, task?.logs]);
+
+  const structuredCards = useMemo(
+    () =>
+      mergedLogs
+        .map((entry) => parseStreamCardClient(entry))
+        .filter((c): c is StructuredStreamCard => c !== null),
+    [mergedLogs],
+  );
+
+  const loadDiffFiles = async (id: string) => {
+    try {
+      const res = await apiRequest<{ files: DiffFileSummary[] }>(`/api/tasks/${id}/diff/files`);
+      setDiffFiles(res.files ?? []);
+    } catch {
+      setDiffFiles([]);
+    }
+  };
+
+  useEffect(() => {
+    setConfirmKill(false);
+    setSelectedDiffFile(null);
+    setSelectedFileDiffText('');
+    setApplyFeedback(null);
+    if (taskId && tab === 'diff') {
+      void loadDiffFiles(taskId);
+    }
+  }, [taskId, tab]);
+
+  const handleOpenDiffFile = async (filePath: string) => {
+    if (!taskId) return;
+    setSelectedDiffFile(filePath);
+    setLoadingFileDiff(true);
+    try {
+      const res = await apiRequest<{ diff: string; oversized?: boolean }>(
+        `/api/tasks/${taskId}/diff/file?path=${encodeURIComponent(filePath)}`,
+      );
+      setSelectedFileDiffText(res.diff);
+    } catch (err: unknown) {
+      setSelectedFileDiffText(err instanceof Error ? err.message : 'Không thể tải diff file.');
+    } finally {
+      setLoadingFileDiff(false);
+    }
+  };
+
+  const handleApplyResult = async () => {
+    if (!taskId) return;
+    setApplyFeedback(null);
+    try {
+      const res = await apiRequest<{ ok?: boolean; message?: string; conflicts?: string[]; approval?: { id: string } }>(
+        `/api/tasks/${taskId}/apply`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ mode: applyMode, requireApproval: true }),
+        },
+      );
+      if (res.approval) {
+        setApplyFeedback('Đã tạo thẻ phê duyệt áp dụng kết quả. Vui lòng duyệt trong khung Chat.');
+      } else {
+        const conflictNote = res.conflicts?.length ? ` Conflict: ${res.conflicts.join(', ')}` : '';
+        setApplyFeedback(`${res.message ?? 'Hoàn tất'}${conflictNote}`);
+      }
+    } catch (err: unknown) {
+      setApplyFeedback(err instanceof Error ? err.message : 'Lỗi áp dụng kết quả.');
+    }
+  };
 
   if (!task) {
     return (
@@ -156,11 +362,23 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
         </div>
         <button
           type="button"
-          onClick={() => void onKillTask(task.id)}
-          className="px-2.5 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 text-rose-300 text-xs font-medium flex items-center gap-1 shrink-0"
-          title="Dừng tiến trình ngay lập tức"
+          onClick={() => {
+            if (confirmKill) {
+              setConfirmKill(false);
+              void onKillTask(task.id);
+            } else {
+              setConfirmKill(true);
+              window.setTimeout(() => setConfirmKill(false), 4000);
+            }
+          }}
+          className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1 shrink-0 ${
+            confirmKill
+              ? 'bg-rose-600 border-amber-300 text-white animate-pulse'
+              : 'bg-rose-600/20 hover:bg-rose-600/30 border-rose-500/40 text-rose-300'
+          }`}
+          title="Bấm 2 lần để xác nhận dừng tiến trình"
         >
-          <OctagonX className="w-3.5 h-3.5" /> Dừng
+          <OctagonX className="w-3.5 h-3.5" /> {confirmKill ? 'Xác nhận dừng?' : 'Dừng'}
         </button>
       </div>
 
@@ -192,38 +410,89 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       <div className="flex-1 overflow-y-auto p-3">
         {tab === 'stream' && (
           <div className="flex flex-col h-full space-y-2">
-            <div className="flex-1 rounded-xl bg-black/70 border border-hub-border p-2.5 font-mono text-[11px] overflow-y-auto space-y-1">
-              {mergedLogs.map((entry, idx) => (
-                <div
-                  key={entry.seq ?? idx}
-                  className={
-                    entry.stream === 'stderr'
-                      ? 'text-rose-400'
-                      : entry.stream === 'system'
-                        ? 'text-amber-300'
-                        : entry.stream === 'stdin'
-                          ? 'text-cyan-300'
-                          : 'text-slate-200'
-                  }
-                >
-                  <span className="text-slate-500 mr-1.5">
-                    [{new Date(entry.timestamp).toLocaleTimeString('vi-VN')}]
-                  </span>
-                  {entry.stream === 'stdin' ? '> ' : ''}
-                  {entry.text}
-                </div>
-              ))}
-              {hasMoreLogs && (
+            <div className="flex items-center justify-between text-[11px]">
+              <div className="inline-flex rounded-lg bg-hub-bg border border-hub-border p-0.5">
                 <button
                   type="button"
-                  disabled={loadingLogs}
-                  onClick={() => void handleLoadMoreLogs()}
-                  className="mt-2 px-2.5 py-1 rounded bg-hub-card border border-hub-border text-blue-300 hover:bg-blue-500/20 text-[11px]"
+                  onClick={() => setStreamMode('cards')}
+                  className={`px-2 py-0.5 rounded flex items-center gap-1 ${
+                    streamMode === 'cards' ? 'bg-blue-600 text-white' : 'text-slate-400'
+                  }`}
                 >
-                  {loadingLogs ? 'Đang tải...' : 'Tải thêm log'}
+                  <Layers className="w-3 h-3" /> Thẻ ({structuredCards.length})
                 </button>
-              )}
+                <button
+                  type="button"
+                  onClick={() => setStreamMode('raw')}
+                  className={`px-2 py-0.5 rounded ${
+                    streamMode === 'raw' ? 'bg-blue-600 text-white' : 'text-slate-400'
+                  }`}
+                >
+                  Log thô ({mergedLogs.length})
+                </button>
+              </div>
             </div>
+
+            {streamMode === 'cards' && structuredCards.length > 0 ? (
+              <div className="flex-1 overflow-y-auto space-y-2 pr-0.5">
+                {structuredCards.map((card, idx) => (
+                  <div
+                    key={idx}
+                    className={`rounded-xl border p-2.5 text-[11px] space-y-1 ${
+                      card.kind === 'error'
+                        ? 'bg-rose-500/10 border-rose-500/40 text-rose-200'
+                        : card.kind === 'shell'
+                          ? 'bg-cyan-500/10 border-cyan-500/30 text-cyan-100'
+                          : card.kind === 'file_edit'
+                            ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-100'
+                            : card.kind === 'thinking'
+                              ? 'bg-purple-500/10 border-purple-500/30 text-purple-200'
+                              : 'bg-hub-card border-hub-border text-slate-200'
+                    }`}
+                  >
+                    <div className="font-semibold text-[10px] uppercase tracking-wider opacity-80">
+                      {card.title}
+                    </div>
+                    <pre className="whitespace-pre-wrap font-mono text-[11px] max-h-40 overflow-y-auto">
+                      {card.body}
+                    </pre>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="flex-1 rounded-xl bg-black/70 border border-hub-border p-2.5 font-mono text-[11px] overflow-y-auto space-y-1">
+                {mergedLogs.map((entry, idx) => (
+                  <div
+                    key={entry.seq ?? idx}
+                    className={
+                      entry.stream === 'stderr'
+                        ? 'text-rose-400'
+                        : entry.stream === 'system'
+                          ? 'text-amber-300'
+                          : entry.stream === 'stdin'
+                            ? 'text-cyan-300'
+                            : 'text-slate-200'
+                    }
+                  >
+                    <span className="text-slate-500 mr-1.5">
+                      [{new Date(entry.timestamp).toLocaleTimeString('vi-VN')}]
+                    </span>
+                    {entry.stream === 'stdin' ? '> ' : ''}
+                    {entry.text}
+                  </div>
+                ))}
+                {hasMoreLogs && (
+                  <button
+                    type="button"
+                    disabled={loadingLogs}
+                    onClick={() => void handleLoadMoreLogs()}
+                    className="mt-2 px-2.5 py-1 rounded bg-hub-card border border-hub-border text-blue-300 hover:bg-blue-500/20 text-[11px]"
+                  >
+                    {loadingLogs ? 'Đang tải...' : 'Tải thêm log'}
+                  </button>
+                )}
+              </div>
+            )}
 
             {needsPin && (
               <form
@@ -266,27 +535,100 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
         )}
 
         {tab === 'diff' && (
-          <div className="space-y-2">
-            <div className="flex justify-between items-center">
-              <span className="text-xs text-slate-400">Worktree Diff</span>
-              <button
-                type="button"
-                onClick={() => void onRefreshDiff(task.id)}
-                className="text-xs text-blue-400 hover:text-blue-300 flex items-center gap-1"
-              >
-                <RefreshCw className="w-3 h-3" /> Làm mới
-              </button>
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap justify-between items-center gap-2">
+              <span className="text-xs text-slate-400">
+                Worktree Diff ({diffFiles.length} file)
+              </span>
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={applyMode}
+                  onChange={(e) => setApplyMode(e.target.value as ApplyResultMode)}
+                  className="rounded bg-hub-bg border border-hub-border px-1.5 py-1 text-[11px] text-slate-200"
+                >
+                  <option value="merge">Merge --no-ff</option>
+                  <option value="cherry-pick">Cherry-pick</option>
+                  <option value="push-pr">Tạo lệnh PR</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => void handleApplyResult()}
+                  className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium flex items-center gap-1"
+                >
+                  <GitMerge className="w-3 h-3" /> Áp dụng
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void onRefreshDiff(task.id);
+                    void loadDiffFiles(task.id);
+                  }}
+                  className="text-xs text-blue-400 hover:text-blue-300 flex items-center gap-1"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                </button>
+              </div>
             </div>
+
+            {applyFeedback && (
+              <div className="rounded-lg bg-blue-500/10 border border-blue-500/30 p-2 text-[11px] text-blue-200">
+                {applyFeedback}
+              </div>
+            )}
+
+            {diffFiles.length > 0 && (
+              <div className="space-y-1.5">
+                {diffFiles.length > 8 && (
+                  <input
+                    value={diffFilter}
+                    onChange={(e) => setDiffFilter(e.target.value)}
+                    placeholder="Lọc tên file..."
+                    className="w-full rounded-lg bg-hub-bg border border-hub-border px-2.5 py-1 text-[11px] text-slate-200"
+                  />
+                )}
+                <div className="max-h-40 overflow-y-auto space-y-1">
+                  {diffFiles
+                    .filter((f) => !diffFilter || f.path.toLowerCase().includes(diffFilter.toLowerCase()))
+                    .map((f) => (
+                      <button
+                        key={f.path}
+                        type="button"
+                        onClick={() => void handleOpenDiffFile(f.path)}
+                        className={`w-full px-2 py-1.5 rounded-lg border text-left text-[11px] flex items-center justify-between gap-2 ${
+                          selectedDiffFile === f.path
+                            ? 'bg-blue-600/20 border-blue-500/50 text-blue-200'
+                            : 'bg-hub-bg/60 border-hub-border text-slate-300 hover:bg-hub-card'
+                        }`}
+                      >
+                        <span className="font-mono truncate flex items-center gap-1.5">
+                          <FileCode2 className="w-3 h-3 text-blue-400 shrink-0" />
+                          {f.path}
+                        </span>
+                        <span className="shrink-0 flex items-center gap-1.5 text-[10px]">
+                          <span className="px-1 rounded bg-hub-card text-slate-400">
+                            {detectLangLabel(f.path)}
+                          </span>
+                          <span className="text-emerald-400">+{f.additions}</span>
+                          <span className="text-rose-400">-{f.deletions}</span>
+                        </span>
+                      </button>
+                    ))}
+                </div>
+              </div>
+            )}
+
             <pre className="rounded-xl bg-black/70 border border-hub-border p-3 font-mono text-[11px] overflow-x-auto whitespace-pre-wrap">
-              {task.diffText ? (
-                task.diffText.split('\n').map((line, idx) => (
+              {loadingFileDiff ? (
+                <span className="text-slate-400">Đang tải diff...</span>
+              ) : (selectedFileDiffText || task.diffText) ? (
+                (selectedFileDiffText || task.diffText || '').split('\n').map((line, idx) => (
                   <div
                     key={idx}
                     className={
                       line.startsWith('+') && !line.startsWith('+++')
-                        ? 'text-emerald-400'
+                        ? 'text-emerald-400 bg-emerald-500/10'
                         : line.startsWith('-') && !line.startsWith('---')
-                          ? 'text-rose-400'
+                          ? 'text-rose-400 bg-rose-500/10'
                           : line.startsWith('@@')
                             ? 'text-cyan-400'
                             : 'text-slate-300'

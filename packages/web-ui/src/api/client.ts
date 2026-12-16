@@ -229,17 +229,59 @@ export async function apiRequest<T>(
 export function connectWebSocket(
   onEvent: (event: WsEvent) => void,
   onStatus: (connected: boolean) => void,
+  onResyncRequired?: () => void,
 ): () => void {
   let ws: WebSocket | null = null;
   let closed = false;
   let timer: number | null = null;
+  let attempt = 0;
+  let lastSeq = 0;
+
+  const scheduleReconnect = () => {
+    if (closed) return;
+    if (timer !== null) window.clearTimeout(timer);
+    const exp = Math.min(30_000, 1000 * Math.pow(2, Math.min(attempt, 5)));
+    const jitter = 0.7 + Math.random() * 0.6;
+    attempt += 1;
+    timer = window.setTimeout(() => void connect(), Math.round(exp * jitter));
+  };
+
+  const reconnectNow = () => {
+    if (closed) return;
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    if (timer !== null) {
+      window.clearTimeout(timer);
+      timer = null;
+    }
+    attempt = 0;
+    void connect();
+  };
+
+  const onVisibilityChange = () => {
+    if (document.visibilityState === 'visible') {
+      reconnectNow();
+    }
+  };
+
+  const onOnline = () => {
+    reconnectNow();
+  };
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', onOnline);
+  }
 
   const connect = async () => {
     if (closed) return;
     const token = await getActiveAuthToken();
     if (!token) {
       onStatus(false);
-      timer = window.setTimeout(() => void connect(), 2500);
+      scheduleReconnect();
       return;
     }
 
@@ -249,38 +291,47 @@ export function connectWebSocket(
       ticket = res.ticket;
     } catch {
       onStatus(false);
-      if (!closed) {
-        timer = window.setTimeout(() => void connect(), 2500);
-      }
+      scheduleReconnect();
       return;
     }
 
     if (closed) return;
     let wsUrl: string;
+    const seqQuery = lastSeq > 0 ? `?lastSeq=${lastSeq}` : '';
     if (isTauriEnvironment()) {
       const apiBase = await loadTauriApiBase();
       const parsed = new URL(apiBase);
       const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
-      wsUrl = `${wsProto}//${parsed.host}/ws`;
+      wsUrl = `${wsProto}//${parsed.host}/ws${seqQuery}`;
     } else {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      wsUrl = `${proto}//${window.location.host}/ws`;
+      wsUrl = `${proto}//${window.location.host}/ws${seqQuery}`;
     }
     ws = new WebSocket(wsUrl, [
       'agenthub-v1',
       `agenthub-ticket.${ticket}`,
     ]);
 
-    ws.onopen = () => onStatus(true);
+    ws.onopen = () => {
+      attempt = 0;
+      onStatus(true);
+    };
     ws.onclose = () => {
+      ws = null;
       onStatus(false);
-      if (!closed) {
-        timer = window.setTimeout(() => void connect(), 2500);
-      }
+      scheduleReconnect();
     };
     ws.onmessage = (ev) => {
       try {
         const parsed = JSON.parse(String(ev.data)) as WsEvent;
+        if (typeof parsed.seq === 'number' && parsed.seq > lastSeq) {
+          lastSeq = parsed.seq;
+        }
+        if (parsed.type === 'resync_required') {
+          if (typeof parsed.seq === 'number') lastSeq = parsed.seq;
+          onResyncRequired?.();
+          return;
+        }
         onEvent(parsed);
       } catch {
         // ignore malformed frame
@@ -293,6 +344,48 @@ export function connectWebSocket(
   return () => {
     closed = true;
     if (timer !== null) window.clearTimeout(timer);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', onOnline);
+    }
     ws?.close();
   };
+}
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = window.atob(base64);
+  const output = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; ++i) {
+    output[i] = raw.charCodeAt(i);
+  }
+  return output;
+}
+
+export async function subscribeToWebPush(): Promise<string> {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+    throw new Error('Trình duyệt không hỗ trợ Web Push (trên iOS 16.4+, hãy "Thêm vào Màn hình chính" trước).');
+  }
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') {
+    throw new Error('Bạn chưa cấp quyền thông báo cho AgentHub.');
+  }
+  const reg = await navigator.serviceWorker.ready;
+  const { publicKey } = await apiRequest<{ publicKey: string }>('/api/push/vapid-public-key');
+  const sub = await reg.pushManager.subscribe({
+    userVisibleOnly: true,
+    applicationServerKey: urlBase64ToUint8Array(publicKey) as unknown as BufferSource,
+  });
+  const json = sub.toJSON();
+  await apiRequest('/api/push/subscribe', {
+    method: 'POST',
+    body: JSON.stringify({
+      endpoint: json.endpoint,
+      keys: json.keys,
+    }),
+  });
+  return 'Đã bật thông báo đẩy (Web Push) cho thẻ duyệt mới.';
 }

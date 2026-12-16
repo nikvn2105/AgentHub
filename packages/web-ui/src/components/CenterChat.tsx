@@ -9,15 +9,208 @@ import {
   Play,
   Bot,
   User,
+  FileCode2,
+  History,
 } from 'lucide-react';
 import {
   AgentProfile,
   ApprovalRequest,
   AutonomyMode,
   ChatMessage,
+  DiffFileSummary,
   HubSettings,
   TaskRecord,
 } from '@agenthub/shared';
+import { apiRequest } from '../api/client';
+
+export interface ApprovalCardProps {
+  approval: ApprovalRequest;
+  onResolve: (id: string, decision: 'approved' | 'rejected') => Promise<void>;
+}
+
+const KIND_LABELS: Record<string, string> = {
+  dispatch_task: 'Giao tác vụ mới',
+  apply_result: 'Áp dụng kết quả Git',
+  non_git_workspace: 'Chạy thư mục KHÔNG phải Git (không cô lập)',
+  external_action: 'Hành động ngoài',
+  merge_worktree: 'Gộp Worktree',
+};
+
+export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onResolve }) => {
+  const [expandedFile, setExpandedFile] = useState<string | null>(null);
+  const [fileDiffText, setFileDiffText] = useState<string | null>(null);
+  const [loadingDiff, setLoadingDiff] = useState(false);
+
+  const payload = approval.payload ?? {};
+  const promptText = typeof payload.prompt === 'string' ? payload.prompt : null;
+  const repoPath = typeof payload.repoPath === 'string' ? payload.repoPath : null;
+  const agentInfo =
+    typeof payload.executorTarget === 'string'
+      ? payload.executorTarget
+      : typeof payload.agentId === 'string'
+        ? payload.agentId
+        : null;
+  const modeInfo =
+    typeof payload.mode === 'string'
+      ? payload.mode
+      : typeof payload.autonomyMode === 'string'
+        ? payload.autonomyMode
+        : null;
+  const quotaEstimate =
+    typeof payload.quotaEstimate === 'string'
+      ? payload.quotaEstimate
+      : typeof payload.estimatedQuota === 'string'
+        ? payload.estimatedQuota
+        : 'Theo dõi tự động (rollout/stream)';
+  const diffFiles = Array.isArray(payload.diffFiles)
+    ? (payload.diffFiles as DiffFileSummary[])
+    : [];
+  const diffStat = typeof payload.diffStat === 'string' ? payload.diffStat : null;
+
+  // Không cho duyệt nếu thiếu thông tin bắt buộc theo loại hành động
+  const hasRequiredInfo = Boolean(
+    approval.title.trim() &&
+      approval.summary.trim() &&
+      (approval.kind === 'apply_result'
+        ? approval.taskId
+        : promptText || repoPath || approval.taskId),
+  );
+
+  const handleOpenFileDiff = async (filePath: string) => {
+    if (!approval.taskId) return;
+    if (expandedFile === filePath) {
+      setExpandedFile(null);
+      setFileDiffText(null);
+      return;
+    }
+    setExpandedFile(filePath);
+    setLoadingDiff(true);
+    try {
+      const res = await apiRequest<{ diff: string }>(
+        `/api/tasks/${approval.taskId}/diff/file?path=${encodeURIComponent(filePath)}`,
+      );
+      setFileDiffText(res.diff);
+    } catch (err) {
+      setFileDiffText(err instanceof Error ? err.message : 'Không thể tải diff file.');
+    } finally {
+      setLoadingDiff(false);
+    }
+  };
+
+  return (
+    <div className="rounded-xl bg-hub-card border border-amber-500/40 p-3 space-y-2.5">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="space-y-0.5 min-w-0">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-semibold">
+              {KIND_LABELS[approval.kind] ?? approval.kind}
+            </span>
+            <span className="text-xs font-semibold text-slate-100">{approval.title}</span>
+          </div>
+          <div className="text-xs text-slate-300">{approval.summary}</div>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          {hasRequiredInfo ? (
+            <button
+              type="button"
+              onClick={() => void onResolve(approval.id, 'approved')}
+              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium flex items-center gap-1"
+            >
+              <Check className="w-3.5 h-3.5" /> Duyệt & Chạy
+            </button>
+          ) : (
+            <span className="px-2 py-1 rounded bg-rose-500/20 text-rose-300 text-[11px]">
+              Thiếu thông tin bắt buộc — không thể duyệt
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => void onResolve(approval.id, 'rejected')}
+            className="px-3 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 text-rose-300 text-xs font-medium flex items-center gap-1"
+          >
+            <X className="w-3.5 h-3.5" /> Từ chối
+          </button>
+        </div>
+      </div>
+
+      {/* Metadata Grid */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] bg-hub-bg/70 rounded-lg p-2 border border-hub-border">
+        {repoPath && (
+          <div className="truncate">
+            <span className="text-slate-500">Repo: </span>
+            <span className="font-mono text-slate-200" title={repoPath}>{repoPath}</span>
+          </div>
+        )}
+        {agentInfo && (
+          <div className="truncate">
+            <span className="text-slate-500">Agent/Pool: </span>
+            <span className="text-blue-300">{agentInfo}</span>
+          </div>
+        )}
+        {modeInfo && (
+          <div className="truncate">
+            <span className="text-slate-500">Chế độ: </span>
+            <span className="text-emerald-300">{modeInfo}</span>
+          </div>
+        )}
+        <div className="truncate">
+          <span className="text-slate-500">Ước lượng quota: </span>
+          <span className="text-slate-300">{quotaEstimate}</span>
+        </div>
+      </div>
+
+      {/* Full Prompt */}
+      {promptText && (
+        <details className="text-[11px]" open>
+          <summary className="cursor-pointer text-slate-400 hover:text-slate-200 select-none">
+            Prompt đầy đủ ({promptText.length} ký tự)
+          </summary>
+          <pre className="mt-1 max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg bg-black/50 border border-hub-border p-2 font-mono text-[11px] text-slate-200">
+            {promptText}
+          </pre>
+        </details>
+      )}
+
+      {/* Diff --stat & per-file diff for apply_result */}
+      {(diffStat || diffFiles.length > 0) && (
+        <div className="space-y-1.5 text-[11px]">
+          {diffStat && (
+            <pre className="rounded-lg bg-black/50 border border-hub-border p-2 font-mono text-[10px] text-slate-300 overflow-x-auto">
+              {diffStat}
+            </pre>
+          )}
+          {diffFiles.length > 0 && (
+            <div className="space-y-1">
+              {diffFiles.map((f) => (
+                <div key={f.path} className="rounded border border-hub-border bg-hub-bg/60">
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenFileDiff(f.path)}
+                    className="w-full px-2 py-1 flex items-center justify-between text-left hover:bg-hub-card/60"
+                  >
+                    <span className="font-mono text-slate-200 flex items-center gap-1 truncate">
+                      <FileCode2 className="w-3 h-3 text-blue-400 shrink-0" />
+                      {f.path}
+                    </span>
+                    <span className="text-[10px] shrink-0">
+                      <span className="text-emerald-400">+{f.additions}</span>{' '}
+                      <span className="text-rose-400">-{f.deletions}</span>
+                    </span>
+                  </button>
+                  {expandedFile === f.path && (
+                    <pre className="p-2 border-t border-hub-border bg-black/70 font-mono text-[10px] max-h-48 overflow-auto whitespace-pre-wrap text-slate-200">
+                      {loadingDiff ? 'Đang tải diff...' : fileDiffText || '(Không có nội dung diff)'}
+                    </pre>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
 
 interface CenterChatProps {
   settings: HubSettings;
@@ -25,6 +218,9 @@ interface CenterChatProps {
   messages: ChatMessage[];
   approvals: ApprovalRequest[];
   tasks: TaskRecord[];
+  hasOlderChat?: boolean;
+  loadingOlderChat?: boolean;
+  onLoadOlderChat?: () => Promise<void>;
   onSendChat: (content: string) => Promise<void>;
   onUpdateSettings: (patch: Partial<HubSettings>) => Promise<void>;
   onResolveApproval: (id: string, decision: 'approved' | 'rejected') => Promise<void>;
@@ -63,6 +259,9 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   messages,
   approvals,
   tasks,
+  hasOlderChat,
+  loadingOlderChat,
+  onLoadOlderChat,
   onSendChat,
   onUpdateSettings,
   onResolveApproval,
@@ -173,39 +372,28 @@ export const CenterChat: React.FC<CenterChatProps> = ({
 
       {/* Pending Approval Banner / Cards */}
       {pendingApprovals.length > 0 && (
-        <div className="px-4 py-2.5 bg-amber-500/10 border-b border-amber-500/30 space-y-2 shrink-0">
+        <div className="px-4 py-2.5 bg-amber-500/10 border-b border-amber-500/30 space-y-2 shrink-0 max-h-72 overflow-y-auto">
           {pendingApprovals.map((apr) => (
-            <div
-              key={apr.id}
-              className="rounded-xl bg-hub-card border border-amber-500/40 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-            >
-              <div className="space-y-0.5 min-w-0">
-                <div className="text-xs font-semibold text-amber-300">{apr.title}</div>
-                <div className="text-xs text-slate-300">{apr.summary}</div>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => void onResolveApproval(apr.id, 'approved')}
-                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium flex items-center gap-1"
-                >
-                  <Check className="w-3.5 h-3.5" /> Duyệt & Chạy
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void onResolveApproval(apr.id, 'rejected')}
-                  className="px-3 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 text-rose-300 text-xs font-medium flex items-center gap-1"
-                >
-                  <X className="w-3.5 h-3.5" /> Từ chối
-                </button>
-              </div>
-            </div>
+            <ApprovalCard key={apr.id} approval={apr} onResolve={onResolveApproval} />
           ))}
         </div>
       )}
 
       {/* Chat Stream */}
       <div className="flex-1 overflow-y-auto p-4 space-y-3">
+        {hasOlderChat && onLoadOlderChat && (
+          <div className="flex justify-center">
+            <button
+              type="button"
+              disabled={loadingOlderChat}
+              onClick={() => void onLoadOlderChat()}
+              className="px-3 py-1 rounded-lg bg-hub-card border border-hub-border hover:border-blue-500/40 text-xs text-blue-300 flex items-center gap-1.5"
+            >
+              <History className="w-3.5 h-3.5" />
+              {loadingOlderChat ? 'Đang tải tin cũ...' : 'Tải tin nhắn cũ hơn'}
+            </button>
+          </div>
+        )}
         {messages.length === 0 && (
           <div className="rounded-2xl border border-dashed border-hub-border bg-hub-panel/40 p-6 text-center space-y-2 max-w-lg mx-auto mt-8">
             <Bot className="w-8 h-8 text-blue-400 mx-auto" />
