@@ -11,7 +11,6 @@ import {
   Layers,
   FileCode2,
   GitMerge,
-  Activity,
   ChevronDown,
   ChevronUp,
   Search,
@@ -473,7 +472,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
   const visibleTasks = useMemo(() => {
     const q = taskSearch.trim().toLowerCase();
-    const filtered = q
+    return q
       ? sortedTasks.filter(
           (t) =>
             t.title.toLowerCase().includes(q) ||
@@ -482,8 +481,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             t.status.toLowerCase().includes(q),
         )
       : sortedTasks;
-    return tasksExpanded ? filtered : filtered.slice(0, 2);
-  }, [sortedTasks, tasksExpanded, taskSearch]);
+  }, [sortedTasks, taskSearch]);
 
   if (!task) {
     return (
@@ -552,245 +550,231 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
   return (
     <aside className="flex flex-col h-full bg-hub-panel border-l border-hub-border overflow-hidden">
-      {/* Task Switcher (default 2 newest tasks, expandable with search for older tasks) */}
-      {onSelectTask && sortedTasks.length > 0 && (
-        <div className="px-3 py-2 border-b border-hub-border bg-hub-bg/70 space-y-1.5 shrink-0">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1">
-              <Activity className="w-3 h-3 text-amber-400" />
-              Tác vụ ({sortedTasks.length})
-            </span>
-            <div className="flex items-center gap-1.5">
-              {sortedTasks.length > 2 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setTasksExpanded((v) => !v);
-                    if (tasksExpanded) setTaskSearch('');
-                  }}
-                  className="text-[11px] text-sky-400 hover:text-sky-300 flex items-center gap-0.5"
-                >
-                  {tasksExpanded ? (
-                    <>
-                      Thu gọn <ChevronUp className="w-3 h-3" />
-                    </>
-                  ) : (
-                    <>
-                      Mở rộng ({sortedTasks.length - 2} cũ) <ChevronDown className="w-3 h-3" />
-                    </>
-                  )}
-                </button>
-              )}
-              {onCollapse && (
-                <button
-                  type="button"
-                  onClick={onCollapse}
-                  className="hidden md:inline-flex p-1 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-hub-card transition"
-                  title="Thu gọn thanh bên phải"
-                >
-                  <PanelRightClose className="w-3.5 h-3.5" />
-                </button>
-              )}
-            </div>
-          </div>
-
-          {tasksExpanded && (
-            <div className="relative">
-              <Search className="w-3 h-3 text-slate-500 absolute left-2 top-1/2 -translate-y-1/2" />
-              <input
-                value={taskSearch}
-                onChange={(e) => setTaskSearch(e.target.value)}
-                placeholder="Tìm task theo tên, ID, agent..."
-                className="w-full rounded-lg bg-hub-panel border border-hub-border pl-7 pr-2.5 py-1 text-[11px] text-slate-100 placeholder:text-slate-500"
-              />
-            </div>
-          )}
-
-          <div className={`space-y-1 ${tasksExpanded ? 'max-h-48 overflow-y-auto pr-0.5' : ''}`}>
-            {visibleTasks.map((t) => {
-              const badge = taskStatusBadge(t.status);
-              const tel = deriveTaskTelemetry(t, nowMs, snapshots);
-              const ctxInfo = formatContextDisplay(tel.contextUsage);
-              const selected = t.id === task.id;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => onSelectTask(t.id)}
-                  className={`w-full text-left px-2 py-1.5 rounded-lg border transition flex items-center justify-between gap-2 ${
-                    selected
-                      ? 'bg-hub-card border-blue-500/60'
-                      : 'bg-hub-card/40 border-hub-border/60 hover:bg-hub-card'
-                  }`}
-                >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <AgentAvatar
-                      agentId={t.executorAgentId}
-                      mood={tel.mood}
-                      size="xs"
-                      role={t.id.startsWith('lead_chat_') ? 'lead' : 'exec'}
-                    />
-                    <div className="min-w-0">
-                      <div className="text-[11px] font-medium text-slate-100 truncate">{t.title}</div>
-                      <div className="text-[10px] text-slate-400 truncate flex items-center gap-1.5">
-                        <span>{t.executorAgentId}</span>
-                        <span>•</span>
-                        <span className="font-mono">{formatDurationCompact(tel.elapsedMs, tel.isActive)}</span>
-                        {tel.fileEditCount > 0 && (
-                          <span className="text-emerald-300">• {tel.fileEditCount} file</span>
-                        )}
-                        {ctxInfo && (
-                          <span className={`font-mono ${ctxInfo.toneClass}`}>• {ctxInfo.short}</span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                  <span className={`text-[10px] px-1.5 py-0.5 rounded border shrink-0 ${badge.cls}`}>
-                    {tel.isActive ? tel.label : badge.text}
-                  </span>
-                </button>
-              );
-            })}
-            {tasksExpanded && visibleTasks.length === 0 && (
-              <p className="text-[11px] text-slate-500 italic px-1">Không tìm thấy task khớp.</p>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Header with Live Animated Dot Avatar + Telemetry */}
+      {/* Unified Compact Task Header + Collapsible Task Switcher (~68px total) */}
       {(() => {
         const activeTaskForTelemetry: TaskRecord = { ...task, logs: mergedLogs };
         const tel = deriveTaskTelemetry(activeTaskForTelemetry, nowMs, snapshots);
         const ctxInfo = formatContextDisplay(tel.contextUsage);
         const isLead = task.id.startsWith('lead_chat_');
         return (
-          <div className="p-3 border-b border-hub-border space-y-2 shrink-0">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <AgentAvatar
-                  agentId={task.executorAgentId}
-                  mood={tel.mood}
-                  size="lg"
-                  role={isLead ? 'lead' : 'exec'}
-                />
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-slate-100 truncate">{task.title}</div>
-                  <div className="flex flex-wrap items-center gap-1.5 mt-0.5 text-[10px]">
-                    <span className="text-slate-300 font-medium">{task.executorAgentId}</span>
-                    <span
-                      className={`px-1.5 py-0.2 rounded-full font-semibold ${
-                        tel.isActive
-                          ? 'bg-blue-500/20 text-blue-300'
-                          : tel.mood === 'error'
-                            ? 'bg-rose-500/20 text-rose-300'
-                            : 'bg-emerald-500/15 text-emerald-300'
-                      }`}
-                    >
-                      {tel.label}
-                    </span>
-                    <span className="inline-flex items-center gap-0.5 font-mono text-slate-300">
-                      <Clock className="w-3 h-3 text-slate-400" />
-                      {formatDurationCompact(tel.elapsedMs, tel.isActive)}
-                    </span>
-                    {task.model && task.model !== 'auto' && (
-                      <span
-                        className="px-1.5 py-0.2 rounded bg-purple-500/15 border border-purple-500/30 font-mono text-purple-200"
-                        title={task.modelReason ?? `Model: ${task.model}`}
-                      >
-                        {task.model}
-                        {task.reasoningEffort && task.reasoningEffort !== 'auto'
-                          ? ` • ${task.reasoningEffort}`
-                          : ''}
-                      </span>
-                    )}
-                    {ctxInfo && (
-                      <span
-                        className={`inline-flex items-center gap-0.5 font-mono font-semibold ${ctxInfo.toneClass}`}
-                        title={`Ngữ cảnh: ${ctxInfo.full}${tel.contextUsage?.totalTokens ? ` • Tổng phiên: ${formatTokensCompact(tel.contextUsage.totalTokens)}` : ''}${tel.contextUsage?.model ? ` • ${tel.contextUsage.model}` : ''}`}
-                      >
-                        <Brain className="w-3 h-3" />
-                        {ctxInfo.full}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </div>
-              {tel.isActive && (
+          <div className="border-b border-hub-border bg-hub-panel shrink-0">
+            <div className="px-2.5 py-2 space-y-1.5">
+              {/* Row 1: Avatar + Clickable Task Dropdown + Stop + Collapse */}
+              <div className="flex items-center justify-between gap-1.5">
                 <button
                   type="button"
-                  disabled={killingTask}
                   onClick={() => {
-                    if (killingTask) return;
-                    if (confirmKill) {
-                      if (confirmKillTimerRef.current !== null) {
-                        window.clearTimeout(confirmKillTimerRef.current);
-                        confirmKillTimerRef.current = null;
-                      }
-                      setConfirmKill(false);
-                      setKillingTask(true);
-                      void onKillTask(task.id)
-                        .catch((err: unknown) => {
-                          setStatusMsg(err instanceof Error ? err.message : 'Không thể dừng tác vụ.');
-                        })
-                        .finally(() => setKillingTask(false));
-                    } else {
-                      setConfirmKill(true);
-                      if (confirmKillTimerRef.current !== null) {
-                        window.clearTimeout(confirmKillTimerRef.current);
-                      }
-                      confirmKillTimerRef.current = window.setTimeout(() => {
-                        setConfirmKill(false);
-                        confirmKillTimerRef.current = null;
-                      }, 4000);
-                    }
+                    if (!onSelectTask || sortedTasks.length === 0) return;
+                    setTasksExpanded((v) => !v);
+                    if (tasksExpanded) setTaskSearch('');
                   }}
-                  className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1 shrink-0 disabled:opacity-50 ${
-                    killingTask
-                      ? 'bg-amber-600/30 border-amber-400/50 text-amber-200'
-                      : confirmKill
-                        ? 'bg-rose-600 border-amber-300 text-white animate-pulse'
-                        : 'bg-rose-600/20 hover:bg-rose-600/30 border-rose-500/40 text-rose-300'
-                  }`}
-                  title="Bấm 2 lần để xác nhận dừng tiến trình"
+                  className="flex items-center gap-2 min-w-0 flex-1 text-left rounded-lg hover:bg-hub-card/70 px-1 py-0.5 -mx-1 transition"
+                  title="Bấm để chuyển đổi hoặc tìm tác vụ khác"
                 >
-                  <OctagonX className="w-3.5 h-3.5" />{' '}
-                  {killingTask ? 'Đang dừng...' : confirmKill ? 'Xác nhận dừng?' : 'Dừng'}
+                  <AgentAvatar
+                    agentId={task.executorAgentId}
+                    mood={tel.mood}
+                    size="sm"
+                    role={isLead ? 'lead' : 'exec'}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1">
+                      <span className="text-xs font-semibold text-zinc-100 truncate">
+                        {task.title}
+                      </span>
+                      {onSelectTask && sortedTasks.length > 1 && (
+                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-hub-bg border border-hub-border text-[10px] font-mono text-zinc-400 shrink-0">
+                          {sortedTasks.length}
+                          {tasksExpanded ? (
+                            <ChevronUp className="w-3 h-3" />
+                          ) : (
+                            <ChevronDown className="w-3 h-3" />
+                          )}
+                        </span>
+                      )}
+                    </div>
+                  </div>
                 </button>
-              )}
-            </div>
 
-            {/* Compact 1-line activity summary + optional hairline context bar */}
-            <div className="rounded-lg bg-hub-bg/70 border border-hub-border/80 overflow-hidden">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] px-2.5 py-1">
-                <span className="text-slate-300 truncate max-w-[200px]" title={tel.detail}>
-                  {tel.detail || (task.branchName ?? 'workspace')}
-                </span>
-                <div className="flex items-center gap-2 shrink-0 font-mono">
-                  <span className="inline-flex items-center gap-1 text-sky-300" title="Số lệnh đã chạy">
-                    <Terminal className="w-3 h-3" /> {tel.commandCount} lệnh
-                  </span>
-                  <span
-                    className="inline-flex items-center gap-1 text-emerald-300"
-                    title={
-                      tel.editedFiles.length > 0
-                        ? `Đã viết: ${tel.editedFiles.join(', ')}`
-                        : 'Số lượt sửa tệp'
-                    }
-                  >
-                    <FilePenLine className="w-3 h-3" /> {tel.fileEditCount} file
-                  </span>
+                <div className="flex items-center gap-1 shrink-0">
+                  {tel.isActive && (
+                    <button
+                      type="button"
+                      disabled={killingTask}
+                      onClick={() => {
+                        if (killingTask) return;
+                        if (confirmKill) {
+                          if (confirmKillTimerRef.current !== null) {
+                            window.clearTimeout(confirmKillTimerRef.current);
+                            confirmKillTimerRef.current = null;
+                          }
+                          setConfirmKill(false);
+                          setKillingTask(true);
+                          void onKillTask(task.id)
+                            .catch((err: unknown) => {
+                              setStatusMsg(err instanceof Error ? err.message : 'Không thể dừng tác vụ.');
+                            })
+                            .finally(() => setKillingTask(false));
+                        } else {
+                          setConfirmKill(true);
+                          if (confirmKillTimerRef.current !== null) {
+                            window.clearTimeout(confirmKillTimerRef.current);
+                          }
+                          confirmKillTimerRef.current = window.setTimeout(() => {
+                            setConfirmKill(false);
+                            confirmKillTimerRef.current = null;
+                          }, 4000);
+                        }
+                      }}
+                      className={`px-2 py-1 rounded-lg border text-[11px] font-medium flex items-center gap-1 shrink-0 disabled:opacity-50 ${
+                        killingTask
+                          ? 'bg-amber-600/30 border-amber-400/50 text-amber-200'
+                          : confirmKill
+                            ? 'bg-rose-600 border-amber-300 text-white animate-pulse'
+                            : 'bg-rose-600/15 hover:bg-rose-600/30 border-rose-500/40 text-rose-300'
+                      }`}
+                      title="Bấm 2 lần để xác nhận dừng tiến trình"
+                    >
+                      <OctagonX className="w-3 h-3" />
+                      {killingTask ? '...' : confirmKill ? 'Dừng?' : 'Dừng'}
+                    </button>
+                  )}
+                  {onCollapse && (
+                    <button
+                      type="button"
+                      onClick={onCollapse}
+                      className="hidden md:inline-flex p-1 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-hub-card transition"
+                      title="Thu gọn thanh bên phải"
+                    >
+                      <PanelRightClose className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
               </div>
-              {ctxInfo && ctxInfo.pct !== null && (
-                <div className="h-[2px] w-full bg-slate-800/80">
-                  <div
-                    className={`h-full transition-all duration-300 ${ctxInfo.barClass}`}
-                    style={{ width: `${Math.max(2, ctxInfo.pct)}%` }}
+
+              {/* Row 2: Compact single-line telemetry */}
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-zinc-400">
+                <span className="text-zinc-200 font-medium">{task.executorAgentId}</span>
+                <span
+                  className={`px-1.5 py-0.2 rounded-full font-semibold ${
+                    tel.isActive
+                      ? 'bg-sky-500/20 text-sky-300'
+                      : tel.mood === 'error'
+                        ? 'bg-rose-500/20 text-rose-300'
+                        : 'bg-emerald-500/15 text-emerald-300'
+                  }`}
+                >
+                  {tel.label}
+                </span>
+                <span className="inline-flex items-center gap-0.5 font-mono text-zinc-300">
+                  <Clock className="w-2.5 h-2.5 text-zinc-400" />
+                  {formatDurationCompact(tel.elapsedMs, tel.isActive)}
+                </span>
+                {task.model && task.model !== 'auto' && (
+                  <span
+                    className="px-1.5 py-0.2 rounded bg-purple-500/15 border border-purple-500/30 font-mono text-purple-200"
+                    title={task.modelReason ?? `Model: ${task.model}`}
+                  >
+                    {task.model}
+                    {task.reasoningEffort && task.reasoningEffort !== 'auto'
+                      ? ` · ${task.reasoningEffort}`
+                      : ''}
+                  </span>
+                )}
+                {ctxInfo && (
+                  <span
+                    className={`inline-flex items-center gap-0.5 font-mono font-semibold ${ctxInfo.toneClass}`}
+                    title={`Ngữ cảnh: ${ctxInfo.full}${tel.contextUsage?.totalTokens ? ` • Tổng phiên: ${formatTokensCompact(tel.contextUsage.totalTokens)}` : ''}`}
+                  >
+                    <Brain className="w-2.5 h-2.5" />
+                    {ctxInfo.short}
+                  </span>
+                )}
+                <span className="inline-flex items-center gap-0.5 font-mono text-sky-300" title="Số lệnh đã chạy">
+                  <Terminal className="w-2.5 h-2.5" /> {tel.commandCount}
+                </span>
+                <span
+                  className="inline-flex items-center gap-0.5 font-mono text-emerald-300"
+                  title={tel.editedFiles.length > 0 ? `Đã viết: ${tel.editedFiles.join(', ')}` : 'Số tệp đã sửa'}
+                >
+                  <FilePenLine className="w-2.5 h-2.5" /> {tel.fileEditCount}
+                </span>
+              </div>
+            </div>
+
+            {/* Ultra-slim 2px context progress bar */}
+            {ctxInfo && ctxInfo.pct !== null && (
+              <div className="h-[2px] w-full bg-hub-bg">
+                <div
+                  className={`h-full transition-all duration-300 ${ctxInfo.barClass}`}
+                  style={{ width: `${Math.max(2, ctxInfo.pct)}%` }}
+                />
+              </div>
+            )}
+
+            {/* Expandable Task Switcher Drawer (hidden by default to maximize Terminal/Diff space) */}
+            {tasksExpanded && onSelectTask && sortedTasks.length > 0 && (
+              <div className="px-2.5 py-2 border-t border-hub-border bg-hub-bg/90 space-y-1.5">
+                <div className="relative">
+                  <Search className="w-3 h-3 text-zinc-500 absolute left-2 top-1/2 -translate-y-1/2" />
+                  <input
+                    value={taskSearch}
+                    onChange={(e) => setTaskSearch(e.target.value)}
+                    placeholder={`Tìm trong ${sortedTasks.length} tác vụ theo tên, ID, agent...`}
+                    className="w-full rounded-lg bg-hub-panel border border-hub-border pl-7 pr-2.5 py-1 text-[11px] text-zinc-100 placeholder:text-zinc-500"
+                    autoFocus
                   />
                 </div>
-              )}
-            </div>
+                <div className="max-h-52 overflow-y-auto space-y-1 pr-0.5">
+                  {visibleTasks.map((t) => {
+                    const badge = taskStatusBadge(t.status);
+                    const tTel = deriveTaskTelemetry(t, nowMs, snapshots);
+                    const tCtx = formatContextDisplay(tTel.contextUsage);
+                    const selected = t.id === task.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => {
+                          onSelectTask(t.id);
+                          setTasksExpanded(false);
+                          setTaskSearch('');
+                        }}
+                        className={`w-full text-left px-2 py-1.5 rounded-lg border transition flex items-center justify-between gap-2 ${
+                          selected
+                            ? 'bg-hub-card border-sky-500/50'
+                            : 'bg-hub-card/40 border-hub-border/60 hover:bg-hub-card'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <AgentAvatar
+                            agentId={t.executorAgentId}
+                            mood={tTel.mood}
+                            size="xs"
+                            role={t.id.startsWith('lead_chat_') ? 'lead' : 'exec'}
+                          />
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-medium text-zinc-100 truncate">{t.title}</div>
+                            <div className="text-[10px] text-zinc-400 truncate flex items-center gap-1.5">
+                              <span>{t.executorAgentId}</span>
+                              <span>·</span>
+                              <span className="font-mono">{formatDurationCompact(tTel.elapsedMs, tTel.isActive)}</span>
+                              {tCtx && <span className={`font-mono ${tCtx.toneClass}`}>· {tCtx.short}</span>}
+                            </div>
+                          </div>
+                        </div>
+                        <span className={`text-[10px] px-1.5 py-0.5 rounded border shrink-0 ${badge.cls}`}>
+                          {tTel.isActive ? tTel.label : badge.text}
+                        </span>
+                      </button>
+                    );
+                  })}
+                  {visibleTasks.length === 0 && (
+                    <p className="text-[11px] text-zinc-500 italic px-1">Không tìm thấy task khớp.</p>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         );
       })()}
