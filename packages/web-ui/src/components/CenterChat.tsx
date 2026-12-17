@@ -910,7 +910,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                   setControlsExpanded(false);
                 }}
               />
-              <div className="fixed inset-x-2.5 top-[max(3.25rem,env(safe-area-inset-top))] z-[80] sm:left-1/2 sm:right-auto sm:-translate-x-1/2 sm:w-[min(640px,calc(100vw-2rem))] rounded-2xl border border-hub-border bg-hub-panel shadow-2xl shadow-black/80 px-4 py-3 max-h-[72dvh] overflow-y-auto space-y-2.5 text-zinc-100">
+              <div className="fixed inset-x-2.5 top-[calc(env(safe-area-inset-top)+3.25rem)] z-[80] sm:left-1/2 sm:right-auto sm:-translate-x-1/2 sm:w-[min(640px,calc(100vw-2rem))] rounded-2xl border border-hub-border bg-hub-panel shadow-2xl shadow-black/80 px-4 py-3 max-h-[72dvh] overflow-y-auto space-y-2.5 text-zinc-100">
                 {creatingProject && (
                   <form onSubmit={handleCreateProjectSubmit} className="space-y-2.5 text-xs">
                     <div className="flex items-center justify-between gap-2">
