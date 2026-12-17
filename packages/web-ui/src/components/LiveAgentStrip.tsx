@@ -42,7 +42,7 @@ export const LiveAgentStrip: React.FC<LiveAgentStripProps> = ({
   const visibleTasks = activeTasks.slice(0, 6);
 
   return (
-    <div className="px-3 py-1 border-b border-hub-border bg-hub-panel/95 flex items-center gap-2 overflow-x-auto shrink-0">
+    <div className="hidden md:flex px-3 py-1 border-b border-hub-border bg-hub-panel/95 items-center gap-2 overflow-x-auto shrink-0">
       <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 shrink-0 hidden sm:inline">
         Đang chạy ({activeTasks.length})
       </span>

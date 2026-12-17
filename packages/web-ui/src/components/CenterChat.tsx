@@ -896,18 +896,19 @@ export const CenterChat: React.FC<CenterChatProps> = ({
           </div>
         )}
 
-        {/* Floating Overlay Sheet (never pushes/jumps chat scroll!) */}
+        {/* Floating Bottom Sheet on iPhone / Anchored Popover on Desktop (never pushes chat scroll!) */}
         {(creatingProject || (memoryOpen && settings.activeRepoId) || controlsExpanded) && (
           <>
             <div
-              className="fixed inset-0 z-20 bg-black/40 backdrop-blur-[1px]"
+              className="fixed inset-0 z-30 bg-black/50 backdrop-blur-[1px]"
               onClick={() => {
                 setCreatingProject(false);
                 setMemoryOpen(false);
                 setControlsExpanded(false);
               }}
             />
-            <div className="absolute left-0 right-0 top-full z-30 bg-hub-panel border-b border-hub-border shadow-2xl shadow-black/70 px-3.5 sm:px-4 py-3 max-h-[75vh] overflow-y-auto space-y-2.5">
+            <div className="fixed inset-x-0 bottom-0 z-40 rounded-t-2xl border-t border-hub-border bg-hub-panel shadow-2xl shadow-black/80 px-4 pt-2.5 pb-[max(1rem,env(safe-area-inset-bottom))] max-h-[82vh] overflow-y-auto space-y-2.5 sm:absolute sm:inset-x-auto sm:left-0 sm:right-0 sm:top-full sm:bottom-auto sm:rounded-none sm:border-t-0 sm:border-b sm:py-3 sm:max-h-[75vh]">
+              <div className="w-9 h-1 rounded-full bg-zinc-700 mx-auto mb-1 sm:hidden" />
               {creatingProject && (
                 <form onSubmit={handleCreateProjectSubmit} className="flex items-center gap-2 text-xs">
                   <input
@@ -1302,21 +1303,21 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                 />
               )}
               <div
-                className={`max-w-[85%] rounded-2xl px-3.5 py-2.5 text-sm space-y-2 ${
+                className={`max-w-[88%] sm:max-w-[82%] rounded-2xl px-3.5 py-2.5 text-sm space-y-2 ${
                   isUser
-                    ? 'bg-blue-600 text-white'
+                    ? 'bg-sky-600 text-white'
                     : tel?.isActive
-                      ? 'bg-hub-card border border-blue-500/50 text-slate-100 shadow-sm shadow-blue-500/10'
-                      : 'bg-hub-card border border-hub-border text-slate-100'
+                      ? 'bg-hub-card/90 border border-sky-500/40 text-zinc-100 shadow-sm shadow-sky-500/5'
+                      : 'bg-hub-card/60 border border-hub-border/70 text-zinc-100'
                 }`}
               >
                 {!isUser && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 pb-1 border-b border-hub-border/60 text-[10px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-1 border-b border-hub-border/50 text-[10px]">
                     <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="font-semibold text-slate-200 truncate">
+                      <span className="font-semibold text-zinc-100 truncate">
                         {displayAgentId === 'agenthub' ? 'AgentHub' : displayAgentId}
                       </span>
-                      <span className="px-1.5 py-0.2 rounded bg-hub-bg/80 text-slate-400">
+                      <span className="px-1.5 py-0.2 rounded bg-hub-bg/70 text-zinc-400">
                         {displayAgentId === 'agenthub' ? 'Hệ thống' : isLeadMsg ? 'Lead' : 'Executor'}
                       </span>
                       {tel && (

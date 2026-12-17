@@ -512,8 +512,8 @@ export const App: React.FC = () => {
 
   return (
     <div className="h-full flex flex-col bg-hub-bg text-zinc-100 overflow-hidden">
-      {/* Slim Linear 44px Top Bar */}
-      <header className="h-11 px-2.5 sm:px-3.5 border-b border-hub-border bg-hub-panel flex items-center justify-between gap-2 shrink-0">
+      {/* Slim Linear Top Bar (40px mobile / 44px desktop) */}
+      <header className="h-10 sm:h-11 px-2.5 sm:px-3.5 border-b border-hub-border bg-hub-panel flex items-center justify-between gap-1.5 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           {view === 'command' && (
             <button
@@ -532,13 +532,24 @@ export const App: React.FC = () => {
           <div className="w-6 h-6 rounded-lg bg-gradient-to-br from-sky-500 to-emerald-500 flex items-center justify-center shrink-0">
             <Cpu className="w-3.5 h-3.5 text-white" />
           </div>
-          <span className="font-semibold text-xs sm:text-sm tracking-tight truncate">AgentHub</span>
+          <span className="hidden sm:inline font-semibold text-sm tracking-tight truncate">AgentHub</span>
           <span
             className={`w-2 h-2 rounded-full shrink-0 ${
               wsConnected ? 'bg-emerald-400' : 'bg-rose-500 animate-pulse'
             }`}
             title={wsConnected ? 'Trực tuyến (WebSocket đã kết nối)' : 'Mất kết nối daemon'}
           />
+          {view === 'command' && activeTaskCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setMobileTab('tasks')}
+              className="md:hidden inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/35 text-sky-300 text-[11px] font-medium shrink-0"
+              title="Xem tác vụ đang chạy"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-pulse" />
+              {activeTaskCount} chạy
+            </button>
+          )}
           <span className="hidden lg:inline text-[11px] text-zinc-400">
             {wsConnected ? 'Trực tuyến' : 'Mất kết nối'}
           </span>
@@ -615,7 +626,7 @@ export const App: React.FC = () => {
             <Bell className="w-3.5 h-3.5" />
           </button>
 
-          {/* Contextual Safe Kill Switch: prominent when tasks are running, compact icon when idle */}
+          {/* Contextual Safe Kill Switch: hidden on mobile when idle; prominent when tasks are running */}
           <button
             type="button"
             onClick={handleKillSwitchClick}
@@ -623,7 +634,11 @@ export const App: React.FC = () => {
             onPointerUp={handleKillHoldCancel}
             onPointerLeave={handleKillHoldCancel}
             onPointerCancel={handleKillHoldCancel}
-            className={`px-2 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 select-none transition border ${
+            className={`${
+              activeTaskCount === 0 && !killSwitchArmed && killHoldProgress === 0
+                ? 'hidden md:flex'
+                : 'flex'
+            } px-2 py-1 rounded-lg text-xs font-semibold items-center gap-1 select-none transition border ${
               killSwitchArmed
                 ? 'bg-rose-600 border-amber-300 text-white ring-2 ring-amber-300/60 animate-pulse'
                 : activeTaskCount > 0
@@ -907,6 +922,7 @@ export const App: React.FC = () => {
         <MobileNav
           activeTab={mobileTab}
           pendingApprovalCount={pendingApprovals.length}
+          activeTaskCount={activeTaskCount}
           onSelect={setMobileTab}
         />
       )}

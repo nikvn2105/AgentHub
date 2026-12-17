@@ -6,23 +6,32 @@ export type MobileTab = 'chat' | 'tasks' | 'quota' | 'approvals';
 interface MobileNavProps {
   activeTab: MobileTab;
   pendingApprovalCount: number;
+  activeTaskCount?: number;
   onSelect: (tab: MobileTab) => void;
 }
 
 export const MobileNav: React.FC<MobileNavProps> = ({
   activeTab,
   pendingApprovalCount,
+  activeTaskCount = 0,
   onSelect,
 }) => {
-  const items: Array<{ id: MobileTab; label: string; icon: React.ReactNode; badge?: number }> = [
+  const items: Array<{ id: MobileTab; label: string; icon: React.ReactNode; badge?: number; badgeCls?: string }> = [
     { id: 'chat', label: 'Chat', icon: <MessageSquare className="w-5 h-5" /> },
-    { id: 'tasks', label: 'Tasks', icon: <ListTodo className="w-5 h-5" /> },
+    {
+      id: 'tasks',
+      label: 'Tasks',
+      icon: <ListTodo className="w-5 h-5" />,
+      badge: activeTaskCount,
+      badgeCls: 'bg-sky-500 text-white',
+    },
     { id: 'quota', label: 'Quota', icon: <Gauge className="w-5 h-5" /> },
     {
       id: 'approvals',
       label: 'Duyệt',
       icon: <ShieldCheck className="w-5 h-5" />,
       badge: pendingApprovalCount,
+      badgeCls: 'bg-amber-500 text-black',
     },
   ];
 
@@ -42,7 +51,11 @@ export const MobileNav: React.FC<MobileNavProps> = ({
             <div className="relative">
               {item.icon}
               {item.badge !== undefined && item.badge > 0 && (
-                <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-black text-[10px] font-bold flex items-center justify-center">
+                <span
+                  className={`absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full text-[10px] font-bold flex items-center justify-center ${
+                    item.badgeCls ?? 'bg-amber-500 text-black'
+                  }`}
+                >
                   {item.badge}
                 </span>
               )}
