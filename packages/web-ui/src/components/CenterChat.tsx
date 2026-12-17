@@ -29,6 +29,7 @@ import {
   BookOpen,
   RotateCcw,
   Minimize2,
+  GitBranch,
 } from 'lucide-react';
 import {
   AgentProfile,
@@ -380,6 +381,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   const [memorySaving, setMemorySaving] = useState(false);
   const [memoryFeedback, setMemoryFeedback] = useState<string | null>(null);
   const [compacting, setCompacting] = useState(false);
+  const [expandedBranchIds, setExpandedBranchIds] = useState<Record<string, boolean>>({});
   const inputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -1281,8 +1283,64 @@ export const CenterChat: React.FC<CenterChatProps> = ({
           </div>
         )}
 
-        {messages.map((msg, msgIdx) => {
+        {(() => {
+          const taskById = new Map(tasks.map((t) => [t.id, t]));
+          const isExecutorChildMsg = (m: ChatMessage): boolean =>
+            m.role !== 'user' && Boolean(m.taskId) && !m.taskId!.startsWith('lead_chat_');
+          const isLeadAnchorMsg = (m: ChatMessage): boolean =>
+            m.role !== 'user' &&
+            m.agentId !== 'agenthub' &&
+            (!m.taskId || m.taskId.startsWith('lead_chat_'));
+
+          const leadAnchors = messages
+            .map((m, idx) => {
+              if (!isLeadAnchorMsg(m)) return null;
+              const lt = m.taskId ? taskById.get(m.taskId) : null;
+              const ts = Date.parse(lt?.createdAt ?? m.createdAt);
+              return { msg: m, idx, ts: Number.isFinite(ts) ? ts : 0 };
+            })
+            .filter((x): x is { msg: ChatMessage; idx: number; ts: number } => x !== null);
+
+          const childrenByLeadId = new Map<string, ChatMessage[]>();
+          const attachedChildIds = new Set<string>();
+
+          for (let i = 0; i < messages.length; i++) {
+            const m = messages[i];
+            if (!isExecutorChildMsg(m)) continue;
+            const linked = m.taskId ? taskById.get(m.taskId) : null;
+            const refTs = Date.parse(linked?.createdAt ?? m.createdAt);
+
+            let bestAnchor: { msg: ChatMessage; idx: number; ts: number } | null = null;
+            if (Number.isFinite(refTs)) {
+              for (const anchor of leadAnchors) {
+                if (anchor.ts <= refTs + 15_000 && refTs - anchor.ts <= 6 * 60 * 60 * 1000) {
+                  if (!bestAnchor || anchor.ts >= bestAnchor.ts) {
+                    bestAnchor = anchor;
+                  }
+                }
+              }
+            }
+            if (!bestAnchor) {
+              for (let j = i - 1; j >= 0; j--) {
+                if (isLeadAnchorMsg(messages[j])) {
+                  bestAnchor = { msg: messages[j], idx: j, ts: 0 };
+                  break;
+                }
+                if (messages[j].role === 'user') break;
+              }
+            }
+            if (bestAnchor) {
+              const list = childrenByLeadId.get(bestAnchor.msg.id) ?? [];
+              list.push(m);
+              childrenByLeadId.set(bestAnchor.msg.id, list);
+              attachedChildIds.add(m.id);
+            }
+          }
+
+          return messages.map((msg, msgIdx) => {
+          if (attachedChildIds.has(msg.id)) return null;
           const isUser = msg.role === 'user';
+          const childReplies = childrenByLeadId.get(msg.id) ?? [];
           const prevUserText = (() => {
             if (isUser) return msg.content;
             for (let i = msgIdx - 1; i >= 0; i--) {
@@ -1432,6 +1490,197 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                   </button>
                 </div>
 
+                {/* Nested Executor Replies Thread under this Lead Message */}
+                {childReplies.length > 0 && (() => {
+                  const activeChildren = childReplies.filter((cm) => {
+                    const ct = cm.taskId ? taskById.get(cm.taskId) : null;
+                    return Boolean(ct && isTaskActiveStatus(ct.status));
+                  }).length;
+                  const doneChildren = childReplies.filter((cm) => {
+                    const ct = cm.taskId ? taskById.get(cm.taskId) : null;
+                    return ct?.status === 'completed';
+                  }).length;
+                  const allExpanded = childReplies.every((cm) => {
+                    const ct = cm.taskId ? taskById.get(cm.taskId) : null;
+                    const defaultOpen = Boolean(ct && isTaskActiveStatus(ct.status));
+                    return expandedBranchIds[cm.id] ?? defaultOpen;
+                  });
+                  const toggleAllInThread = () => {
+                    const nextVal = !allExpanded;
+                    setExpandedBranchIds((prev) => {
+                      const copy = { ...prev };
+                      for (const cm of childReplies) copy[cm.id] = nextVal;
+                      return copy;
+                    });
+                  };
+
+                  return (
+                    <div className="mt-2 pt-2 border-t border-hub-border/60 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-[10px]">
+                        <span className="inline-flex items-center gap-1.5 font-semibold text-sky-300">
+                          <GitBranch className="w-3 h-3" />
+                          <span>
+                            Nhánh thực thi ({childReplies.length})
+                            {activeChildren > 0 ? ` · ${activeChildren} đang làm` : ''}
+                            {doneChildren > 0 ? ` · ${doneChildren} xong` : ''}
+                          </span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={toggleAllInThread}
+                          className="text-zinc-400 hover:text-zinc-100 transition"
+                        >
+                          {allExpanded ? 'Thu gọn hết' : 'Mở tất cả'}
+                        </button>
+                      </div>
+
+                      <div className="border-l-2 border-sky-500/30 pl-2.5 ml-1 space-y-1.5">
+                        {childReplies.map((cm) => {
+                          const childTask = cm.taskId ? taskById.get(cm.taskId) : null;
+                          const childTel = childTask ? deriveTaskTelemetry(childTask, nowMs, snapshots) : null;
+                          const childAgent = cm.agentId ?? childTask?.executorAgentId ?? 'executor';
+                          const childMood = childTel
+                            ? childTel.isActive
+                              ? childTel.mood
+                              : childTel.mood === 'error'
+                                ? 'error'
+                                : 'done'
+                            : 'done';
+                          const isOpen = expandedBranchIds[cm.id] ?? Boolean(childTel?.isActive);
+                          const headingTitle =
+                            childTask?.title ||
+                            cm.content.replace(/^\[[^\]]+\]\s*/, '').split('\n')[0].replace(/\*\*/g, '').slice(0, 72);
+
+                          return (
+                            <div
+                              key={cm.id}
+                              className={`rounded-xl border transition overflow-hidden ${
+                                childTel?.isActive
+                                  ? 'bg-hub-bg/90 border-sky-500/40'
+                                  : 'bg-hub-bg/65 border-hub-border/80'
+                              }`}
+                            >
+                              <div
+                                role="button"
+                                tabIndex={0}
+                                onClick={() =>
+                                  setExpandedBranchIds((prev) => ({ ...prev, [cm.id]: !isOpen }))
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    setExpandedBranchIds((prev) => ({ ...prev, [cm.id]: !isOpen }));
+                                  }
+                                }}
+                                className="px-2.5 py-1.5 flex items-center justify-between gap-2 cursor-pointer hover:bg-hub-card/60 transition"
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <AgentAvatar
+                                    agentId={childAgent}
+                                    mood={childMood}
+                                    size="xs"
+                                    role="exec"
+                                  />
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-1.5 text-[11px]">
+                                      <span className="font-semibold text-zinc-100 shrink-0">
+                                        {childAgent}
+                                      </span>
+                                      {childTel && (
+                                        <span
+                                          className={`px-1.5 py-0.2 rounded-full text-[9px] font-medium shrink-0 ${
+                                            childTel.isActive
+                                              ? 'bg-sky-500/20 text-sky-300'
+                                              : childTel.mood === 'error'
+                                                ? 'bg-rose-500/20 text-rose-300'
+                                                : 'bg-emerald-500/15 text-emerald-300'
+                                          }`}
+                                        >
+                                          {childTel.label}
+                                        </span>
+                                      )}
+                                      {childTel && (
+                                        <span className="font-mono text-[10px] text-zinc-400 shrink-0">
+                                          {formatDurationCompact(childTel.elapsedMs, childTel.isActive)}
+                                        </span>
+                                      )}
+                                      {cm.attachments && cm.attachments.length > 0 && (
+                                        <span className="text-[10px] text-sky-300 shrink-0">
+                                          • {cm.attachments.length} tệp
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="text-[11px] text-zinc-400 truncate">
+                                      {headingTitle}
+                                    </div>
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-1 shrink-0">
+                                  {childTask && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onSelectTask(childTask.id);
+                                      }}
+                                      className="p-1 rounded-md text-sky-400 hover:bg-sky-500/15 transition"
+                                      title="Mở Terminal / Git Diff của tác vụ này"
+                                    >
+                                      <Play className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                  {isOpen ? (
+                                    <ChevronUp className="w-3.5 h-3.5 text-zinc-400" />
+                                  ) : (
+                                    <ChevronDown className="w-3.5 h-3.5 text-zinc-400" />
+                                  )}
+                                </div>
+                              </div>
+
+                              {isOpen && (
+                                <div className="px-2.5 pb-2.5 pt-1.5 border-t border-hub-border/60 space-y-2 text-xs">
+                                  <MarkdownMessage
+                                    content={cm.content}
+                                    isStreaming={Boolean(childTel?.isActive)}
+                                  />
+                                  <ChatMediaList attachments={cm.attachments} isUser={false} />
+                                  <div className="flex items-center justify-end gap-2">
+                                    {childTask && (
+                                      <button
+                                        type="button"
+                                        onClick={() => onSelectTask(childTask.id)}
+                                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] text-sky-300 hover:bg-sky-500/15 transition"
+                                      >
+                                        <Play className="w-3 h-3" /> Xem Terminal & Diff
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleCopyMessage(cm.id, cm.content)}
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] text-zinc-400 hover:text-zinc-100 hover:bg-hub-card transition"
+                                    >
+                                      {copiedMsgId === cm.id ? (
+                                        <>
+                                          <Check className="w-3 h-3 text-emerald-300" /> Đã chép
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy className="w-3 h-3" /> Sao chép
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 {/* Inline Live Sub-task Card */}
                 {linkedTask && tel && (
                   <button
@@ -1468,7 +1717,8 @@ export const CenterChat: React.FC<CenterChatProps> = ({
               )}
             </div>
           );
-        })}
+        });
+        })()}
 
         {/* Live Lead Thinking Bubble before first text chunk arrives */}
         {showPendingLeadBubble && (
