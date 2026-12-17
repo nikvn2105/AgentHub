@@ -582,4 +582,108 @@ describe('MCP SDK Streamable HTTP, Lead/Critic CLI, Permissions & Hard Limits', 
     expect(overridden.task?.model).toBe('gpt-6.3-astra');
     expect(overridden.task?.reasoningEffort).toBe('low');
   });
+
+  it('uses OpenAI-strict Critic schema, adds --dangerously-skip-permissions for headless agy, and surfaces CLI errors instead of empty JSON errors', async () => {
+    const { CRITIC_JSON_SCHEMA, runCriticViaCli } = await import('../src/orchestrator/lead-critic-cli.js');
+    const { buildTaskInvocation } = await import('../src/agents/adapters.js');
+
+    // Every property in issues.items must be in required for OpenAI strict structured outputs
+    const itemProps = Object.keys(CRITIC_JSON_SCHEMA.properties.issues.items.properties);
+    expect(CRITIC_JSON_SCHEMA.properties.issues.items.required).toEqual(itemProps);
+
+    const agyInv = buildTaskInvocation(
+      {
+        id: 'agy',
+        name: 'AGY Agent',
+        provider: 'agy',
+        enabled: true,
+        poolGroup: null,
+        cliCommand: 'agy',
+        cliArgs: ['--output-format', 'stream-json'],
+        promptInput: 'stdin',
+        quotaProbeCommand: '',
+        cooldownUntil: null,
+        cooldownReason: null,
+        lastError: null,
+      },
+      'Review diff',
+      tmpDir,
+    );
+    expect(agyInv.args).toContain('--dangerously-skip-permissions');
+
+    // Nullable file/line from strict JSON schema normalize cleanly
+    const runner = new FakeCliRunner();
+    runner.responder = (_req, callbacks) => {
+      setTimeout(() => {
+        callbacks.onStdout(
+          JSON.stringify({
+            type: 'item.completed',
+            item: {
+              type: 'agent_message',
+              text: JSON.stringify({
+                verdict: 'request_changes',
+                summary: 'Missing null guard',
+                issues: [{ file: null, line: null, severity: 'medium', message: 'Check null input' }],
+              }),
+            },
+          }),
+        );
+        callbacks.onExit(0, null);
+      }, 5);
+    };
+    const codexProfile: AgentProfile = {
+      id: 'codex-5',
+      name: 'Codex #5',
+      provider: 'codex',
+      enabled: true,
+      poolGroup: 'codex-pool',
+      cliCommand: 'codex',
+      cliArgs: ['exec', '--full-auto'],
+      quotaProbeCommand: '',
+      cooldownUntil: null,
+      cooldownReason: null,
+      lastError: null,
+    };
+    const fakeTask = {
+      id: 'task_critic_test',
+      title: 'Test task',
+      prompt: 'Fix bug',
+      status: 'completed' as const,
+      repoPath: tmpDir,
+      handoffLoop: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      logs: [],
+      criticReviews: [],
+    };
+    const review = await runCriticViaCli({
+      criticProfile: codexProfile,
+      task: fakeTask,
+      diffText: '+const x = 1;',
+      recentLogs: [],
+      runner,
+      cwd: tmpDir,
+    });
+    expect(review.verdict).toBe('request_changes');
+    expect(review.issues).toEqual([{ file: undefined, line: undefined, severity: 'medium', message: 'Check null input' }]);
+
+    // Empty stdout + CLI turn.failed surfaces real error instead of "Unexpected end of JSON input"
+    runner.responder = (_req, callbacks) => {
+      setTimeout(() => {
+        callbacks.onStdout(JSON.stringify({ type: 'turn.failed', error: { message: 'quota exceeded' } }));
+        callbacks.onExit(1, null);
+      }, 5);
+    };
+    const failedReview = await runCriticViaCli({
+      criticProfile: codexProfile,
+      task: fakeTask,
+      diffText: '+const x = 1;',
+      recentLogs: [],
+      runner,
+      cwd: tmpDir,
+    });
+    expect(failedReview.verdict).toBe('comment');
+    expect(failedReview.summary).toContain('quota exceeded');
+    expect(failedReview.summary).not.toContain('Unexpected end of JSON input');
+  });
 });

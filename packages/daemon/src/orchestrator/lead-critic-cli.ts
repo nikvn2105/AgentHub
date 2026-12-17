@@ -55,8 +55,18 @@ export const CriticOutputSchema = z.object({
   summary: z.string().min(1),
   issues: z.array(
     z.object({
-      file: z.string().optional(),
-      line: z.number().int().positive().optional(),
+      file: z
+        .string()
+        .nullable()
+        .optional()
+        .transform((v) => (v && v.trim() ? v : undefined)),
+      line: z
+        .number()
+        .int()
+        .positive()
+        .nullable()
+        .optional()
+        .transform((v) => (typeof v === 'number' ? v : undefined)),
       severity: z.enum(['low', 'medium', 'high', 'critical']),
       message: z.string().min(1),
     }),
@@ -65,24 +75,26 @@ export const CriticOutputSchema = z.object({
 
 export type ParsedCriticOutput = z.infer<typeof CriticOutputSchema>;
 
-const CRITIC_JSON_SCHEMA = {
+// OpenAI strict structured outputs require every key in `properties` to be listed in `required`
+// (optional fields use nullable types) and disallow unsupported keywords like minLength/minimum.
+export const CRITIC_JSON_SCHEMA = {
   type: 'object',
   required: ['verdict', 'summary', 'issues'],
   additionalProperties: false,
   properties: {
     verdict: { type: 'string', enum: ['approve', 'request_changes', 'comment'] },
-    summary: { type: 'string', minLength: 1 },
+    summary: { type: 'string' },
     issues: {
       type: 'array',
       items: {
         type: 'object',
-        required: ['severity', 'message'],
+        required: ['file', 'line', 'severity', 'message'],
         additionalProperties: false,
         properties: {
-          file: { type: 'string' },
-          line: { type: 'integer', minimum: 1 },
+          file: { type: ['string', 'null'] },
+          line: { type: ['integer', 'null'] },
           severity: { type: 'string', enum: ['low', 'medium', 'high', 'critical'] },
-          message: { type: 'string', minLength: 1 },
+          message: { type: 'string' },
         },
       },
     },
@@ -92,6 +104,7 @@ const CRITIC_JSON_SCHEMA = {
 export function extractTextAndSessionFromCliLine(line: string): {
   text?: string;
   sessionId?: string;
+  error?: string;
 } {
   const trimmed = line.trim();
   if (!trimmed) return {};
@@ -108,6 +121,17 @@ export function extractTextAndSessionFromCliLine(line: string): {
       sessionId = obj.conversation_id.trim();
     }
 
+    // Codex error / turn.failed events
+    if (obj.type === 'error' && typeof obj.message === 'string' && obj.message.trim()) {
+      return { sessionId, error: obj.message.trim() };
+    }
+    if (obj.type === 'turn.failed' && obj.error && typeof obj.error === 'object') {
+      const msg = (obj.error as Record<string, unknown>).message;
+      if (typeof msg === 'string' && msg.trim()) {
+        return { sessionId, error: msg.trim() };
+      }
+    }
+
     // AGY stream-json events: init, step_update (agent_response), result
     if (obj.event === 'result' && obj.result && typeof obj.result === 'object') {
       const resObj = obj.result as Record<string, unknown>;
@@ -118,8 +142,11 @@ export function extractTextAndSessionFromCliLine(line: string): {
       if (resObj.structured_output && typeof resObj.structured_output === 'object') {
         return { text: JSON.stringify(resObj.structured_output), sessionId: convId };
       }
-      if (typeof resObj.response === 'string') {
+      if (typeof resObj.response === 'string' && resObj.response.trim()) {
         return { text: resObj.response, sessionId: convId };
+      }
+      if (typeof resObj.error === 'string' && resObj.error.trim()) {
+        return { sessionId: convId, error: resObj.error.trim() };
       }
       return { sessionId: convId };
     }
@@ -283,16 +310,28 @@ export async function runCriticViaCli(params: {
       if (agentToken) invocation.env.AGENTHUB_AGENT_TOKEN = agentToken;
 
       const outputChunks: string[] = [];
+      const stderrChunks: string[] = [];
+      const cliErrors: string[] = [];
+      let exitCode: number | null = null;
       const runId = `critic_${task.id}_${task.handoffLoop}_${attempt}_${crypto.randomBytes(3).toString('hex')}`;
       await new Promise<void>((resolve) => {
         runner.spawnTask(runId, invocation, {
           onStdout: (line) => {
             const extracted = extractTextAndSessionFromCliLine(line);
             if (extracted.text) outputChunks.push(extracted.text);
+            if (extracted.error) cliErrors.push(extracted.error);
           },
-          onStderr: () => {},
-          onError: () => {},
-          onExit: () => resolve(),
+          onStderr: (line) => {
+            const trimmed = line.trim();
+            if (trimmed) stderrChunks.push(trimmed);
+          },
+          onError: (err) => {
+            cliErrors.push(err.message);
+          },
+          onExit: (code) => {
+            exitCode = code;
+            resolve();
+          },
         });
       });
 
@@ -310,7 +349,13 @@ export async function runCriticViaCli(params: {
           reviewedAt: new Date().toISOString(),
         };
       }
-      lastError = parsed.error;
+      const diagError =
+        cliErrors.at(-1) ||
+        stderrChunks.slice(-3).join(' | ') ||
+        (outputChunks.length === 0 && exitCode !== null && exitCode !== 0
+          ? `CLI thoát với mã lỗi ${exitCode} và không có output`
+          : '');
+      lastError = diagError ? diagError.slice(0, 320) : parsed.error;
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
     } finally {

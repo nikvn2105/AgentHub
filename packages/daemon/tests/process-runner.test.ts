@@ -151,10 +151,15 @@ describe('Local CLI process lifecycle', () => {
     }, prompt, cwd);
     expect(existingClaude.args).toEqual(['--print', '--output-format', 'stream-json', '--verbose']);
     expect(existingClaude.stdin).toBe(prompt);
-    expect(buildTaskInvocation(agy, prompt, cwd).args).toEqual(['--output-format', 'stream-json']);
+    expect(buildTaskInvocation(agy, prompt, cwd).args).toEqual([
+      '--output-format',
+      'stream-json',
+      '--dangerously-skip-permissions',
+    ]);
     expect(buildTaskInvocation({ ...agy, cliArgs: ['run'], promptInput: undefined }, prompt, cwd).args).toEqual([
       '--output-format',
       'stream-json',
+      '--dangerously-skip-permissions',
     ]);
     expect(buildTaskInvocation({ ...agy, promptInput: 'stdin' }, prompt, cwd).stdin).toBe(prompt);
     const env = buildIsolatedEnv({ ...codex, env: { OPENAI_API_KEY: 'explicit' } }, {

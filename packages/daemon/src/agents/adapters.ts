@@ -191,6 +191,13 @@ export function buildTaskInvocation(
     if (!hasFormat) {
       args.push('--output-format', 'stream-json');
     }
+    const hasPermissionMode =
+      args.includes('--dangerously-skip-permissions') ||
+      args.includes('--mode') ||
+      args.some((arg) => arg.startsWith('--mode='));
+    if (!hasPermissionMode) {
+      args.push('--dangerously-skip-permissions');
+    }
   }
   return {
     command: profile.cliCommand,
