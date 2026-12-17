@@ -17,14 +17,30 @@
     position: fixed;
     inset: 0;
     width: 100%;
-    height: var(--app-h, 100dvh);
+    height: 100%;
     overflow: hidden;
     background-color: #0B0D12;
   }
 
-  @media all and (display-mode: standalone) {
+  /* Fix iOS Safari standalone PWA bottom chin-gap (must set 100vh on html, body AND #root) */
+  @media all and (display-mode: standalone), all and (display-mode: fullscreen) {
+    html,
+    body {
+      height: 100vh !important;
+      min-height: 100vh !important;
+    }
+
+    #root {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      bottom: auto;
+      height: var(--kb-h, 100vh) !important;
+    }
+
     .pwa-safe-top {
-      padding-top: env(safe-area-inset-top, 0px) !important;
+      padding-top: calc(env(safe-area-inset-top, 0px) + 12px) !important;
     }
   }
 

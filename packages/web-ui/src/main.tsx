@@ -11,23 +11,25 @@ if ('serviceWorker' in navigator) {
   });
 }
 
-// Keep standalone iOS PWA flush with the exact visual viewport (never overshoots or clips MobileNav)
+// Only override standalone 100vh while iOS software keyboard is actually open
 (() => {
   const nav = navigator as Navigator & { standalone?: boolean };
   const isStandalone =
     window.matchMedia?.('(display-mode: standalone)').matches || nav.standalone === true;
-  if (!isStandalone) return;
+  if (!isStandalone || !window.visualViewport) return;
 
-  const applyAppHeight = () => {
-    const vvH = window.visualViewport?.height;
-    const h = typeof vvH === 'number' && vvH > 120 ? Math.round(vvH) : window.innerHeight;
-    document.documentElement.style.setProperty('--app-h', `${h}px`);
+  const syncKeyboardHeight = () => {
+    const vvH = window.visualViewport?.height ?? window.innerHeight;
+    if (vvH > 120 && vvH < window.innerHeight - 120) {
+      document.documentElement.style.setProperty('--kb-h', `${Math.round(vvH)}px`);
+    } else {
+      document.documentElement.style.removeProperty('--kb-h');
+    }
   };
 
-  applyAppHeight();
-  window.addEventListener('resize', applyAppHeight);
-  window.addEventListener('orientationchange', () => window.setTimeout(applyAppHeight, 150));
-  window.visualViewport?.addEventListener('resize', applyAppHeight);
+  syncKeyboardHeight();
+  window.visualViewport.addEventListener('resize', syncKeyboardHeight);
+  window.addEventListener('orientationchange', () => window.setTimeout(syncKeyboardHeight, 150));
 })();
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
