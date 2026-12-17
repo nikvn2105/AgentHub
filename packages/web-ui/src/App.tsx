@@ -4,10 +4,12 @@ import {
   Settings,
   Smartphone,
   OctagonAlert,
-  Wifi,
-  WifiOff,
   BarChart3,
   Bell,
+  PanelLeft,
+  PanelRight,
+  PanelLeftOpen,
+  PanelRightOpen,
 } from 'lucide-react';
 import { ChatAttachment, ChatMessage, HubSettings, WsEvent } from '@agenthub/shared';
 import {
@@ -42,6 +44,44 @@ export const App: React.FC = () => {
   const [pushSubscribed, setPushSubscribed] = useState<boolean>(
     () => typeof Notification !== 'undefined' && Notification.permission === 'granted',
   );
+  const [leftPanelOpen, setLeftPanelOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('agenthub_left_open') !== '0';
+    } catch {
+      return true;
+    }
+  });
+  const [rightPanelOpen, setRightPanelOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('agenthub_right_open') !== '0';
+    } catch {
+      return true;
+    }
+  });
+
+  const toggleLeftPanel = () => {
+    setLeftPanelOpen((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('agenthub_left_open', next ? '1' : '0');
+      } catch {
+        // ignore storage error
+      }
+      return next;
+    });
+  };
+
+  const toggleRightPanel = () => {
+    setRightPanelOpen((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('agenthub_right_open', next ? '1' : '0');
+      } catch {
+        // ignore storage error
+      }
+      return next;
+    });
+  };
   const [manualPairCode, setManualPairCode] = useState('');
   const [hasOlderChat, setHasOlderChat] = useState(true);
   const [loadingOlderChat, setLoadingOlderChat] = useState(false);
@@ -466,84 +506,105 @@ export const App: React.FC = () => {
 
   const selectedTask = state.tasks.find((t) => t.id === selectedTaskId) ?? state.tasks[0] ?? null;
   const pendingApprovals = state.approvals.filter((a) => a.status === 'pending');
+  const activeTaskCount = state.tasks.filter(
+    (t) => t.status === 'running' || t.status === 'fixing' || t.status === 'reviewing' || t.status === 'queued',
+  ).length;
 
   return (
-    <div className="h-full flex flex-col bg-hub-bg text-slate-100 overflow-hidden">
-      {/* Top Bar */}
-      <header className="h-12 px-3 sm:px-4 border-b border-hub-border bg-hub-panel flex items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-2.5">
-          <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-500 to-emerald-500 flex items-center justify-center">
-            <Cpu className="w-4 h-4 text-white" />
+    <div className="h-full flex flex-col bg-hub-bg text-zinc-100 overflow-hidden">
+      {/* Slim Linear 44px Top Bar */}
+      <header className="h-11 px-2.5 sm:px-3.5 border-b border-hub-border bg-hub-panel flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          {view === 'command' && (
+            <button
+              type="button"
+              onClick={toggleLeftPanel}
+              className={`hidden md:inline-flex p-1.5 rounded-lg transition ${
+                leftPanelOpen
+                  ? 'text-zinc-200 bg-hub-card hover:bg-zinc-800'
+                  : 'text-zinc-400 hover:text-zinc-100 hover:bg-hub-card'
+              }`}
+              title={leftPanelOpen ? 'Thu gọn bảng Quota bên trái' : 'Mở bảng Quota bên trái'}
+            >
+              <PanelLeft className="w-3.5 h-3.5" />
+            </button>
+          )}
+          <div className="w-6 h-6 rounded-lg bg-gradient-to-br from-sky-500 to-emerald-500 flex items-center justify-center shrink-0">
+            <Cpu className="w-3.5 h-3.5 text-white" />
           </div>
-          <span className="font-bold text-sm tracking-tight">AgentHub</span>
+          <span className="font-semibold text-xs sm:text-sm tracking-tight truncate">AgentHub</span>
           <span
-            className={`hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] border ${
-              wsConnected
-                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+            className={`w-2 h-2 rounded-full shrink-0 ${
+              wsConnected ? 'bg-emerald-400' : 'bg-rose-500 animate-pulse'
             }`}
-          >
-            {wsConnected ? <Wifi className="w-3 h-3" /> : <WifiOff className="w-3 h-3" />}
+            title={wsConnected ? 'Trực tuyến (WebSocket đã kết nối)' : 'Mất kết nối daemon'}
+          />
+          <span className="hidden lg:inline text-[11px] text-zinc-400">
             {wsConnected ? 'Trực tuyến' : 'Mất kết nối'}
           </span>
         </div>
 
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setView('command')}
-            className={`px-2.5 py-1 rounded-lg text-xs font-medium ${
-              view === 'command'
-                ? 'bg-blue-600 text-white'
-                : 'text-slate-300 hover:bg-hub-card'
-            }`}
-          >
-            Điều phối
-          </button>
-          <button
-            type="button"
-            onClick={() => setView('insights')}
-            className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1 ${
-              view === 'insights'
-                ? 'bg-blue-600 text-white'
-                : 'text-slate-300 hover:bg-hub-card'
-            }`}
-            title="Lịch hẹn tự động & Thống kê hiệu suất"
-          >
-            <BarChart3 className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Lịch & TK</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setView('settings')}
-            className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1 ${
-              view === 'settings'
-                ? 'bg-blue-600 text-white'
-                : 'text-slate-300 hover:bg-hub-card'
-            }`}
-          >
-            <Settings className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Cài đặt</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setView('remote')}
-            className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1 ${
-              view === 'remote'
-                ? 'bg-blue-600 text-white'
-                : 'text-slate-300 hover:bg-hub-card'
-            }`}
-          >
-            <Smartphone className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">iPhone QR</span>
-          </button>
+        <div className="flex items-center gap-1">
+          <div className="inline-flex items-center rounded-lg bg-hub-bg/80 border border-hub-border p-0.5">
+            <button
+              type="button"
+              onClick={() => setView('command')}
+              className={`px-2 sm:px-2.5 py-1 rounded-md text-xs font-medium transition ${
+                view === 'command'
+                  ? 'bg-hub-card text-white shadow-sm'
+                  : 'text-zinc-400 hover:text-zinc-100'
+              }`}
+            >
+              Điều phối
+            </button>
+            <button
+              type="button"
+              onClick={() => setView('insights')}
+              className={`px-2 sm:px-2.5 py-1 rounded-md text-xs font-medium flex items-center gap-1 transition ${
+                view === 'insights'
+                  ? 'bg-hub-card text-white shadow-sm'
+                  : 'text-zinc-400 hover:text-zinc-100'
+              }`}
+              title="Lịch hẹn tự động & Thống kê hiệu suất"
+            >
+              <BarChart3 className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Lịch & TK</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setView('settings')}
+              className={`px-2 sm:px-2.5 py-1 rounded-md text-xs font-medium flex items-center gap-1 transition ${
+                view === 'settings'
+                  ? 'bg-hub-card text-white shadow-sm'
+                  : 'text-zinc-400 hover:text-zinc-100'
+              }`}
+              title="Cài đặt Agent & Hệ thống"
+            >
+              <Settings className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Cài đặt</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setView('remote')}
+              className={`px-2 sm:px-2.5 py-1 rounded-md text-xs font-medium flex items-center gap-1 transition ${
+                view === 'remote'
+                  ? 'bg-hub-card text-white shadow-sm'
+                  : 'text-zinc-400 hover:text-zinc-100'
+              }`}
+              title="Ghép nối iPhone QR & Shell PIN"
+            >
+              <Smartphone className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">iPhone</span>
+            </button>
+          </div>
+
           <button
             type="button"
             onClick={() => void handleQuickPushToggle()}
             className={`p-1.5 rounded-lg border transition ${
               pushSubscribed
-                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25'
-                : 'bg-hub-card border-hub-border text-slate-300 hover:text-blue-300 hover:border-blue-500/40'
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20'
+                : 'bg-hub-bg/80 border-hub-border text-zinc-400 hover:text-sky-300 hover:border-sky-500/40'
             }`}
             title={
               pushSubscribed
@@ -553,6 +614,8 @@ export const App: React.FC = () => {
           >
             <Bell className="w-3.5 h-3.5" />
           </button>
+
+          {/* Contextual Safe Kill Switch: prominent when tasks are running, compact icon when idle */}
           <button
             type="button"
             onClick={handleKillSwitchClick}
@@ -560,22 +623,41 @@ export const App: React.FC = () => {
             onPointerUp={handleKillHoldCancel}
             onPointerLeave={handleKillHoldCancel}
             onPointerCancel={handleKillHoldCancel}
-            className={`ml-1 px-2.5 py-1 rounded-lg text-white text-xs font-semibold flex items-center gap-1 select-none transition ${
+            className={`px-2 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 select-none transition border ${
               killSwitchArmed
-                ? 'bg-rose-500 ring-2 ring-amber-300 animate-pulse'
-                : 'bg-rose-600 hover:bg-rose-500'
+                ? 'bg-rose-600 border-amber-300 text-white ring-2 ring-amber-300/60 animate-pulse'
+                : activeTaskCount > 0
+                  ? 'bg-rose-500/15 border-rose-500/40 text-rose-300 hover:bg-rose-600 hover:text-white'
+                  : 'bg-hub-bg/80 border-hub-border text-zinc-400 hover:text-rose-300 hover:border-rose-500/40'
             }`}
             title="Kill Switch: Giữ 1 giây hoặc bấm 2 lần để ngắt khẩn cấp toàn bộ tiến trình"
           >
-            <OctagonAlert className="w-3.5 h-3.5" />
-            <span>
-              {killHoldProgress > 0
-                ? `Giữ (${killHoldProgress}%)`
-                : killSwitchArmed
-                  ? 'Bấm lại để DỪNG TẤT CẢ'
-                  : 'Kill Switch'}
-            </span>
+            <OctagonAlert className="w-3.5 h-3.5 shrink-0" />
+            {killHoldProgress > 0 ? (
+              <span>Giữ {killHoldProgress}%</span>
+            ) : killSwitchArmed ? (
+              <span>Bấm lại DỪNG</span>
+            ) : activeTaskCount > 0 ? (
+              <span>{activeTaskCount} · Dừng</span>
+            ) : (
+              <span className="hidden lg:inline">Dừng tất cả</span>
+            )}
           </button>
+
+          {view === 'command' && (
+            <button
+              type="button"
+              onClick={toggleRightPanel}
+              className={`hidden md:inline-flex p-1.5 rounded-lg transition ${
+                rightPanelOpen
+                  ? 'text-zinc-200 bg-hub-card hover:bg-zinc-800'
+                  : 'text-zinc-400 hover:text-zinc-100 hover:bg-hub-card'
+              }`}
+              title={rightPanelOpen ? 'Thu gọn bảng Inspector bên phải' : 'Mở bảng Inspector bên phải'}
+            >
+              <PanelRight className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </header>
 
@@ -645,18 +727,47 @@ export const App: React.FC = () => {
 
         {view === 'command' && (
           <>
-            {/* Desktop 3-column Command Center */}
-            <div className="hidden md:grid md:grid-cols-[290px_1fr_360px] h-full overflow-hidden">
-              <LeftSidebar
-                settings={state.settings}
-                profiles={state.profiles}
-                snapshots={state.snapshots}
-                tasks={state.tasks}
-                selectedTaskId={selectedTask?.id ?? null}
-                onSelectTask={setSelectedTaskId}
-                onRefreshQuota={handleRefreshQuota}
-                onUpdateSettings={handleUpdateSettings}
-              />
+            {/* Desktop Collapsible 3-column Command Center */}
+            <div
+              className="hidden md:grid h-full overflow-hidden"
+              style={{
+                gridTemplateColumns: `${leftPanelOpen ? '265px' : '40px'} minmax(0, 1fr) ${rightPanelOpen ? '350px' : '40px'}`,
+              }}
+            >
+              {leftPanelOpen ? (
+                <LeftSidebar
+                  settings={state.settings}
+                  profiles={state.profiles}
+                  snapshots={state.snapshots}
+                  tasks={state.tasks}
+                  selectedTaskId={selectedTask?.id ?? null}
+                  onSelectTask={setSelectedTaskId}
+                  onRefreshQuota={handleRefreshQuota}
+                  onUpdateSettings={handleUpdateSettings}
+                  onCollapse={toggleLeftPanel}
+                />
+              ) : (
+                <aside className="h-full bg-hub-panel border-r border-hub-border flex flex-col items-center py-2.5 gap-3 select-none">
+                  <button
+                    type="button"
+                    onClick={toggleLeftPanel}
+                    className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-hub-card transition"
+                    title="Mở bảng Repos & Quota bên trái"
+                  >
+                    <PanelLeftOpen className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={toggleLeftPanel}
+                    className="text-[10px] font-semibold uppercase tracking-widest text-zinc-500 hover:text-zinc-200 transition"
+                    style={{ writingMode: 'vertical-rl' }}
+                    title="Mở bảng Repos & Quota"
+                  >
+                    Quota · Repo
+                  </button>
+                </aside>
+              )}
+
               <CenterChat
                 settings={state.settings}
                 profiles={state.profiles}
@@ -673,17 +784,49 @@ export const App: React.FC = () => {
                 onSelectProject={handleSelectProject}
                 onUpdateSettings={handleUpdateSettings}
                 onResolveApproval={handleResolveApproval}
-                onSelectTask={setSelectedTaskId}
+                onSelectTask={(id) => {
+                  setSelectedTaskId(id);
+                  if (!rightPanelOpen) setRightPanelOpen(true);
+                }}
               />
-              <RightInspector
-                task={selectedTask}
-                tasks={state.tasks}
-                snapshots={state.snapshots}
-                onSelectTask={setSelectedTaskId}
-                onKillTask={handleKillTask}
-                onRefreshDiff={handleRefreshDiff}
-                onAskCritic={handleAskCritic}
-              />
+
+              {rightPanelOpen ? (
+                <RightInspector
+                  task={selectedTask}
+                  tasks={state.tasks}
+                  snapshots={state.snapshots}
+                  onSelectTask={setSelectedTaskId}
+                  onKillTask={handleKillTask}
+                  onRefreshDiff={handleRefreshDiff}
+                  onAskCritic={handleAskCritic}
+                  onCollapse={toggleRightPanel}
+                />
+              ) : (
+                <aside className="h-full bg-hub-panel border-l border-hub-border flex flex-col items-center py-2.5 gap-3 select-none">
+                  <button
+                    type="button"
+                    onClick={toggleRightPanel}
+                    className="relative p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-hub-card transition"
+                    title="Mở bảng Terminal / Git Diff bên phải"
+                  >
+                    <PanelRightOpen className="w-4 h-4" />
+                    {activeTaskCount > 0 && (
+                      <span className="absolute -top-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-sky-500 text-white text-[9px] font-bold flex items-center justify-center">
+                        {activeTaskCount}
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={toggleRightPanel}
+                    className="text-[10px] font-semibold uppercase tracking-widest text-zinc-500 hover:text-zinc-200 transition"
+                    style={{ writingMode: 'vertical-rl' }}
+                    title="Mở bảng Terminal / Git Diff"
+                  >
+                    Tác vụ · Diff
+                  </button>
+                </aside>
+              )}
             </div>
 
             {/* Mobile-first PWA Layout */}

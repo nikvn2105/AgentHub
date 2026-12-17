@@ -8,6 +8,7 @@ import { QuotaSnapshot, TaskRecord } from '@agenthub/shared';
 import { createAgentHubServer, AgentHubServerContext } from '../src/server/app.js';
 import { computeAnalyticsSummary } from '../src/observability/analytics.js';
 import { TaskSchedulerService } from '../src/orchestrator/scheduler-service.js';
+import { parseClaudeStreamLine, parseProviderProbeOutput } from '../src/quota/parsers.js';
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -301,5 +302,57 @@ describe('Full 8-Item Upgrade Suite', () => {
     const pushJson = (await pushRes.json()) as { sent: number; failed: number };
     expect(pushJson.sent).toBe(0);
     expect(pushJson.failed).toBe(0);
+  });
+
+  it('parses AGY Gemini-only weekly/5h quota (ignoring 3p Claude bucket) and Claude unifiedWindows (5h + 7d)', () => {
+    const agyRaw = JSON.stringify({
+      status: 'SUCCESS',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              buckets: [
+                { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.4267, reset_time: '2026-12-22T12:00:06Z' },
+                { id: 'gemini-5h', window: '5h', remaining_fraction: 0.7189, reset_time: '2026-12-17T04:50:11Z' },
+              ],
+            },
+            {
+              name: 'Claude and GPT models',
+              buckets: [
+                { id: '3p-weekly', window: 'weekly', remaining_fraction: 0, reset_time: '2026-12-23T00:54:46Z' },
+                { id: '3p-5h', window: '5h', disabled: true, remaining_fraction: 1 },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    const agySnap = parseProviderProbeOutput('agy', 'agy', agyRaw, 'probe');
+    expect(agySnap.status).toBe('ok');
+    expect(agySnap.primaryRemainingPct).toBe(71.9);
+    expect(agySnap.secondaryRemainingPct).toBe(42.7);
+    expect(agySnap.secondary?.resetsAt).toBe('2026-12-22T12:00:06Z');
+
+    const claudeLine = JSON.stringify({
+      type: 'rate_limit_event',
+      rate_limit_info: {
+        status: 'allowed_warning',
+        resetsAt: 1797552000,
+        rateLimitType: 'seven_day',
+        utilization: 0.9,
+        unifiedWindows: {
+          five_hour: { utilization: 0.12, resetsAt: 1797489000, status: 'allowed' },
+          seven_day: { utilization: 0.9, resetsAt: 1797552000, status: 'allowed_warning' },
+        },
+      },
+    });
+    const claudeSnap = parseClaudeStreamLine('claude', claudeLine, null, 'live_stream');
+    expect(claudeSnap).not.toBeNull();
+    expect(claudeSnap!.primaryUsedPct).toBe(12);
+    expect(claudeSnap!.primaryRemainingPct).toBe(88);
+    expect(claudeSnap!.secondaryUsedPct).toBe(90);
+    expect(claudeSnap!.secondaryRemainingPct).toBe(10);
   });
 });

@@ -509,6 +509,40 @@ export function parseClaudeStreamLine(
           : null;
     const limitType = typeof info.rateLimitType === 'string' ? info.rateLimitType : '';
 
+    // Parse unifiedWindows first when present — Claude Code reports BOTH five_hour and seven_day here
+    const unified = info.unifiedWindows as Record<string, unknown> | undefined;
+    const parseUnifiedWin = (
+      rawWin: unknown,
+      label: '5h' | '7d',
+      windowMinutes: number,
+    ): QuotaWindow | null => {
+      if (!rawWin || typeof rawWin !== 'object') return null;
+      const w = rawWin as Record<string, unknown>;
+      const rawUtil = typeof w.utilization === 'number' && Number.isFinite(w.utilization) ? w.utilization : null;
+      const wStatus = typeof w.status === 'string' ? w.status : '';
+      const pct =
+        rawUtil !== null
+          ? clampPct(rawUtil <= 1 ? rawUtil * 100 : rawUtil)
+          : wStatus === 'rejected'
+            ? 100
+            : null;
+      if (pct === null) return null;
+      return {
+        label,
+        usedPct: pct,
+        remainingPct: clampPct(100 - pct),
+        windowMinutes,
+        resetsAt: parseResetTimestamp(w.resetsAt ?? w.resets_at),
+      };
+    };
+
+    if (unified && typeof unified === 'object') {
+      const fiveHour = parseUnifiedWin(unified.five_hour ?? unified.fiveHour, '5h', 300);
+      const sevenDay = parseUnifiedWin(unified.seven_day ?? unified.sevenDay, '7d', 10080);
+      if (fiveHour) primary = fiveHour;
+      if (sevenDay) secondary = sevenDay;
+    }
+
     if (utilization !== null) {
       const isWeekly = limitType.startsWith('seven_day');
       const win: QuotaWindow = {
@@ -771,19 +805,27 @@ function parseAgyUsageJson(
   const groups = Array.isArray(data?.groups) ? (data.groups as Array<Record<string, unknown>>) : null;
   if (!groups || groups.length === 0) return null;
 
+  // Prefer native Gemini Models group for AGY so third-party (Claude/GPT) buckets never overwrite AGY's Gemini quota.
+  const geminiGroups = groups.filter((g) => {
+    const gName = typeof g.name === 'string' ? g.name : '';
+    const buckets = Array.isArray(g.buckets) ? (g.buckets as Array<Record<string, unknown>>) : [];
+    return (
+      /gemini/i.test(gName) ||
+      buckets.some((b) => typeof b.id === 'string' && /^gemini[-_]/i.test(b.id))
+    );
+  });
+  const targetGroups = geminiGroups.length > 0 ? geminiGroups : groups;
+
   let min5hRem: number | null = null;
   let min5hReset: string | null = null;
   let minWeeklyRem: number | null = null;
   let minWeeklyReset: string | null = null;
-  const groupSummaries: string[] = [];
 
-  for (const g of groups) {
-    const gName = typeof g.name === 'string' ? g.name : 'Group';
+  for (const g of targetGroups) {
     const buckets = Array.isArray(g.buckets) ? (g.buckets as Array<Record<string, unknown>>) : [];
-    let g5h: number | null = null;
-    let gWeekly: number | null = null;
 
     for (const b of buckets) {
+      if (b.disabled === true) continue;
       const win = String(b.window ?? '').toLowerCase();
       const frac = typeof b.remaining_fraction === 'number' ? b.remaining_fraction : null;
       if (frac === null || !Number.isFinite(frac)) continue;
@@ -792,24 +834,17 @@ function parseAgyUsageJson(
       const resetTime = typeof b.reset_time === 'string' && b.reset_time ? b.reset_time : null;
 
       if (win === '5h') {
-        g5h = remPct;
         if (min5hRem === null || remPct < min5hRem) {
           min5hRem = remPct;
           min5hReset = resetTime;
         }
       } else if (win === 'weekly' || win === '7d') {
-        gWeekly = remPct;
         if (minWeeklyRem === null || remPct < minWeeklyRem) {
           minWeeklyRem = remPct;
           minWeeklyReset = resetTime;
         }
       }
     }
-
-    const parts: string[] = [];
-    if (g5h !== null) parts.push(`5h ${Math.round(g5h)}%`);
-    if (gWeekly !== null) parts.push(`7d ${Math.round(gWeekly)}%`);
-    if (parts.length > 0) groupSummaries.push(`${gName}: ${parts.join(' / ')}`);
   }
 
   if (min5hRem === null && minWeeklyRem === null) return null;

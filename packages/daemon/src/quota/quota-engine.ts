@@ -76,6 +76,105 @@ async function defaultProbeExecutor(
   }
 }
 
+async function probeClaudeOAuthUsage(
+  profile: AgentProfile,
+  previous: QuotaSnapshot | null,
+): Promise<QuotaSnapshot | null> {
+  if (process.env.VITEST) return null;
+  const configDir =
+    profile.env?.CLAUDE_CONFIG_DIR?.trim() ||
+    process.env.CLAUDE_CONFIG_DIR?.trim() ||
+    path.join(os.homedir(), '.claude');
+  const credPath = path.join(configDir, '.credentials.json');
+  if (!fs.existsSync(credPath)) return null;
+
+  let accessToken = '';
+  try {
+    const parsed = JSON.parse(fs.readFileSync(credPath, 'utf8')) as {
+      claudeAiOauth?: { accessToken?: string; expiresAt?: number };
+    };
+    const oauth = parsed.claudeAiOauth;
+    if (!oauth?.accessToken) return null;
+    if (typeof oauth.expiresAt === 'number' && oauth.expiresAt > 0 && oauth.expiresAt < Date.now() - 60_000) {
+      return null;
+    }
+    accessToken = oauth.accessToken;
+  } catch {
+    return null;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const res = await fetch('https://api.anthropic.com/api/oauth/usage', {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'anthropic-beta': 'oauth-2025-04-20',
+        'User-Agent': 'claude-code/2.1',
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      five_hour?: { utilization?: number | null; resets_at?: string | null } | null;
+      seven_day?: { utilization?: number | null; resets_at?: string | null } | null;
+    };
+
+    const toWin = (
+      raw: { utilization?: number | null; resets_at?: string | null } | null | undefined,
+      label: '5h' | '7d',
+      windowMinutes: number,
+    ) => {
+      if (!raw || typeof raw.utilization !== 'number' || !Number.isFinite(raw.utilization)) return null;
+      const usedPct = Math.round(Math.max(0, Math.min(100, raw.utilization)) * 10) / 10;
+      return {
+        label,
+        usedPct,
+        remainingPct: Math.round((100 - usedPct) * 10) / 10,
+        windowMinutes,
+        resetsAt: typeof raw.resets_at === 'string' && raw.resets_at ? raw.resets_at : null,
+      };
+    };
+
+    const primary = toWin(data.five_hour, '5h', 300);
+    const secondary = toWin(data.seven_day, '7d', 10080);
+    if (!primary && !secondary) return null;
+
+    const nowIso = new Date().toISOString();
+    const isLimited =
+      (primary !== null && primary.usedPct >= 100) ||
+      (secondary !== null && secondary.usedPct >= 100);
+    const windows = [primary, secondary].filter((w): w is NonNullable<typeof w> => w !== null);
+    return {
+      agentId: profile.id,
+      status: isLimited ? 'rate_limited' : 'ok',
+      source: 'probe',
+      confidence: 'high',
+      observedAt: nowIso,
+      capturedAt: nowIso,
+      windows,
+      primary,
+      secondary,
+      primaryUsedPct: primary ? primary.usedPct : null,
+      primaryRemainingPct: primary ? primary.remainingPct : null,
+      secondaryUsedPct: secondary ? secondary.usedPct : null,
+      secondaryRemainingPct: secondary ? secondary.remainingPct : null,
+      resetsAt: primary?.resetsAt ?? secondary?.resetsAt ?? null,
+      tokenUsage: previous?.tokenUsage ?? {
+        inputTokens: 0,
+        cacheReadInputTokens: 0,
+        outputTokens: 0,
+        totalCostUsd: 0,
+      },
+      contextUsage: previous?.contextUsage ?? null,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export class HybridQuotaEngine {
   private cache = new Map<string, { snapshot: QuotaSnapshot; expiresAtMs: number }>();
   public readonly watcher: QuotaRealtimeWatcher;
@@ -221,6 +320,16 @@ export class HybridQuotaEngine {
           // Dispatch/post-check must not block on a CLI spawn; only an explicit live read waits.
           const job = this.refreshCodexRateLimits(profile);
           if (options.awaitLive) await job;
+        }
+      } else if (profile.provider === 'claude') {
+        const cached = this.cache.get(agentId);
+        if (options.forceRefresh || !cached || cached.expiresAtMs <= nowMs) {
+          const previous = cached?.snapshot ?? this.db.getLatestQuotaSnapshot(agentId);
+          const liveClaude = await probeClaudeOAuthUsage(profile, previous ?? null);
+          if (liveClaude) {
+            this.handleRealtimeSnapshot(liveClaude);
+            return liveClaude;
+          }
         }
       }
       const existing = this.cache.get(agentId)?.snapshot ?? this.db.getLatestQuotaSnapshot(agentId);

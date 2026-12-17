@@ -756,204 +756,221 @@ export const CenterChat: React.FC<CenterChatProps> = ({
         }
       }}
     >
-      {/* Top Role & Autonomy Controls */}
-      <div className="border-b border-hub-border bg-hub-panel/90 px-4 py-2.5 space-y-2.5 shrink-0">
-        {/* Project Session Switcher + New Project Session */}
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <div className="flex items-center gap-1.5 flex-1 min-w-[180px]">
-            <FolderGit2 className="w-4 h-4 text-emerald-400 shrink-0" />
-            <select
-              value={settings.activeRepoId ?? ''}
-              onChange={(e) => {
-                if (e.target.value) void onSelectProject(e.target.value);
-              }}
-              className="flex-1 rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100 truncate"
-            >
-              {settings.repos.length === 0 && (
-                <option value="">Chưa có dự án — bấm "+ Phiên mới"</option>
-              )}
-              {settings.repos.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.name}
-                </option>
-              ))}
-            </select>
-          </div>
-          <button
-            type="button"
-            onClick={() => setCreatingProject((v) => !v)}
-            className="px-2.5 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 font-medium flex items-center gap-1 shrink-0"
-          >
-            <FolderPlus className="w-3.5 h-3.5" /> Phiên mới
-          </button>
-          {settings.activeRepoId && (
+      {/* Single-Row Linear Top Controls + Floating Popover Sheet */}
+      <div className="relative z-20 border-b border-hub-border bg-hub-panel shrink-0">
+        <div className="px-2.5 sm:px-4 py-1.5 flex items-center justify-between gap-1.5 text-xs">
+          {/* Left: Project Switcher + New Project + Project Memory */}
+          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 min-w-0 max-w-[200px] sm:max-w-[260px]">
+              <FolderGit2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <select
+                value={settings.activeRepoId ?? ''}
+                onChange={(e) => {
+                  if (e.target.value) void onSelectProject(e.target.value);
+                }}
+                className="min-w-0 flex-1 rounded-md bg-hub-card/90 border border-hub-border px-2 py-1 text-xs font-medium text-zinc-100 truncate focus:outline-none focus:border-sky-500/60"
+              >
+                {settings.repos.length === 0 && (
+                  <option value="">Chưa có dự án...</option>
+                )}
+                {settings.repos.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name}
+                  </option>
+                ))}
+              </select>
+            </div>
             <button
               type="button"
-              onClick={() => setMemoryOpen((v) => !v)}
-              className={`px-2.5 py-1.5 rounded-lg border font-medium flex items-center gap-1 shrink-0 ${
-                memoryOpen
-                  ? 'bg-purple-600/25 border-purple-500/50 text-purple-200'
-                  : 'bg-hub-card hover:bg-hub-border/60 border-hub-border text-slate-200'
+              onClick={() => {
+                setCreatingProject((v) => !v);
+                setMemoryOpen(false);
+                setControlsExpanded(false);
+              }}
+              className={`px-2 py-1 rounded-md border font-medium flex items-center gap-1 shrink-0 transition ${
+                creatingProject
+                  ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-200'
+                  : 'bg-hub-bg/70 hover:bg-hub-card border-hub-border text-zinc-300 hover:text-emerald-300'
               }`}
-              title="Ghi nhớ dài hạn của dự án (tự nạp vào Lead & Executor kể cả sau /clear)"
+              title="Tạo dự án mới trong AgentHub/projects"
             >
-              <BookOpen className="w-3.5 h-3.5 text-purple-400" />
-              <span className="hidden sm:inline">Ghi nhớ</span>
+              <FolderPlus className="w-3.5 h-3.5 text-emerald-400" />
+              <span className="hidden sm:inline">Mới</span>
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setControlsExpanded((v) => !v)}
-            className="px-2.5 py-1.5 rounded-lg bg-hub-card hover:bg-hub-border/60 border border-hub-border text-slate-200 font-medium flex items-center gap-1 shrink-0"
-            title="Mở / thu gọn phần chọn Agent và chế độ"
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5 text-blue-400" />
-            <span className="hidden sm:inline">Agent</span>
-            {controlsExpanded ? (
-              <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
-            ) : (
-              <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+            {settings.activeRepoId && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMemoryOpen((v) => !v);
+                  setCreatingProject(false);
+                  setControlsExpanded(false);
+                }}
+                className={`px-2 py-1 rounded-md border font-medium flex items-center gap-1 shrink-0 transition ${
+                  memoryOpen
+                    ? 'bg-purple-500/20 border-purple-500/50 text-purple-200'
+                    : 'bg-hub-bg/70 hover:bg-hub-card border-hub-border text-zinc-300 hover:text-purple-200'
+                }`}
+                title="Ghi nhớ dài hạn của dự án (tự nạp vào Lead & Executor kể cả sau /clear)"
+              >
+                <BookOpen className="w-3.5 h-3.5 text-purple-400" />
+                <span className="hidden lg:inline">Ghi nhớ</span>
+              </button>
             )}
-          </button>
+          </div>
+
+          {/* Right: Inline Lead Context + Compact + Floating Config Toggle */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span className="hidden xl:inline-flex items-center gap-1 text-[11px] text-zinc-400 mr-1">
+              <strong className="text-sky-300 font-medium">{settings.leadAgentId}</strong>
+              <span>·</span>
+              <strong className="text-emerald-300 font-medium">{settings.executorTarget}</strong>
+            </span>
+
+            {leadContextInfo && (
+              <div className="inline-flex items-center rounded-md bg-hub-bg/90 border border-hub-border overflow-hidden text-[10px]">
+                <span
+                  className={`inline-flex items-center gap-1 px-1.5 py-1 font-mono ${leadContextInfo.toneClass}`}
+                  title={`Ngữ cảnh Lead (${settings.leadAgentId}): ${leadContextInfo.full}`}
+                >
+                  <Brain className="w-3 h-3" />
+                  <span>{leadContextInfo.short}</span>
+                </span>
+                <button
+                  type="button"
+                  disabled={compacting || sending}
+                  onClick={() => void handleCompactContext()}
+                  className={`inline-flex items-center gap-0.5 px-1.5 py-1 border-l border-hub-border font-medium transition disabled:opacity-40 ${
+                    (leadContextInfo.pct ?? 0) >= 65
+                      ? 'bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
+                      : 'text-zinc-300 hover:text-sky-200 hover:bg-hub-card'
+                  }`}
+                  title="Nén ngữ cảnh (/compact): tóm tắt phiên hiện tại & mở phiên Lead sạch"
+                >
+                  <Minimize2 className="w-2.5 h-2.5" />
+                  <span>{compacting ? '...' : 'Nén'}</span>
+                </button>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setControlsExpanded((v) => !v);
+                setCreatingProject(false);
+                setMemoryOpen(false);
+              }}
+              className={`px-2 py-1 rounded-md border font-medium flex items-center gap-1 shrink-0 transition ${
+                controlsExpanded
+                  ? 'bg-sky-500/15 border-sky-500/50 text-sky-200'
+                  : 'bg-hub-card/90 hover:bg-hub-border/70 border-hub-border text-zinc-200'
+              }`}
+              title={`Cấu hình Agent, Model & Chế độ (Lead: ${settings.leadAgentId} · Exec: ${settings.executorTarget} · ${AUTONOMY_MODES.find((m) => m.id === settings.autonomyMode)?.label ?? settings.autonomyMode})`}
+            >
+              {settings.agentAdminMode && (
+                <span className="w-1.5 h-1.5 rounded-full bg-rose-500 shrink-0" title="Chế độ Admin đang BẬT" />
+              )}
+              <SlidersHorizontal className="w-3.5 h-3.5 text-sky-400" />
+              <span className="hidden sm:inline">Cấu hình</span>
+              {controlsExpanded ? (
+                <ChevronUp className="w-3 h-3 text-zinc-400" />
+              ) : (
+                <ChevronDown className="w-3 h-3 text-zinc-400" />
+              )}
+            </button>
+          </div>
         </div>
 
-        {/* Compact Summary Bar when collapsed */}
-        {!controlsExpanded && (
-          <div className="space-y-1">
-            <button
-              type="button"
-              onClick={() => setControlsExpanded(true)}
-              className="w-full text-left flex items-center justify-between gap-2 px-2.5 py-1 rounded-lg bg-hub-bg/70 border border-hub-border text-[11px] text-slate-300 hover:border-blue-500/40"
-            >
-              <span className="truncate">
-                {settings.agentAdminMode && (
-                  <span className="mr-1.5 px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold">
-                    ADMIN
-                  </span>
-                )}
-                Lead: <strong className="text-blue-300">{settings.leadAgentId}</strong> • Exec:{' '}
-                <strong className="text-emerald-300">{settings.executorTarget}</strong> •{' '}
-                {AUTONOMY_MODES.find((m) => m.id === settings.autonomyMode)?.label ?? settings.autonomyMode}
-              </span>
-              <div className="flex items-center gap-1.5 shrink-0">
-                {leadContextInfo && (
-                  <>
-                    <span
-                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-hub-card/90 border border-hub-border font-mono text-[10px] ${leadContextInfo.toneClass}`}
-                      title={`Ngữ cảnh phiên Lead (${settings.leadAgentId}): ${leadContextInfo.full}${leadContextInfo.highWarning ? ' — Sắp đầy, bấm Nén hoặc gõ /compact' : ''}`}
-                    >
-                      <Brain className="w-3 h-3" />
-                      <span>{leadContextInfo.full}</span>
-                    </span>
-                    <span
-                      role="button"
-                      tabIndex={0}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void handleCompactContext();
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          void handleCompactContext();
-                        }
-                      }}
-                      className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] font-medium cursor-pointer transition ${
-                        (leadContextInfo.pct ?? 0) >= 65
-                          ? 'bg-amber-500/20 border-amber-500/50 text-amber-200 hover:bg-amber-500/30'
-                          : 'bg-hub-card border-hub-border text-slate-300 hover:text-blue-200 hover:border-blue-500/40'
-                      }`}
-                      title="Nén ngữ cảnh (/compact): Tóm tắt phiên hiện tại và mở phiên Lead mới gọn nhẹ"
-                    >
-                      <Minimize2 className="w-2.5 h-2.5" />
-                      {compacting ? 'Đang nén...' : 'Nén'}
-                    </span>
-                  </>
-                )}
-                <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              </div>
-            </button>
-            {leadContextInfo && leadContextInfo.pct !== null && (
-              <div className="h-1 w-full rounded-full bg-hub-bg overflow-hidden px-0.5">
-                <div
-                  className={`h-full rounded-full transition-all duration-300 ${leadContextInfo.barClass}`}
-                  style={{ width: `${Math.max(2, leadContextInfo.pct)}%` }}
-                />
-              </div>
-            )}
+        {/* Ultra-slim 2px Context Progress Line */}
+        {leadContextInfo && leadContextInfo.pct !== null && (
+          <div className="h-[2px] w-full bg-hub-bg overflow-hidden">
+            <div
+              className={`h-full transition-all duration-300 ${leadContextInfo.barClass}`}
+              style={{ width: `${Math.max(2, leadContextInfo.pct)}%` }}
+            />
           </div>
         )}
 
         {skillsMsg && (
-          <div className="text-[11px] text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 rounded-lg px-2.5 py-1">
+          <div className="px-3 py-1 text-[11px] text-emerald-300 bg-emerald-500/10 border-t border-emerald-500/30">
             {skillsMsg}
           </div>
         )}
 
-        {creatingProject && (
-          <form onSubmit={handleCreateProjectSubmit} className="flex items-center gap-2 text-xs">
-            <input
-              value={newProjectName}
-              onChange={(e) => setNewProjectName(e.target.value)}
-              placeholder="Nhập tên dự án (tự tạo thư mục trong AgentHub/projects)..."
-              className="flex-1 rounded-lg bg-hub-bg border border-emerald-500/50 px-2.5 py-1.5 text-slate-100 placeholder:text-slate-500"
-              autoFocus
-              required
+        {/* Floating Overlay Sheet (never pushes/jumps chat scroll!) */}
+        {(creatingProject || (memoryOpen && settings.activeRepoId) || controlsExpanded) && (
+          <>
+            <div
+              className="fixed inset-0 z-20 bg-black/40 backdrop-blur-[1px]"
+              onClick={() => {
+                setCreatingProject(false);
+                setMemoryOpen(false);
+                setControlsExpanded(false);
+              }}
             />
-            <button
-              type="submit"
-              disabled={submittingProject || !newProjectName.trim()}
-              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-semibold shrink-0"
-            >
-              {submittingProject ? 'Đang tạo...' : 'Tạo'}
-            </button>
-          </form>
-        )}
+            <div className="absolute left-0 right-0 top-full z-30 bg-hub-panel border-b border-hub-border shadow-2xl shadow-black/70 px-3.5 sm:px-4 py-3 max-h-[75vh] overflow-y-auto space-y-2.5">
+              {creatingProject && (
+                <form onSubmit={handleCreateProjectSubmit} className="flex items-center gap-2 text-xs">
+                  <input
+                    value={newProjectName}
+                    onChange={(e) => setNewProjectName(e.target.value)}
+                    placeholder="Nhập tên dự án (tự tạo thư mục trong AgentHub/projects)..."
+                    className="flex-1 rounded-lg bg-hub-bg border border-emerald-500/50 px-2.5 py-1.5 text-zinc-100 placeholder:text-zinc-500"
+                    autoFocus
+                    required
+                  />
+                  <button
+                    type="submit"
+                    disabled={submittingProject || !newProjectName.trim()}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-semibold shrink-0"
+                  >
+                    {submittingProject ? 'Đang tạo...' : 'Tạo'}
+                  </button>
+                </form>
+              )}
 
-        {memoryOpen && settings.activeRepoId && (
-          <div className="rounded-xl bg-hub-bg/85 border border-purple-500/40 p-2.5 space-y-2 text-xs">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-purple-200 font-semibold">
-                <BookOpen className="w-3.5 h-3.5 text-purple-400" />
-                <span>Ghi nhớ dài hạn của dự án</span>
-                {memoryUpdatedAt && (
-                  <span className="text-[10px] font-normal text-slate-400">
-                    • Cập nhật {new Date(memoryUpdatedAt).toLocaleString('vi-VN')}
-                  </span>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => setMemoryOpen(false)}
-                className="text-slate-400 hover:text-slate-200 text-[11px]"
-              >
-                Đóng
-              </button>
-            </div>
-            <textarea
-              value={memoryText}
-              onChange={(e) => setMemoryText(e.target.value)}
-              rows={4}
-              disabled={memoryLoading}
-              placeholder="Ghi quy ước kiến trúc, lệnh test, giới hạn môi trường, lưu ý quan trọng của dự án này... (Tự động nạp cho mọi Lead & Executor kể cả sau /clear hoặc đổi model)"
-              className="w-full rounded-lg bg-hub-card border border-hub-border px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 font-mono"
-            />
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] text-emerald-300 truncate">{memoryFeedback || ''}</span>
-              <button
-                type="button"
-                disabled={memorySaving || memoryLoading}
-                onClick={() => void handleSaveMemory()}
-                className="px-3 py-1 rounded-lg bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white text-xs font-semibold shrink-0"
-              >
-                {memorySaving ? 'Đang lưu...' : 'Lưu ghi nhớ'}
-              </button>
-            </div>
-          </div>
-        )}
+              {memoryOpen && settings.activeRepoId && (
+                <div className="space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-purple-200 font-semibold">
+                      <BookOpen className="w-3.5 h-3.5 text-purple-400" />
+                      <span>Ghi nhớ dài hạn của dự án</span>
+                      {memoryUpdatedAt && (
+                        <span className="text-[10px] font-normal text-zinc-400">
+                          • Cập nhật {new Date(memoryUpdatedAt).toLocaleString('vi-VN')}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setMemoryOpen(false)}
+                      className="text-zinc-400 hover:text-zinc-200 text-[11px]"
+                    >
+                      Đóng
+                    </button>
+                  </div>
+                  <textarea
+                    value={memoryText}
+                    onChange={(e) => setMemoryText(e.target.value)}
+                    rows={5}
+                    disabled={memoryLoading}
+                    placeholder="Ghi quy ước kiến trúc, lệnh test, giới hạn môi trường, lưu ý quan trọng của dự án này... (Tự động nạp cho mọi Lead & Executor kể cả sau /clear hoặc đổi model)"
+                    className="w-full rounded-lg bg-hub-bg border border-hub-border px-2.5 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 font-mono"
+                  />
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-emerald-300 truncate">{memoryFeedback || ''}</span>
+                    <button
+                      type="button"
+                      disabled={memorySaving || memoryLoading}
+                      onClick={() => void handleSaveMemory()}
+                      className="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white text-xs font-semibold shrink-0"
+                    >
+                      {memorySaving ? 'Đang lưu...' : 'Lưu ghi nhớ'}
+                    </button>
+                  </div>
+                </div>
+              )}
 
-        {controlsExpanded && (() => {
+              {controlsExpanded && (() => {
           const leadProf = profiles.find((p) => p.id === settings.leadAgentId);
           const leadProvider: AgentProvider = leadProf?.provider ?? 'codex';
           const execProf =
@@ -1187,14 +1204,17 @@ export const CenterChat: React.FC<CenterChatProps> = ({
               <button
                 type="button"
                 onClick={() => setControlsExpanded(false)}
-                className="px-2.5 py-1.5 rounded-lg text-slate-400 hover:text-slate-200 flex items-center gap-1"
+                className="px-2.5 py-1.5 rounded-lg text-zinc-400 hover:text-zinc-200 flex items-center gap-1"
               >
-                <ChevronUp className="w-3.5 h-3.5" /> Thu gọn
+                <ChevronUp className="w-3.5 h-3.5" /> Đóng
               </button>
             </div>
           </div>
           );
         })()}
+            </div>
+          </>
+        )}
       </div>
 
       {/* Pending Approval Banner / Cards */}
@@ -1612,7 +1632,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="p-3 flex items-center gap-2">
+        <form onSubmit={handleSubmit} className="p-2.5 sm:p-3">
           <input
             ref={fileInputRef}
             type="file"
@@ -1625,61 +1645,63 @@ export const CenterChat: React.FC<CenterChatProps> = ({
               e.target.value = '';
             }}
           />
-          <button
-            type="button"
-            onClick={() => setSlashPaletteOpen((v) => !v)}
-            className={`w-9 h-10 rounded-xl border font-mono text-sm font-bold shrink-0 flex items-center justify-center transition ${
-              slashPaletteOpen
-                ? 'bg-blue-600 border-blue-500 text-white'
-                : 'bg-hub-bg border-hub-border text-blue-300 hover:border-blue-500/50'
-            }`}
-            title="Mở danh sách lệnh nhanh /"
-          >
-            /
-          </button>
-          <button
-            type="button"
-            disabled={uploadingFiles}
-            onClick={() => fileInputRef.current?.click()}
-            className="w-9 h-10 rounded-xl border bg-hub-bg border-hub-border text-slate-300 hover:text-blue-300 hover:border-blue-500/50 disabled:opacity-40 shrink-0 flex items-center justify-center transition"
-            title="Đính kèm ảnh, video, âm thanh hoặc tệp (tối đa 50 MB)"
-          >
-            <Paperclip className="w-4 h-4" />
-          </button>
-          <input
-            ref={inputRef}
-            value={input}
-            onChange={(e) => {
-              setInput(e.target.value);
-              if (e.target.value.startsWith('/')) setSlashPaletteOpen(true);
-            }}
-            onPaste={(e) => {
-              const items = e.clipboardData?.files;
-              if (items && items.length > 0) {
-                e.preventDefault();
-                void handleFilesSelected(items);
+          <div className="rounded-2xl bg-hub-card border border-hub-border focus-within:border-sky-500/60 px-2 py-1.5 flex items-center gap-1.5 transition">
+            <button
+              type="button"
+              onClick={() => setSlashPaletteOpen((v) => !v)}
+              className={`w-8 h-8 rounded-xl font-mono text-sm font-bold shrink-0 flex items-center justify-center transition ${
+                slashPaletteOpen
+                  ? 'bg-sky-600 text-white'
+                  : 'bg-hub-bg text-sky-300 hover:bg-hub-border/70'
+              }`}
+              title="Mở danh sách lệnh nhanh /"
+            >
+              /
+            </button>
+            <button
+              type="button"
+              disabled={uploadingFiles}
+              onClick={() => fileInputRef.current?.click()}
+              className="w-8 h-8 rounded-xl text-zinc-400 hover:text-sky-300 hover:bg-hub-bg disabled:opacity-40 shrink-0 flex items-center justify-center transition"
+              title="Đính kèm ảnh, video, âm thanh hoặc tệp (tối đa 50 MB)"
+            >
+              <Paperclip className="w-4 h-4" />
+            </button>
+            <input
+              ref={inputRef}
+              value={input}
+              onChange={(e) => {
+                setInput(e.target.value);
+                if (e.target.value.startsWith('/')) setSlashPaletteOpen(true);
+              }}
+              onPaste={(e) => {
+                const items = e.clipboardData?.files;
+                if (items && items.length > 0) {
+                  e.preventDefault();
+                  void handleFilesSelected(items);
+                }
+              }}
+              placeholder={
+                sending
+                  ? 'Lead đang xử lý — nhập tiếp để xếp hàng đợi tự gửi...'
+                  : 'Nhắn với Lead Agent, dán ảnh hoặc gõ /...'
               }
-            }}
-            placeholder={
-              sending
-                ? 'Lead đang xử lý — nhập tiếp để xếp hàng đợi tự gửi...'
-                : 'Nhắn với Lead Agent, dán ảnh hoặc gõ /...'
-            }
-            className="flex-1 min-w-0 rounded-xl bg-hub-bg border border-hub-border px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
-          />
-          <button
-            type="submit"
-            disabled={uploadingFiles || (!input.trim() && pendingAttachments.length === 0)}
-            className={`px-4 py-2.5 rounded-xl disabled:opacity-40 text-white text-sm font-medium flex items-center gap-1.5 shrink-0 ${
-              sending
-                ? 'bg-indigo-600 hover:bg-indigo-500'
-                : 'bg-blue-600 hover:bg-blue-500'
-            }`}
-            title={sending ? 'Thêm vào hàng đợi để tự gửi ngay sau lượt này' : 'Gửi tin nhắn'}
-          >
-            <Send className="w-4 h-4" />
-            <span className="hidden sm:inline">{sending ? 'Xếp hàng' : 'Gửi'}</span>
-          </button>
+              className="flex-1 min-w-0 bg-transparent px-1.5 py-1.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={uploadingFiles || (!input.trim() && pendingAttachments.length === 0)}
+              className={`px-3.5 py-1.5 rounded-xl disabled:opacity-40 text-white text-xs sm:text-sm font-medium flex items-center gap-1.5 shrink-0 transition ${
+                sending
+                  ? 'bg-indigo-600 hover:bg-indigo-500'
+                  : 'bg-sky-600 hover:bg-sky-500'
+              }`}
+              title={sending ? 'Thêm vào hàng đợi để tự gửi ngay sau lượt này' : 'Gửi tin nhắn'}
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">{sending ? 'Xếp hàng' : 'Gửi'}</span>
+            </button>
+          </div>
         </form>
       </div>
     </main>

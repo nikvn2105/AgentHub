@@ -5,11 +5,11 @@ module.exports = {
     extend: {
       colors: {
         hub: {
-          bg: '#090d16',
-          panel: '#101624',
-          card: '#161f33',
-          border: '#24314d',
-          accent: '#3b82f6',
+          bg: '#0B0D12',
+          panel: '#10131A',
+          card: '#151922',
+          border: '#232834',
+          accent: '#38bdf8',
           emerald: '#10b981',
           amber: '#f59e0b',
           rose: '#f43f5e',

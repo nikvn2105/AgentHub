@@ -35,8 +35,8 @@ export const MobileNav: React.FC<MobileNavProps> = ({
             key={item.id}
             type="button"
             onClick={() => onSelect(item.id)}
-            className={`relative py-2.5 flex flex-col items-center gap-0.5 text-[11px] font-medium transition ${
-              active ? 'text-blue-400' : 'text-slate-400'
+            className={`relative py-2 flex flex-col items-center gap-0.5 text-[11px] font-medium transition ${
+              active ? 'text-sky-400' : 'text-zinc-400'
             }`}
           >
             <div className="relative">

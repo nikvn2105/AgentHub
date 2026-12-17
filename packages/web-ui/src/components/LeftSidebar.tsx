@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   AlertTriangle,
   XCircle,
+  PanelLeftClose,
 } from 'lucide-react';
 import {
   AgentProfile,
@@ -28,6 +29,7 @@ interface LeftSidebarProps {
   onRefreshQuota: () => Promise<void>;
   onUpdateSettings: (patch: Partial<HubSettings>) => Promise<void>;
   hideTasks?: boolean;
+  onCollapse?: () => void;
 }
 
 function statusBadge(status: TaskRecord['status']) {
@@ -59,6 +61,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onRefreshQuota,
   onUpdateSettings,
   hideTasks = false,
+  onCollapse,
 }) => {
   const [refreshing, setRefreshing] = useState(false);
   const [addingRepo, setAddingRepo] = useState(false);
@@ -248,13 +251,25 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             <FolderGit2 className="w-3.5 h-3.5 text-blue-400" />
             Kho mã nguồn (Repos)
           </h2>
-          <button
-            type="button"
-            onClick={() => setAddingRepo((v) => !v)}
-            className="text-xs text-blue-400 hover:text-blue-300 flex items-center gap-0.5"
-          >
-            <Plus className="w-3.5 h-3.5" /> Thêm
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setAddingRepo((v) => !v)}
+              className="text-xs text-sky-400 hover:text-sky-300 flex items-center gap-0.5"
+            >
+              <Plus className="w-3.5 h-3.5" /> Thêm
+            </button>
+            {onCollapse && (
+              <button
+                type="button"
+                onClick={onCollapse}
+                className="hidden md:inline-flex p-1 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-hub-card transition"
+                title="Thu gọn thanh bên trái"
+              >
+                <PanelLeftClose className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
         </div>
 
         {addingRepo && (

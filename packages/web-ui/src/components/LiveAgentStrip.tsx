@@ -37,24 +37,14 @@ export const LiveAgentStrip: React.FC<LiveAgentStripProps> = ({
   const activeTasks = tasks.filter((t) => isTaskActiveStatus(t.status));
   const nowMs = useLiveClock(activeTasks.length > 0);
 
-  // Show all currently active agents; if none are active, show up to 2 most recent finished tasks within 15 min
-  const recentCutoff = nowMs - 15 * 60 * 1000;
-  const visibleTasks =
-    activeTasks.length > 0
-      ? activeTasks.slice(0, 6)
-      : tasks
-          .filter((t) => {
-            const ts = Date.parse(t.completedAt ?? t.updatedAt ?? t.createdAt);
-            return Number.isFinite(ts) && ts >= recentCutoff;
-          })
-          .slice(0, 2);
-
-  if (visibleTasks.length === 0) return null;
+  // Keep header uncluttered: only display the Live Agent Strip when agents are actively running
+  if (activeTasks.length === 0) return null;
+  const visibleTasks = activeTasks.slice(0, 6);
 
   return (
-    <div className="px-3 py-1.5 border-b border-hub-border bg-hub-panel/95 flex items-center gap-2 overflow-x-auto shrink-0">
-      <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 shrink-0 hidden sm:inline">
-        {activeTasks.length > 0 ? `Đang chạy (${activeTasks.length})` : 'Vừa xong'}
+    <div className="px-3 py-1 border-b border-hub-border bg-hub-panel/95 flex items-center gap-2 overflow-x-auto shrink-0">
+      <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 shrink-0 hidden sm:inline">
+        Đang chạy ({activeTasks.length})
       </span>
       <div className="flex items-center gap-2 min-w-0">
         {visibleTasks.map((task) => {

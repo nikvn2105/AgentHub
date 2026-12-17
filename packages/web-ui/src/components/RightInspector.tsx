@@ -22,6 +22,7 @@ import {
   AlertTriangle,
   CheckSquare,
   Square,
+  PanelRightClose,
 } from 'lucide-react';
 import {
   ApplyResultMode,
@@ -176,6 +177,7 @@ interface RightInspectorProps {
   onKillTask: (taskId: string) => Promise<void>;
   onRefreshDiff: (taskId: string) => Promise<void>;
   onAskCritic: (taskId: string) => Promise<void>;
+  onCollapse?: () => void;
 }
 
 function taskStatusBadge(status: TaskRecord['status']) {
@@ -208,6 +210,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onKillTask,
   onRefreshDiff,
   onAskCritic,
+  onCollapse,
 }) => {
   const [tab, setTab] = useState<InspectorTab>('stream');
   const [tasksExpanded, setTasksExpanded] = useState(false);
@@ -484,9 +487,26 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
   if (!task) {
     return (
-      <aside className="flex flex-col items-center justify-center h-full bg-hub-panel border-l border-hub-border p-6 text-center text-slate-400">
-        <Terminal className="w-8 h-8 mb-2 text-slate-600" />
-        <p className="text-xs">Chưa có tác vụ nào. Hãy giao việc từ khung Chat.</p>
+      <aside className="flex flex-col h-full bg-hub-panel border-l border-hub-border overflow-hidden">
+        {onCollapse && (
+          <div className="px-3 py-2 border-b border-hub-border flex items-center justify-between">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+              Inspector
+            </span>
+            <button
+              type="button"
+              onClick={onCollapse}
+              className="hidden md:inline-flex p-1 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-hub-card transition"
+              title="Thu gọn thanh bên phải"
+            >
+              <PanelRightClose className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+        <div className="flex-1 flex flex-col items-center justify-center p-6 text-center text-zinc-400">
+          <Terminal className="w-8 h-8 mb-2 text-zinc-600" />
+          <p className="text-xs">Chưa có tác vụ nào. Hãy giao việc từ khung Chat.</p>
+        </div>
       </aside>
     );
   }
@@ -540,26 +560,38 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               <Activity className="w-3 h-3 text-amber-400" />
               Tác vụ ({sortedTasks.length})
             </span>
-            {sortedTasks.length > 2 && (
-              <button
-                type="button"
-                onClick={() => {
-                  setTasksExpanded((v) => !v);
-                  if (tasksExpanded) setTaskSearch('');
-                }}
-                className="text-[11px] text-blue-400 hover:text-blue-300 flex items-center gap-0.5"
-              >
-                {tasksExpanded ? (
-                  <>
-                    Thu gọn <ChevronUp className="w-3 h-3" />
-                  </>
-                ) : (
-                  <>
-                    Mở rộng / Tìm ({sortedTasks.length - 2} cũ) <ChevronDown className="w-3 h-3" />
-                  </>
-                )}
-              </button>
-            )}
+            <div className="flex items-center gap-1.5">
+              {sortedTasks.length > 2 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTasksExpanded((v) => !v);
+                    if (tasksExpanded) setTaskSearch('');
+                  }}
+                  className="text-[11px] text-sky-400 hover:text-sky-300 flex items-center gap-0.5"
+                >
+                  {tasksExpanded ? (
+                    <>
+                      Thu gọn <ChevronUp className="w-3 h-3" />
+                    </>
+                  ) : (
+                    <>
+                      Mở rộng ({sortedTasks.length - 2} cũ) <ChevronDown className="w-3 h-3" />
+                    </>
+                  )}
+                </button>
+              )}
+              {onCollapse && (
+                <button
+                  type="button"
+                  onClick={onCollapse}
+                  className="hidden md:inline-flex p-1 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-hub-card transition"
+                  title="Thu gọn thanh bên phải"
+                >
+                  <PanelRightClose className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
           </div>
 
           {tasksExpanded && (
