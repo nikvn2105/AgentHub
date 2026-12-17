@@ -411,14 +411,76 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
   return output;
 }
 
+interface IosNativeWindow extends Window {
+  __AGENTHUB_IOS_NATIVE__?: boolean;
+  __agenthubIosNotifyPermission?: (granted: boolean) => void;
+  webkit?: {
+    messageHandlers?: {
+      agenthubNative?: {
+        postMessage: (payload: Record<string, unknown>) => void;
+      };
+    };
+  };
+}
+
+export function isIosNativeBridgeAvailable(): boolean {
+  if (typeof window === 'undefined') return false;
+  const w = window as IosNativeWindow;
+  return Boolean(w.__AGENTHUB_IOS_NATIVE__ && w.webkit?.messageHandlers?.agenthubNative);
+}
+
+export function syncIosNativeAuth(): void {
+  if (!isIosNativeBridgeAvailable()) return;
+  const w = window as IosNativeWindow;
+  const token = getRemoteToken();
+  w.webkit?.messageHandlers?.agenthubNative?.postMessage({
+    action: 'syncAuth',
+    serverUrl: window.location.origin,
+    token: token || '',
+  });
+}
+
+export function sendIosNativeNotification(title: string, body: string, id?: string): boolean {
+  if (!isIosNativeBridgeAvailable()) return false;
+  const w = window as IosNativeWindow;
+  w.webkit?.messageHandlers?.agenthubNative?.postMessage({
+    action: 'notify',
+    title,
+    body,
+    ...(id ? { id } : {}),
+  });
+  return true;
+}
+
 export async function subscribeToWebPush(): Promise<string> {
+  if (isIosNativeBridgeAvailable()) {
+    const w = window as IosNativeWindow;
+    syncIosNativeAuth();
+    const granted = await new Promise<boolean>((resolve) => {
+      const timer = window.setTimeout(() => resolve(true), 4000);
+      w.__agenthubIosNotifyPermission = (ok: boolean) => {
+        window.clearTimeout(timer);
+        resolve(ok);
+      };
+      w.webkit?.messageHandlers?.agenthubNative?.postMessage({ action: 'requestPermission' });
+    });
+    if (!granted) {
+      throw new Error('Bạn chưa cấp quyền Thông báo cho app AgentHub trong Cài đặt iPhone.');
+    }
+    sendIosNativeNotification(
+      'AgentHub iOS',
+      'Đã bật thông báo trực tiếp trên app AgentHub (thẻ duyệt mới & tác vụ hoàn tất).',
+      'ios-push-enabled',
+    );
+    return 'Đã bật thông báo trực tiếp trên app iOS AgentHub!';
+  }
   if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
     const ua = navigator.userAgent || '';
     const isIos = /iPhone|iPad|iPod/i.test(ua);
     const isIosWebView = isIos && !/Safari/i.test(ua);
     if (isIosWebView) {
       throw new Error(
-        'App IPA (WKWebView) bị Apple giới hạn không hỗ trợ Web Push. Hãy mở link này bằng Safari → Chia sẻ → "Thêm vào Màn hình chính" (PWA), mở icon đó rồi bấm nút Chuông.',
+        'Bản IPA hiện tại là bản cũ chưa có cầu nối thông báo gốc. Hãy cài bản AgentHub-unsigned.ipa mới nhất (hoặc mở bằng Safari → Thêm vào Màn hình chính).',
       );
     }
     throw new Error(

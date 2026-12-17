@@ -16,10 +16,13 @@ import {
   BootstrapState,
   apiRequest,
   connectWebSocket,
+  isIosNativeBridgeAvailable,
+  sendIosNativeNotification,
   setRefreshToken,
   setRemoteToken,
   setShellToken,
   subscribeToWebPush,
+  syncIosNativeAuth,
 } from './api/client';
 import { LeftSidebar } from './components/LeftSidebar';
 import { ApprovalCard, CenterChat } from './components/CenterChat';
@@ -90,12 +93,15 @@ export const App: React.FC = () => {
   const killHoldTimerRef = useRef<number | null>(null);
   const killArmTimerRef = useRef<number | null>(null);
   const knownTaskIdsRef = useRef<Set<string>>(new Set());
+  const taskStatusMapRef = useRef<Map<string, string>>(new Map());
 
   const loadState = useCallback(async () => {
     try {
       const data = await apiRequest<BootstrapState>('/api/state');
       const sorted = [...data.tasks].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
       knownTaskIdsRef.current = new Set(sorted.map((t) => t.id));
+      taskStatusMapRef.current = new Map(sorted.map((t) => [t.id, t.status]));
+      syncIosNativeAuth();
       setState({ ...data, tasks: sorted });
       setAuthError(null);
       if (sorted.length > 0) {
@@ -148,10 +154,32 @@ export const App: React.FC = () => {
       (ev: WsEvent) => {
         if (ev.type === 'task_updated') {
           const isBrandNew = !knownTaskIdsRef.current.has(ev.task.id);
+          const prevStatus = taskStatusMapRef.current.get(ev.task.id);
           knownTaskIdsRef.current.add(ev.task.id);
+          taskStatusMapRef.current.set(ev.task.id, ev.task.status);
           if (isBrandNew || ev.task.status === 'running' || ev.task.status === 'fixing') {
             setSelectedTaskId(ev.task.id);
           }
+          if (
+            isIosNativeBridgeAvailable() &&
+            !ev.task.id.startsWith('lead_chat_') &&
+            prevStatus !== ev.task.status &&
+            (ev.task.status === 'completed' || ev.task.status === 'failed')
+          ) {
+            const label = ev.task.status === 'completed' ? 'Hoàn tất' : 'Gặp lỗi';
+            sendIosNativeNotification(
+              `AgentHub — ${label} (${ev.task.executorAgentId})`,
+              ev.task.title,
+              `task:${ev.task.id}:${ev.task.status}`,
+            );
+          }
+        }
+        if (ev.type === 'approval_created' && isIosNativeBridgeAvailable()) {
+          sendIosNativeNotification(
+            'AgentHub — Cần phê duyệt',
+            `${ev.approval.title}\n${ev.approval.summary}`.slice(0, 180),
+            `apr:${ev.approval.id}`,
+          );
         }
         setState((prev) => {
           if (!prev) return prev;

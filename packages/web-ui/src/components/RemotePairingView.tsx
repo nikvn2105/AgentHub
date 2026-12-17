@@ -1,7 +1,12 @@
 import React, { useState } from 'react';
 import { Bell, QrCode, Shield, Smartphone, Trash2, KeyRound } from 'lucide-react';
 import { HubSettings, PairedDevice } from '@agenthub/shared';
-import { apiRequest, subscribeToWebPush } from '../api/client';
+import {
+  apiRequest,
+  isIosNativeBridgeAvailable,
+  sendIosNativeNotification,
+  subscribeToWebPush,
+} from '../api/client';
 
 interface RemotePairingViewProps {
   settings: HubSettings;
@@ -39,6 +44,15 @@ export const RemotePairingView: React.FC<RemotePairingViewProps> = ({
   const handleTestPush = async () => {
     setPushMsg(null);
     try {
+      if (isIosNativeBridgeAvailable()) {
+        sendIosNativeNotification(
+          'AgentHub — Thông báo thử',
+          'Thông báo trực tiếp từ app iOS AgentHub hoạt động bình thường!',
+          `test-${Date.now()}`,
+        );
+        setPushMsg('Đã gửi thông báo thử trực tiếp trên app iOS AgentHub!');
+        return;
+      }
       const res = await apiRequest<{ sent: number; failed: number; subscriptions: number }>(
         '/api/push/test',
         { method: 'POST' },
