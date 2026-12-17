@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Send,
   ShieldCheck,
@@ -896,38 +897,53 @@ export const CenterChat: React.FC<CenterChatProps> = ({
           </div>
         )}
 
-        {/* Floating Bottom Sheet on iPhone / Anchored Popover on Desktop (never pushes chat scroll!) */}
-        {(creatingProject || (memoryOpen && settings.activeRepoId) || controlsExpanded) && (
-          <>
-            <div
-              className="fixed inset-0 z-30 bg-black/50 backdrop-blur-[1px]"
-              onClick={() => {
-                setCreatingProject(false);
-                setMemoryOpen(false);
-                setControlsExpanded(false);
-              }}
-            />
-            <div className="fixed inset-x-0 bottom-0 z-40 rounded-t-2xl border-t border-hub-border bg-hub-panel shadow-2xl shadow-black/80 px-4 pt-2.5 pb-[max(1rem,env(safe-area-inset-bottom))] max-h-[82vh] overflow-y-auto space-y-2.5 sm:absolute sm:inset-x-auto sm:left-0 sm:right-0 sm:top-full sm:bottom-auto sm:rounded-none sm:border-t-0 sm:border-b sm:py-3 sm:max-h-[75vh]">
-              <div className="w-9 h-1 rounded-full bg-zinc-700 mx-auto mb-1 sm:hidden" />
-              {creatingProject && (
-                <form onSubmit={handleCreateProjectSubmit} className="flex items-center gap-2 text-xs">
-                  <input
-                    value={newProjectName}
-                    onChange={(e) => setNewProjectName(e.target.value)}
-                    placeholder="Nhập tên dự án (tự tạo thư mục trong AgentHub/projects)..."
-                    className="flex-1 rounded-lg bg-hub-bg border border-emerald-500/50 px-2.5 py-1.5 text-zinc-100 placeholder:text-zinc-500"
-                    autoFocus
-                    required
-                  />
-                  <button
-                    type="submit"
-                    disabled={submittingProject || !newProjectName.trim()}
-                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-semibold shrink-0"
-                  >
-                    {submittingProject ? 'Đang tạo...' : 'Tạo'}
-                  </button>
-                </form>
-              )}
+        {/* Top-Anchored Portal Sheet (always above MobileNav & iOS keyboard, never pushes chat scroll!) */}
+        {(creatingProject || (memoryOpen && settings.activeRepoId) || controlsExpanded) &&
+          typeof document !== 'undefined' &&
+          createPortal(
+            <>
+              <div
+                className="fixed inset-0 z-[70] bg-black/55 backdrop-blur-[2px]"
+                onClick={() => {
+                  setCreatingProject(false);
+                  setMemoryOpen(false);
+                  setControlsExpanded(false);
+                }}
+              />
+              <div className="fixed inset-x-2.5 top-[max(3.25rem,env(safe-area-inset-top))] z-[80] sm:left-1/2 sm:right-auto sm:-translate-x-1/2 sm:w-[min(640px,calc(100vw-2rem))] rounded-2xl border border-hub-border bg-hub-panel shadow-2xl shadow-black/80 px-4 py-3 max-h-[72dvh] overflow-y-auto space-y-2.5 text-zinc-100">
+                {creatingProject && (
+                  <form onSubmit={handleCreateProjectSubmit} className="space-y-2.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-emerald-300 flex items-center gap-1.5">
+                        <FolderPlus className="w-3.5 h-3.5" /> Tạo dự án / phiên mới
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setCreatingProject(false)}
+                        className="text-zinc-400 hover:text-zinc-200 text-[11px]"
+                      >
+                        Đóng
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        value={newProjectName}
+                        onChange={(e) => setNewProjectName(e.target.value)}
+                        placeholder="Nhập tên dự án (tự tạo trong AgentHub/projects)..."
+                        className="flex-1 min-w-0 rounded-lg bg-hub-bg border border-emerald-500/50 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-emerald-400"
+                        autoFocus
+                        required
+                      />
+                      <button
+                        type="submit"
+                        disabled={submittingProject || !newProjectName.trim()}
+                        className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-semibold shrink-0"
+                      >
+                        {submittingProject ? 'Đang tạo...' : 'Tạo'}
+                      </button>
+                    </div>
+                  </form>
+                )}
 
               {memoryOpen && settings.activeRepoId && (
                 <div className="space-y-2 text-xs">
@@ -1213,9 +1229,10 @@ export const CenterChat: React.FC<CenterChatProps> = ({
           </div>
           );
         })()}
-            </div>
-          </>
-        )}
+              </div>
+            </>,
+            document.body,
+          )}
       </div>
 
       {/* Pending Approval Banner / Cards */}

@@ -413,18 +413,35 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
 
 export async function subscribeToWebPush(): Promise<string> {
   if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
-    throw new Error('Trình duyệt không hỗ trợ Web Push (trên iOS 16.4+, hãy "Thêm vào Màn hình chính" trước).');
+    const ua = navigator.userAgent || '';
+    const isIos = /iPhone|iPad|iPod/i.test(ua);
+    const isIosWebView = isIos && !/Safari/i.test(ua);
+    if (isIosWebView) {
+      throw new Error(
+        'App IPA (WKWebView) bị Apple giới hạn không hỗ trợ Web Push. Hãy mở link này bằng Safari → Chia sẻ → "Thêm vào Màn hình chính" (PWA), mở icon đó rồi bấm nút Chuông.',
+      );
+    }
+    throw new Error(
+      'Trình duyệt chưa hỗ trợ Web Push (trên iOS 16.4+, hãy mở bằng Safari → Chia sẻ → "Thêm vào Màn hình chính" rồi mở từ icon ngoài màn hình chính).',
+    );
   }
   const perm = await Notification.requestPermission();
   if (perm !== 'granted') {
     throw new Error('Bạn chưa cấp quyền thông báo cho AgentHub.');
   }
-  const reg = await navigator.serviceWorker.ready;
+  let reg = await navigator.serviceWorker.getRegistration('/sw.js');
+  if (!reg) {
+    reg = await navigator.serviceWorker.register('/sw.js');
+  }
+  const readyReg = await navigator.serviceWorker.ready;
   const { publicKey } = await apiRequest<{ publicKey: string }>('/api/push/vapid-public-key');
-  const sub = await reg.pushManager.subscribe({
-    userVisibleOnly: true,
-    applicationServerKey: urlBase64ToUint8Array(publicKey) as unknown as BufferSource,
-  });
+  const existingSub = await readyReg.pushManager.getSubscription();
+  const sub =
+    existingSub ??
+    (await readyReg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(publicKey) as unknown as BufferSource,
+    }));
   const json = sub.toJSON();
   await apiRequest('/api/push/subscribe', {
     method: 'POST',
@@ -433,5 +450,5 @@ export async function subscribeToWebPush(): Promise<string> {
       keys: json.keys,
     }),
   });
-  return 'Đã bật thông báo đẩy (Web Push) cho thẻ duyệt mới.';
+  return 'Đã bật thông báo đẩy (Web Push) cho thẻ duyệt mới & tác vụ hoàn tất.';
 }
