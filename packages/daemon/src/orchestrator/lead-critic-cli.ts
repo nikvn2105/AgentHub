@@ -104,6 +104,38 @@ export function extractTextAndSessionFromCliLine(line: string): {
       sessionId = obj.session_id.trim();
     } else if (typeof obj.thread_id === 'string' && obj.thread_id.trim()) {
       sessionId = obj.thread_id.trim();
+    } else if (typeof obj.conversation_id === 'string' && obj.conversation_id.trim()) {
+      sessionId = obj.conversation_id.trim();
+    }
+
+    // AGY stream-json events: init, step_update (agent_response), result
+    if (obj.event === 'result' && obj.result && typeof obj.result === 'object') {
+      const resObj = obj.result as Record<string, unknown>;
+      const convId =
+        typeof resObj.conversation_id === 'string' && resObj.conversation_id.trim()
+          ? resObj.conversation_id.trim()
+          : sessionId;
+      if (resObj.structured_output && typeof resObj.structured_output === 'object') {
+        return { text: JSON.stringify(resObj.structured_output), sessionId: convId };
+      }
+      if (typeof resObj.response === 'string') {
+        return { text: resObj.response, sessionId: convId };
+      }
+      return { sessionId: convId };
+    }
+    if (obj.event === 'step_update' && obj.step_update && typeof obj.step_update === 'object') {
+      const step = obj.step_update as Record<string, unknown>;
+      const convId =
+        typeof step.conversation_id === 'string' && step.conversation_id.trim()
+          ? step.conversation_id.trim()
+          : sessionId;
+      if (step.step_type === 'agent_response' && typeof step.text_delta === 'string') {
+        return { text: step.text_delta, sessionId: convId };
+      }
+      return { sessionId: convId };
+    }
+    if (obj.event === 'init') {
+      return { sessionId };
     }
 
     // Claude stream-json result event
@@ -235,11 +267,17 @@ export async function runCriticViaCli(params: {
         const schemaFile = path.join(tmpDir, 'critic-schema.json');
         fs.writeFileSync(schemaFile, JSON.stringify(CRITIC_JSON_SCHEMA), 'utf8');
         extraArgs.push('--output-schema', schemaFile);
+      } else if (criticProfile.provider === 'agy') {
+        const schemaFile = path.join(tmpDir, 'critic-schema.json');
+        fs.writeFileSync(schemaFile, JSON.stringify(CRITIC_JSON_SCHEMA), 'utf8');
+        extraArgs.push('--json-schema', schemaFile);
+        const me = resolveEffectiveModelAndEffort('agy', 'auto', 'medium');
+        extraArgs.push(...buildModelAndEffortArgs('agy', me.model, me.effort));
       }
 
       const profileForCall: AgentProfile = {
         ...criticProfile,
-        cliArgs: [...criticProfile.cliArgs, ...extraArgs],
+        cliArgs: [...stripExistingModelAndEffortArgs(criticProfile.cliArgs), ...extraArgs],
       };
       const invocation = buildTaskInvocation(profileForCall, prompt, cwd);
       if (agentToken) invocation.env.AGENTHUB_AGENT_TOKEN = agentToken;
@@ -258,8 +296,10 @@ export async function runCriticViaCli(params: {
         });
       });
 
-      const combined = outputChunks.join('\n');
-      const parsed = tryParseCriticJson(combined);
+      // Prefer the last JSON chunk (final result/structured_output event), then fall back to concatenated chunks
+      const lastChunk = outputChunks.at(-1) ?? '';
+      const parsedLast = lastChunk ? tryParseCriticJson(lastChunk) : { ok: false as const, error: '' };
+      const parsed = parsedLast.ok ? parsedLast : tryParseCriticJson(outputChunks.join('\n'));
       if (parsed.ok) {
         return {
           criticAgentId: criticProfile.id,
@@ -409,6 +449,13 @@ export async function runLeadChatViaCli(params: {
           extraArgs.push('--image', imgPath);
         }
       }
+    } else if (leadProfile.provider === 'agy') {
+      if (adminMode) {
+        extraArgs.push('--dangerously-skip-permissions');
+      }
+      if (sessionId) {
+        extraArgs.push('--conversation', sessionId);
+      }
     }
 
     const resolvedModelEffort = resolveEffectiveModelAndEffort(
@@ -425,7 +472,7 @@ export async function runLeadChatViaCli(params: {
     );
 
     const effectivePrompt =
-      leadProfile.provider === 'codex'
+      leadProfile.provider === 'codex' || leadProfile.provider === 'agy'
         ? !sessionId
           ? `${activeSystemPrompt}\n\nNgười dùng: ${userMessage}`
           : [CODEX_LEAD_RESUME_REMINDER_VI, explicitOnlyBlock, `Người dùng: ${userMessage}`]

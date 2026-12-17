@@ -189,9 +189,8 @@ export function createDefaultProfiles(
     enabled: true,
     poolGroup: null,
     cliCommand: 'agy',
-    // TODO: Xác minh cú pháp headless của agy. Cấu hình cliArgs và promptInput trong profile.
-    cliArgs: [],
-    // agy.exe không có subcommand status/quota đã xác minh.
+    cliArgs: ['--output-format', 'stream-json'],
+    promptInput: 'stdin',
     quotaProbeCommand: '',
     cooldownUntil: null,
     cooldownReason: null,

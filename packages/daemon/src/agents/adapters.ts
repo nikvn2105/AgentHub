@@ -155,9 +155,6 @@ export function buildTaskInvocation(
 ): CommandInvocation {
   const env = buildIsolatedEnv(profile, baseEnv);
   const args = [...profile.cliArgs];
-  if (profile.provider === 'agy' && !profile.promptInput) {
-    throw new Error('Hãy cấu hình cliArgs và promptInput (stdin hoặc file) cho CLI agy trong profile.');
-  }
   if (profile.promptInput === 'file') {
     if (!args.includes('{promptFile}')) {
       throw new Error('cliArgs cần có đối số {promptFile} khi promptInput là file.');
@@ -185,6 +182,14 @@ export function buildTaskInvocation(
     if (formatIndex === -1 && !inlineFormat) args.push('--output-format', 'stream-json');
     if ((format === undefined || format === 'stream-json') && !args.includes('--verbose')) {
       args.push('--verbose');
+    }
+  } else if (profile.provider === 'agy') {
+    // Strip legacy placeholder "run" subcommand from older saved profiles
+    if (args[0] === 'run') args.shift();
+    const hasFormat =
+      args.includes('--output-format') || args.some((arg) => arg.startsWith('--output-format='));
+    if (!hasFormat) {
+      args.push('--output-format', 'stream-json');
     }
   }
   return {

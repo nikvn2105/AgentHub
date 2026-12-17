@@ -9,6 +9,7 @@ import { createAgentHubServer, AgentHubServerContext } from '../src/server/app.j
 import { computeAnalyticsSummary } from '../src/observability/analytics.js';
 import { TaskSchedulerService } from '../src/orchestrator/scheduler-service.js';
 import { parseClaudeStreamLine, parseProviderProbeOutput } from '../src/quota/parsers.js';
+import { extractTextAndSessionFromCliLine } from '../src/orchestrator/lead-critic-cli.js';
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -354,5 +355,33 @@ describe('Full 8-Item Upgrade Suite', () => {
     expect(claudeSnap!.primaryRemainingPct).toBe(88);
     expect(claudeSnap!.secondaryUsedPct).toBe(90);
     expect(claudeSnap!.secondaryRemainingPct).toBe(10);
+
+    // AGY stream-json extraction (init, step_update, result with structured_output)
+    const agyInit = extractTextAndSessionFromCliLine(
+      JSON.stringify({ event: 'init', conversation_id: 'conv-agy-1' }),
+    );
+    expect(agyInit.sessionId).toBe('conv-agy-1');
+    const agyStep = extractTextAndSessionFromCliLine(
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          conversation_id: 'conv-agy-1',
+          step_type: 'agent_response',
+          text_delta: '{"verdict":"approve","summary":"ok","issues":[]}',
+        },
+      }),
+    );
+    expect(agyStep.text).toContain('"approve"');
+    const agyRes = extractTextAndSessionFromCliLine(
+      JSON.stringify({
+        event: 'result',
+        result: {
+          conversation_id: 'conv-agy-1',
+          status: 'SUCCESS',
+          structured_output: { verdict: 'approve', summary: 'Tốt', issues: [] },
+        },
+      }),
+    );
+    expect(JSON.parse(agyRes.text!)).toEqual({ verdict: 'approve', summary: 'Tốt', issues: [] });
   });
 });
