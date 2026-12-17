@@ -36,7 +36,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({
   ];
 
   return (
-    <nav className="md:hidden border-t border-hub-border bg-hub-panel/95 backdrop-blur grid grid-cols-4 pb-[env(safe-area-inset-bottom)] shrink-0">
+    <nav className="md:hidden border-t border-hub-border bg-hub-panel grid grid-cols-4 pb-[max(0.25rem,env(safe-area-inset-bottom))] shrink-0">
       {items.map((item) => {
         const active = activeTab === item.id;
         return (
