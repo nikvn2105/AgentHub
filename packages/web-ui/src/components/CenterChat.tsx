@@ -25,6 +25,9 @@ import {
   Image as ImageIcon,
   FileText,
   ArrowDown,
+  BookOpen,
+  RotateCcw,
+  Minimize2,
 } from 'lucide-react';
 import {
   AgentProfile,
@@ -288,6 +291,7 @@ const SLASH_COMMAND_SUGGESTIONS: Array<{
   { cmd: '/quota', insert: '/quota', desc: 'Xem % quota 5h & tuần của mọi agent', instant: true },
   { cmd: '/status', insert: '/status', desc: 'Xem trạng thái tác vụ & thẻ chờ duyệt', instant: true },
   { cmd: '/new', insert: '/new ', desc: 'Tạo dự án mới trong AgentHub/projects', instant: false },
+  { cmd: '/compact', insert: '/compact', desc: 'Tóm tắt ngữ cảnh & mở phiên Lead mới gọn nhẹ', instant: true },
   { cmd: '/clear', insert: '/clear', desc: 'Làm mới phiên hội thoại Lead hiện tại', instant: true },
   { cmd: '/dispatch', insert: '/dispatch ', desc: 'Giao thẳng task cho Executor', instant: false },
   { cmd: '/plan', insert: '/plan ', desc: 'Lập kế hoạch từng bước trước khi giao', instant: false },
@@ -361,6 +365,20 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
+  const [queuedMessages, setQueuedMessages] = useState<
+    Array<{
+      id: string;
+      text: string;
+      attachments: Array<{ attachment: ChatAttachment; previewUrl?: string }>;
+    }>
+  >([]);
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [memoryText, setMemoryText] = useState('');
+  const [memoryUpdatedAt, setMemoryUpdatedAt] = useState<string | null>(null);
+  const [memoryLoading, setMemoryLoading] = useState(false);
+  const [memorySaving, setMemorySaving] = useState(false);
+  const [memoryFeedback, setMemoryFeedback] = useState<string | null>(null);
+  const [compacting, setCompacting] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -602,11 +620,27 @@ export const CenterChat: React.FC<CenterChatProps> = ({
     });
   };
 
-  const sendTextNow = async (text: string) => {
-    const currentAttachments = pendingAttachments;
-    if ((!text && currentAttachments.length === 0) || sending || uploadingFiles) return;
-    setInput('');
-    setPendingAttachments([]);
+  const sendTextNow = async (
+    text: string,
+    overrideAttachments?: Array<{ attachment: ChatAttachment; previewUrl?: string }>,
+  ) => {
+    const currentAttachments = overrideAttachments ?? pendingAttachments;
+    if ((!text && currentAttachments.length === 0) || uploadingFiles) return;
+    if (sending) {
+      // Queue message instead of blocking when Lead is busy
+      const queueId = `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      setQueuedMessages((prev) => [...prev, { id: queueId, text, attachments: currentAttachments }]);
+      if (!overrideAttachments) {
+        setInput('');
+        setPendingAttachments([]);
+      }
+      setSlashPaletteOpen(false);
+      return;
+    }
+    if (!overrideAttachments) {
+      setInput('');
+      setPendingAttachments([]);
+    }
     setSlashPaletteOpen(false);
     setUploadError(null);
     setSending(true);
@@ -619,10 +653,81 @@ export const CenterChat: React.FC<CenterChatProps> = ({
         if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
       }
     } catch {
-      setInput((cur) => (cur ? cur : text));
-      setPendingAttachments(currentAttachments);
+      if (!overrideAttachments) {
+        setInput((cur) => (cur ? cur : text));
+        setPendingAttachments(currentAttachments);
+      }
     } finally {
       setSending(false);
+    }
+  };
+
+  // Auto-drain chat queue sequentially whenever Lead finishes sending
+  useEffect(() => {
+    if (sending || queuedMessages.length === 0) return;
+    const [next, ...rest] = queuedMessages;
+    setQueuedMessages(rest);
+    void sendTextNow(next.text, next.attachments);
+  }, [sending, queuedMessages]);
+
+  // Load project memory when panel opens or active project changes
+  useEffect(() => {
+    if (!memoryOpen || !settings.activeRepoId) return;
+    let cancelled = false;
+    setMemoryLoading(true);
+    setMemoryFeedback(null);
+    void apiRequest<{ memory: { content: string; updatedAt: string | null } }>(
+      `/api/projects/${encodeURIComponent(settings.activeRepoId)}/memory`,
+    )
+      .then((res) => {
+        if (cancelled) return;
+        setMemoryText(res.memory.content ?? '');
+        setMemoryUpdatedAt(res.memory.updatedAt ?? null);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setMemoryFeedback(err instanceof Error ? err.message : 'Không tải được ghi nhớ dự án.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setMemoryLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [memoryOpen, settings.activeRepoId]);
+
+  const handleSaveMemory = async () => {
+    if (!settings.activeRepoId) return;
+    setMemorySaving(true);
+    setMemoryFeedback(null);
+    try {
+      const res = await apiRequest<{ memory: { content: string; updatedAt: string } }>(
+        `/api/projects/${encodeURIComponent(settings.activeRepoId)}/memory`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ content: memoryText }),
+        },
+      );
+      setMemoryUpdatedAt(res.memory.updatedAt);
+      setMemoryFeedback('Đã lưu ghi nhớ dự án (tự động nạp cho Lead & Executor).');
+      window.setTimeout(() => setMemoryFeedback(null), 4000);
+    } catch (err: unknown) {
+      setMemoryFeedback(err instanceof Error ? err.message : 'Lưu ghi nhớ thất bại.');
+    } finally {
+      setMemorySaving(false);
+    }
+  };
+
+  const handleCompactContext = async () => {
+    if (compacting || sending) return;
+    setCompacting(true);
+    try {
+      await apiRequest('/api/chat/compact', { method: 'POST', body: JSON.stringify({}) });
+    } catch {
+      await sendTextNow('/compact');
+    } finally {
+      setCompacting(false);
     }
   };
 
@@ -681,6 +786,21 @@ export const CenterChat: React.FC<CenterChatProps> = ({
           >
             <FolderPlus className="w-3.5 h-3.5" /> Phiên mới
           </button>
+          {settings.activeRepoId && (
+            <button
+              type="button"
+              onClick={() => setMemoryOpen((v) => !v)}
+              className={`px-2.5 py-1.5 rounded-lg border font-medium flex items-center gap-1 shrink-0 ${
+                memoryOpen
+                  ? 'bg-purple-600/25 border-purple-500/50 text-purple-200'
+                  : 'bg-hub-card hover:bg-hub-border/60 border-hub-border text-slate-200'
+              }`}
+              title="Ghi nhớ dài hạn của dự án (tự nạp vào Lead & Executor kể cả sau /clear)"
+            >
+              <BookOpen className="w-3.5 h-3.5 text-purple-400" />
+              <span className="hidden sm:inline">Ghi nhớ</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setControlsExpanded((v) => !v)}
@@ -715,15 +835,41 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                 <strong className="text-emerald-300">{settings.executorTarget}</strong> •{' '}
                 {AUTONOMY_MODES.find((m) => m.id === settings.autonomyMode)?.label ?? settings.autonomyMode}
               </span>
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex items-center gap-1.5 shrink-0">
                 {leadContextInfo && (
-                  <span
-                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-hub-card/90 border border-hub-border font-mono text-[10px] ${leadContextInfo.toneClass}`}
-                    title={`Ngữ cảnh phiên Lead (${settings.leadAgentId}): ${leadContextInfo.full}${leadContextInfo.highWarning ? ' — Sắp đầy, nên gõ /clear' : ''}`}
-                  >
-                    <Brain className="w-3 h-3" />
-                    <span>{leadContextInfo.full}</span>
-                  </span>
+                  <>
+                    <span
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-hub-card/90 border border-hub-border font-mono text-[10px] ${leadContextInfo.toneClass}`}
+                      title={`Ngữ cảnh phiên Lead (${settings.leadAgentId}): ${leadContextInfo.full}${leadContextInfo.highWarning ? ' — Sắp đầy, bấm Nén hoặc gõ /compact' : ''}`}
+                    >
+                      <Brain className="w-3 h-3" />
+                      <span>{leadContextInfo.full}</span>
+                    </span>
+                    <span
+                      role="button"
+                      tabIndex={0}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleCompactContext();
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          void handleCompactContext();
+                        }
+                      }}
+                      className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] font-medium cursor-pointer transition ${
+                        (leadContextInfo.pct ?? 0) >= 65
+                          ? 'bg-amber-500/20 border-amber-500/50 text-amber-200 hover:bg-amber-500/30'
+                          : 'bg-hub-card border-hub-border text-slate-300 hover:text-blue-200 hover:border-blue-500/40'
+                      }`}
+                      title="Nén ngữ cảnh (/compact): Tóm tắt phiên hiện tại và mở phiên Lead mới gọn nhẹ"
+                    >
+                      <Minimize2 className="w-2.5 h-2.5" />
+                      {compacting ? 'Đang nén...' : 'Nén'}
+                    </span>
+                  </>
                 )}
                 <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               </div>
@@ -763,6 +909,48 @@ export const CenterChat: React.FC<CenterChatProps> = ({
               {submittingProject ? 'Đang tạo...' : 'Tạo'}
             </button>
           </form>
+        )}
+
+        {memoryOpen && settings.activeRepoId && (
+          <div className="rounded-xl bg-hub-bg/85 border border-purple-500/40 p-2.5 space-y-2 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-purple-200 font-semibold">
+                <BookOpen className="w-3.5 h-3.5 text-purple-400" />
+                <span>Ghi nhớ dài hạn của dự án</span>
+                {memoryUpdatedAt && (
+                  <span className="text-[10px] font-normal text-slate-400">
+                    • Cập nhật {new Date(memoryUpdatedAt).toLocaleString('vi-VN')}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setMemoryOpen(false)}
+                className="text-slate-400 hover:text-slate-200 text-[11px]"
+              >
+                Đóng
+              </button>
+            </div>
+            <textarea
+              value={memoryText}
+              onChange={(e) => setMemoryText(e.target.value)}
+              rows={4}
+              disabled={memoryLoading}
+              placeholder="Ghi quy ước kiến trúc, lệnh test, giới hạn môi trường, lưu ý quan trọng của dự án này... (Tự động nạp cho mọi Lead & Executor kể cả sau /clear hoặc đổi model)"
+              className="w-full rounded-lg bg-hub-card border border-hub-border px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 font-mono"
+            />
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-emerald-300 truncate">{memoryFeedback || ''}</span>
+              <button
+                type="button"
+                disabled={memorySaving || memoryLoading}
+                onClick={() => void handleSaveMemory()}
+                className="px-3 py-1 rounded-lg bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white text-xs font-semibold shrink-0"
+              >
+                {memorySaving ? 'Đang lưu...' : 'Lưu ghi nhớ'}
+              </button>
+            </div>
+          </div>
         )}
 
         {controlsExpanded && (() => {
@@ -1055,8 +1243,23 @@ export const CenterChat: React.FC<CenterChatProps> = ({
           </div>
         )}
 
-        {messages.map((msg) => {
+        {messages.map((msg, msgIdx) => {
           const isUser = msg.role === 'user';
+          const prevUserText = (() => {
+            if (isUser) return msg.content;
+            for (let i = msgIdx - 1; i >= 0; i--) {
+              if (messages[i].role === 'user' && messages[i].content.trim()) {
+                return messages[i].content;
+              }
+            }
+            return '';
+          })();
+          const isErrorMsg =
+            !isUser &&
+            (msg.content.includes('không trả về phản hồi') ||
+              msg.content.includes('thất bại') ||
+              msg.content.startsWith('⚠️') ||
+              msg.content.startsWith('❌'));
           const linkedTask = msg.taskId ? tasks.find((t) => t.id === msg.taskId) : null;
           const tel = linkedTask ? deriveTaskTelemetry(linkedTask, nowMs, snapshots) : null;
           const ctxInfo = tel ? formatContextDisplay(tel.contextUsage) : null;
@@ -1154,7 +1357,21 @@ export const CenterChat: React.FC<CenterChatProps> = ({
 
                 <ChatMediaList attachments={msg.attachments} isUser={isUser} />
 
-                <div className="flex items-center justify-end">
+                <div className="flex items-center justify-end gap-1.5">
+                  {(isUser || isErrorMsg) && prevUserText.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => void sendTextNow(prevUserText, [])}
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] transition ${
+                        isUser
+                          ? 'text-blue-100/80 hover:text-white hover:bg-blue-500/40'
+                          : 'text-amber-300 hover:text-amber-200 hover:bg-amber-500/20'
+                      }`}
+                      title="Gửi lại tin nhắn này"
+                    >
+                      <RotateCcw className="w-3 h-3" /> Thử lại
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => void handleCopyMessage(msg.id, msg.content)}
@@ -1318,6 +1535,41 @@ export const CenterChat: React.FC<CenterChatProps> = ({
           </div>
         )}
 
+        {/* Queued messages waiting for Lead to finish current turn */}
+        {queuedMessages.length > 0 && (
+          <div className="px-3 py-1.5 border-b border-hub-border/70 bg-blue-500/10 flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span className="text-blue-300 font-semibold shrink-0">
+              Hàng đợi ({queuedMessages.length}):
+            </span>
+            {queuedMessages.map((q) => (
+              <span
+                key={q.id}
+                className="inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-full bg-hub-card border border-blue-500/40 text-slate-200 max-w-[240px]"
+              >
+                <span className="truncate">
+                  {q.text || `[${q.attachments.length} tệp]`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setQueuedMessages((prev) => {
+                      const found = prev.find((item) => item.id === q.id);
+                      found?.attachments.forEach((a) => {
+                        if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+                      });
+                      return prev.filter((item) => item.id !== q.id);
+                    })
+                  }
+                  className="p-0.5 rounded-full hover:bg-rose-500/30 text-slate-400 hover:text-rose-200"
+                  title="Hủy khỏi hàng đợi"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+
         {/* Pending uploaded attachments preview strip */}
         {(pendingAttachments.length > 0 || uploadingFiles || uploadError) && (
           <div className="px-3 pt-2 pb-1 border-b border-hub-border/70 bg-hub-bg/60 space-y-1.5">
@@ -1410,18 +1662,23 @@ export const CenterChat: React.FC<CenterChatProps> = ({
             }}
             placeholder={
               sending
-                ? 'Lead Agent đang xử lý...'
+                ? 'Lead đang xử lý — nhập tiếp để xếp hàng đợi tự gửi...'
                 : 'Nhắn với Lead Agent, dán ảnh hoặc gõ /...'
             }
             className="flex-1 min-w-0 rounded-xl bg-hub-bg border border-hub-border px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
           />
           <button
             type="submit"
-            disabled={sending || uploadingFiles || (!input.trim() && pendingAttachments.length === 0)}
-            className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-sm font-medium flex items-center gap-1.5 shrink-0"
+            disabled={uploadingFiles || (!input.trim() && pendingAttachments.length === 0)}
+            className={`px-4 py-2.5 rounded-xl disabled:opacity-40 text-white text-sm font-medium flex items-center gap-1.5 shrink-0 ${
+              sending
+                ? 'bg-indigo-600 hover:bg-indigo-500'
+                : 'bg-blue-600 hover:bg-blue-500'
+            }`}
+            title={sending ? 'Thêm vào hàng đợi để tự gửi ngay sau lượt này' : 'Gửi tin nhắn'}
           >
             <Send className="w-4 h-4" />
-            <span className="hidden sm:inline">Gửi</span>
+            <span className="hidden sm:inline">{sending ? 'Xếp hàng' : 'Gửi'}</span>
           </button>
         </form>
       </div>

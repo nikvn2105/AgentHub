@@ -228,6 +228,22 @@ export class LocalMcpServer {
       },
     );
 
+    server.registerTool(
+      'update_project_memory',
+      {
+        description:
+          'Lưu hoặc cập nhật ghi nhớ dài hạn cho dự án đang chọn (kiến trúc, lệnh build/test chuẩn, quy ước đã chốt) để mọi agent luôn nhớ kể cả sau /clear hoặc đổi model.',
+        inputSchema: {
+          content: z.string().min(1),
+          repoId: z.string().optional(),
+        },
+      },
+      async ({ content, repoId }) => {
+        const saved = this.orchestrator.saveProjectMemory(content, repoId);
+        return textResult({ ok: true, memory: saved });
+      },
+    );
+
     return server;
   }
 

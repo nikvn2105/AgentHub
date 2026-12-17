@@ -116,6 +116,18 @@ export const ROUTE_POLICIES: ReadonlyArray<RoutePolicy> = [
   },
   {
     method: 'GET',
+    pattern: '/api/projects/:id/memory',
+    allowedScopes: ['admin', 'remote'],
+    description: 'Read long-term project memory notes',
+  },
+  {
+    method: 'PUT',
+    pattern: '/api/projects/:id/memory',
+    allowedScopes: ['admin', 'remote'],
+    description: 'Save long-term project memory notes',
+  },
+  {
+    method: 'GET',
     pattern: '/api/skills',
     allowedScopes: ['admin', 'remote'],
     description: 'List installed shared skills for slash autocomplete',
@@ -178,6 +190,18 @@ export const ROUTE_POLICIES: ReadonlyArray<RoutePolicy> = [
   },
   {
     method: 'POST',
+    pattern: '/api/tasks/batch-apply/preview',
+    allowedScopes: ['admin', 'remote'],
+    description: 'Preview multiple task branches and detect overlapping edited files before batch apply',
+  },
+  {
+    method: 'POST',
+    pattern: '/api/tasks/batch-apply',
+    allowedScopes: ['admin', 'remote'],
+    description: 'Sequentially merge or cherry-pick multiple completed task branches',
+  },
+  {
+    method: 'POST',
     pattern: '/api/tasks/:id/input',
     allowedScopes: ['admin', 'remote'],
     description: 'Send raw PTY/stdin input (remote also requires Shell PIN)',
@@ -224,6 +248,12 @@ export const ROUTE_POLICIES: ReadonlyArray<RoutePolicy> = [
   // Chat & Multimedia Attachments
   { method: 'GET', pattern: '/api/chat', allowedScopes: ['admin', 'remote'], description: 'Read chat history' },
   { method: 'POST', pattern: '/api/chat', allowedScopes: ['admin', 'remote'], description: 'Send chat message to Lead' },
+  {
+    method: 'POST',
+    pattern: '/api/chat/compact',
+    allowedScopes: ['admin', 'remote'],
+    description: 'Summarize and compact active Lead session context without losing memory',
+  },
   {
     method: 'POST',
     pattern: '/api/chat/agent-file',
@@ -287,6 +317,42 @@ export const ROUTE_POLICIES: ReadonlyArray<RoutePolicy> = [
     pattern: '/api/push/subscribe',
     allowedScopes: ['admin', 'remote'],
     description: 'Register Web Push subscription',
+  },
+  {
+    method: 'POST',
+    pattern: '/api/push/test',
+    allowedScopes: ['admin', 'remote'],
+    description: 'Send a test Web Push notification to subscribed devices',
+  },
+  {
+    method: 'GET',
+    pattern: '/api/schedules',
+    allowedScopes: ['admin', 'remote'],
+    description: 'List scheduled AgentHub jobs',
+  },
+  {
+    method: 'POST',
+    pattern: '/api/schedules',
+    allowedScopes: ['admin', 'remote'],
+    description: 'Create a scheduled job (once, interval, or on quota reset)',
+  },
+  {
+    method: 'POST',
+    pattern: '/api/schedules/:id/toggle',
+    allowedScopes: ['admin', 'remote'],
+    description: 'Enable or disable a scheduled job',
+  },
+  {
+    method: 'DELETE',
+    pattern: '/api/schedules/:id',
+    allowedScopes: ['admin', 'remote'],
+    description: 'Delete a scheduled job',
+  },
+  {
+    method: 'GET',
+    pattern: '/api/analytics',
+    allowedScopes: ['admin', 'remote'],
+    description: 'Read daily/weekly task, Critic, and quota analytics summary',
   },
 
   // Diagnostics & Audit Log (Admin-only)

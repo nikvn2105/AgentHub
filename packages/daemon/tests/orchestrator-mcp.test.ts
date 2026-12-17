@@ -249,6 +249,7 @@ describe('MCP SDK Streamable HTTP, Lead/Critic CLI, Permissions & Hard Limits', 
       'request_approval',
       'apply_task_result',
       'send_chat_file',
+      'update_project_memory',
     ]);
 
     const callRes = await client.callTool({ name: 'list_agents_and_quota', arguments: {} });

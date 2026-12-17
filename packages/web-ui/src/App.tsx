@@ -6,6 +6,8 @@ import {
   OctagonAlert,
   Wifi,
   WifiOff,
+  BarChart3,
+  Bell,
 } from 'lucide-react';
 import { ChatAttachment, ChatMessage, HubSettings, WsEvent } from '@agenthub/shared';
 import {
@@ -15,16 +17,18 @@ import {
   setRefreshToken,
   setRemoteToken,
   setShellToken,
+  subscribeToWebPush,
 } from './api/client';
 import { LeftSidebar } from './components/LeftSidebar';
 import { ApprovalCard, CenterChat } from './components/CenterChat';
 import { RightInspector } from './components/RightInspector';
 import { SettingsView } from './components/SettingsView';
 import { RemotePairingView } from './components/RemotePairingView';
+import { InsightsView } from './components/InsightsView';
 import { MobileNav, MobileTab } from './components/MobileNav';
 import { LiveAgentStrip } from './components/LiveAgentStrip';
 
-type TopView = 'command' | 'settings' | 'remote';
+type TopView = 'command' | 'insights' | 'settings' | 'remote';
 
 export const App: React.FC = () => {
   const [state, setState] = useState<BootstrapState | null>(null);
@@ -34,6 +38,10 @@ export const App: React.FC = () => {
   const [wsConnected, setWsConnected] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [infoToast, setInfoToast] = useState<string | null>(null);
+  const [pushSubscribed, setPushSubscribed] = useState<boolean>(
+    () => typeof Notification !== 'undefined' && Notification.permission === 'granted',
+  );
   const [manualPairCode, setManualPairCode] = useState('');
   const [hasOlderChat, setHasOlderChat] = useState(true);
   const [loadingOlderChat, setLoadingOlderChat] = useState(false);
@@ -238,6 +246,19 @@ export const App: React.FC = () => {
         }
       }
       const msg = err instanceof Error ? err.message : 'Không thể cập nhật cài đặt.';
+      setActionError(msg);
+      window.setTimeout(() => setActionError((cur) => (cur === msg ? null : cur)), 5000);
+    }
+  };
+
+  const handleQuickPushToggle = async () => {
+    try {
+      const msg = await subscribeToWebPush();
+      setPushSubscribed(true);
+      setInfoToast(msg);
+      window.setTimeout(() => setInfoToast((cur) => (cur === msg ? null : cur)), 5000);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Bật thông báo đẩy thất bại.';
       setActionError(msg);
       window.setTimeout(() => setActionError((cur) => (cur === msg ? null : cur)), 5000);
     }
@@ -481,6 +502,19 @@ export const App: React.FC = () => {
           </button>
           <button
             type="button"
+            onClick={() => setView('insights')}
+            className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1 ${
+              view === 'insights'
+                ? 'bg-blue-600 text-white'
+                : 'text-slate-300 hover:bg-hub-card'
+            }`}
+            title="Lịch hẹn tự động & Thống kê hiệu suất"
+          >
+            <BarChart3 className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Lịch & TK</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setView('settings')}
             className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1 ${
               view === 'settings'
@@ -502,6 +536,22 @@ export const App: React.FC = () => {
           >
             <Smartphone className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">iPhone QR</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleQuickPushToggle()}
+            className={`p-1.5 rounded-lg border transition ${
+              pushSubscribed
+                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25'
+                : 'bg-hub-card border-hub-border text-slate-300 hover:text-blue-300 hover:border-blue-500/40'
+            }`}
+            title={
+              pushSubscribed
+                ? 'Thông báo đẩy đang bật (bấm để đăng ký lại trên thiết bị này)'
+                : 'Bật thông báo đẩy về iPhone / trình duyệt'
+            }
+          >
+            <Bell className="w-3.5 h-3.5" />
           </button>
           <button
             type="button"
@@ -529,7 +579,7 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      {/* Action Error Toast */}
+      {/* Action Error / Info Toast */}
       {actionError && (
         <div className="px-4 py-2 bg-rose-600/20 border-b border-rose-500/40 text-xs text-rose-200 flex items-center justify-between gap-2 shrink-0">
           <span>{actionError}</span>
@@ -537,6 +587,18 @@ export const App: React.FC = () => {
             type="button"
             onClick={() => setActionError(null)}
             className="text-rose-300 hover:text-white text-[11px] font-semibold"
+          >
+            Đóng
+          </button>
+        </div>
+      )}
+      {infoToast && (
+        <div className="px-4 py-2 bg-emerald-600/20 border-b border-emerald-500/40 text-xs text-emerald-200 flex items-center justify-between gap-2 shrink-0">
+          <span>{infoToast}</span>
+          <button
+            type="button"
+            onClick={() => setInfoToast(null)}
+            className="text-emerald-300 hover:text-white text-[11px] font-semibold"
           >
             Đóng
           </button>
@@ -560,6 +622,8 @@ export const App: React.FC = () => {
 
       {/* Main Content */}
       <div className="flex-1 overflow-hidden">
+        {view === 'insights' && <InsightsView settings={state.settings} />}
+
         {view === 'settings' && (
           <SettingsView
             settings={state.settings}

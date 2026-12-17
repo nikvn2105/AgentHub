@@ -1,5 +1,5 @@
 import * as webpushNs from 'web-push';
-import type { ApprovalRequest } from '@agenthub/shared';
+import type { ApprovalRequest, TaskRecord } from '@agenthub/shared';
 import type { AgentHubDatabase, PushSubscriptionRecord } from '../db/database.js';
 
 const webpush = ((webpushNs as unknown as { default?: typeof webpushNs }).default ??
@@ -50,16 +50,22 @@ export class WebPushService {
     return record;
   }
 
-  async notifyApproval(approval: ApprovalRequest): Promise<{ sent: number; failed: number }> {
+  async sendRawNotification(data: {
+    title: string;
+    body: string;
+    url?: string;
+    approvalId?: string | null;
+    taskId?: string | null;
+  }): Promise<{ sent: number; failed: number }> {
     const subs = this.db.listPushSubscriptions();
     if (subs.length === 0) return { sent: 0, failed: 0 };
 
     const payload = JSON.stringify({
-      title: `AgentHub: ${approval.title}`,
-      body: approval.summary.slice(0, 180),
-      approvalId: approval.id,
-      taskId: approval.taskId,
-      url: '/',
+      title: data.title,
+      body: data.body.slice(0, 180),
+      approvalId: data.approvalId ?? null,
+      taskId: data.taskId ?? null,
+      url: data.url ?? '/',
     });
 
     let sent = 0;
@@ -86,5 +92,42 @@ export class WebPushService {
       }),
     );
     return { sent, failed };
+  }
+
+  async notifyApproval(approval: ApprovalRequest): Promise<{ sent: number; failed: number }> {
+    return this.sendRawNotification({
+      title: `AgentHub (Cần duyệt): ${approval.title}`,
+      body: approval.summary,
+      approvalId: approval.id,
+      taskId: approval.taskId,
+      url: '/',
+    });
+  }
+
+  async notifyTaskFinished(task: TaskRecord): Promise<{ sent: number; failed: number }> {
+    const label =
+      task.status === 'completed'
+        ? 'Hoàn tất'
+        : task.status === 'failed'
+          ? 'Thất bại'
+          : task.status === 'killed'
+            ? 'Đã dừng'
+            : task.status;
+    return this.sendRawNotification({
+      title: `AgentHub [${label}] ${task.executorAgentId}`,
+      body: task.title,
+      taskId: task.id,
+      url: '/',
+    });
+  }
+
+  async sendTestNotification(): Promise<{ sent: number; failed: number; subscriptions: number }> {
+    const subscriptions = this.db.listPushSubscriptions().length;
+    const res = await this.sendRawNotification({
+      title: 'AgentHub — Thử thông báo thành công',
+      body: 'iPhone của bạn sẽ nhận thông báo ngay khi có thẻ chờ duyệt hoặc khi Agent hoàn tất task.',
+      url: '/',
+    });
+    return { ...res, subscriptions };
   }
 }

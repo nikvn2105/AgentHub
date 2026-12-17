@@ -5,10 +5,14 @@ import {
   AgentProfile,
   ApplyResultMode,
   ApprovalRequest,
+  BatchApplyItemResult,
+  BatchApplyPreview,
+  BatchApplyTaskPreview,
   ChatAttachment,
   ChatMessage,
   CriticReview,
   DiffFileSummary,
+  ProjectMemoryRecord,
   QuotaSnapshot,
   ReasoningEffort,
   TaskLogEntry,
@@ -630,12 +634,17 @@ export class LeadOrchestrator {
     const alwaysOnSkills = settings.alwaysOnSkills ?? DEFAULT_ALWAYS_ON_SKILLS;
     const explicitSkills = extractExplicitSkills(prompt);
     const skillsBlock = buildSkillsPromptSection(alwaysOnSkills, explicitSkills, true);
+    const activeMemory = this.getProjectMemoryForPath(task.repoPath);
+    const memoryBlock = activeMemory?.content.trim()
+      ? `[GHI NHỚ DÀI HẠN DỰ ÁN]\n${activeMemory.content.trim().slice(0, 4000)}`
+      : '';
     const scopedPrompt = isAdminMode
       ? [
           '[CHẾ ĐỘ ADMIN TOÀN QUYỀN MÁY TÍNH — AGENTHUB]',
           `- Chủ máy đã chủ động bật Chế độ Admin toàn quyền máy tính. Bạn được phép đọc, ghi, sửa, xóa, cài đặt và chạy lệnh PowerShell/CMD/agent-desktop trên toàn bộ máy tính để hoàn thành yêu cầu.`,
           `- Thư mục làm việc mặc định hiện tại: ${cwd}`,
           `- Trả về đầy đủ toàn bộ kết quả thực hiện, thay đổi và lỗi (nếu có).`,
+          memoryBlock,
           skillsBlock,
           '',
           prompt,
@@ -648,6 +657,7 @@ export class LeadOrchestrator {
           `- Bạn CHỈ ĐƯỢC thao tác (tạo/sửa/xóa tệp, chạy lệnh thay đổi trạng thái) trong thư mục dự án/worktree hiện tại: ${cwd}`,
           `- Nếu cần thao tác NGOÀI phạm vi thư mục dự án này, KHÔNG tự thực hiện; hãy nêu rõ lời xin phép (đường dẫn, thao tác/lệnh cụ thể, lý do) trong báo cáo kết quả để người dùng phê duyệt.`,
           `- Trả về đầy đủ toàn bộ kết quả kiểm tra, thay đổi và đề xuất xin phép (nếu có).`,
+          memoryBlock,
           skillsBlock,
           '',
           prompt,
@@ -1355,6 +1365,212 @@ export class LeadOrchestrator {
     return res;
   }
 
+  async previewBatchApply(taskIds: string[]): Promise<BatchApplyPreview> {
+    const tasksPreview: BatchApplyTaskPreview[] = [];
+    const fileToTasks = new Map<string, Set<string>>();
+
+    for (const id of taskIds) {
+      const task = this.db.getTask(id);
+      if (!task || !task.branchName) continue;
+      let files: DiffFileSummary[] = [];
+      try {
+        if (task.worktreePath) {
+          files = await this.worktrees.getDiffStat(task.worktreePath, task.baseCommit ?? undefined);
+        }
+        if (files.length === 0) {
+          files = await this.worktrees.getBranchDiffStat(
+            task.repoPath,
+            task.branchName,
+            task.baseCommit ?? undefined,
+          );
+        }
+      } catch {
+        files = [];
+      }
+      tasksPreview.push({
+        taskId: task.id,
+        title: task.title,
+        executorAgentId: task.executorAgentId,
+        branchName: task.branchName,
+        files,
+      });
+      for (const f of files) {
+        const set = fileToTasks.get(f.path) ?? new Set<string>();
+        set.add(task.id);
+        fileToTasks.set(f.path, set);
+      }
+    }
+
+    const overlaps: Array<{ path: string; taskIds: string[] }> = [];
+    for (const [filePath, ids] of fileToTasks.entries()) {
+      if (ids.size >= 2) {
+        overlaps.push({ path: filePath, taskIds: [...ids] });
+      }
+    }
+    return { tasks: tasksPreview, overlaps };
+  }
+
+  async executeBatchApply(
+    taskIds: string[],
+    mode: 'merge' | 'cherry-pick' = 'merge',
+    targetBranch?: string,
+  ): Promise<{ ok: boolean; results: BatchApplyItemResult[] }> {
+    const results: BatchApplyItemResult[] = [];
+    let halted = false;
+
+    for (const id of taskIds) {
+      const task = this.db.getTask(id);
+      if (!task || !task.branchName) {
+        results.push({
+          taskId: id,
+          branchName: task?.branchName ?? '',
+          ok: false,
+          message: 'Task không tồn tại hoặc không có nhánh git.',
+          skipped: true,
+        });
+        continue;
+      }
+      if (halted) {
+        results.push({
+          taskId: task.id,
+          branchName: task.branchName,
+          ok: false,
+          message: 'Tạm dừng vì nhánh trước bị xung đột (conflict).',
+          skipped: true,
+        });
+        continue;
+      }
+      try {
+        const res = await this.applyTaskResult(task.id, mode, targetBranch);
+        results.push({
+          taskId: task.id,
+          branchName: task.branchName,
+          ok: res.ok,
+          message: res.message,
+          conflicts: res.conflicts,
+        });
+        if (!res.ok) halted = true;
+      } catch (err: unknown) {
+        halted = true;
+        results.push({
+          taskId: task.id,
+          branchName: task.branchName,
+          ok: false,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    const summaryLines = results.map(
+      (r) =>
+        `- \`${r.branchName || r.taskId}\`: ${r.ok ? '✅ Thành công' : r.skipped ? '⏭️ Bỏ qua' : '⚠️ Conflict/Lỗi'} — ${r.message}${r.conflicts?.length ? ` (file xung đột: ${r.conflicts.join(', ')})` : ''}`,
+    );
+    const chatMsg = this.db.addChatMessage({
+      id: `chat_${crypto.randomBytes(6).toString('hex')}`,
+      role: 'lead',
+      agentId: 'agenthub',
+      content: `**[Gộp nhiều nhánh (${mode})]**\n${summaryLines.join('\n')}`,
+      createdAt: new Date().toISOString(),
+    });
+    this.broadcast({ type: 'chat_message', message: chatMsg });
+
+    return { ok: results.every((r) => r.ok), results };
+  }
+
+  private resolveMemoryRepoKey(repoId?: string | null): string {
+    const settings = this.db.getSettings();
+    const id = repoId?.trim() || settings.activeRepoId || settings.repos[0]?.id || 'default';
+    return `project_memory:${id}`;
+  }
+
+  getProjectMemory(repoId?: string | null): ProjectMemoryRecord {
+    const settings = this.db.getSettings();
+    const effectiveRepoId = repoId?.trim() || settings.activeRepoId || settings.repos[0]?.id || 'default';
+    const stored = this.db.getKv<ProjectMemoryRecord>(`project_memory:${effectiveRepoId}`);
+    if (stored) return stored;
+    return { repoId: effectiveRepoId, content: '', updatedAt: new Date().toISOString() };
+  }
+
+  private getProjectMemoryForPath(repoPath: string): ProjectMemoryRecord | null {
+    const settings = this.db.getSettings();
+    const normalized = repoPath.replace(/\\/g, '/').toLowerCase();
+    const matched = settings.repos.find(
+      (r) => r.path.replace(/\\/g, '/').toLowerCase() === normalized,
+    );
+    const rec = this.getProjectMemory(matched?.id ?? settings.activeRepoId);
+    return rec.content.trim() ? rec : null;
+  }
+
+  saveProjectMemory(content: string, repoId?: string | null): ProjectMemoryRecord {
+    const settings = this.db.getSettings();
+    const effectiveRepoId = repoId?.trim() || settings.activeRepoId || settings.repos[0]?.id || 'default';
+    const record: ProjectMemoryRecord = {
+      repoId: effectiveRepoId,
+      content: content.trim().slice(0, 12_000),
+      updatedAt: new Date().toISOString(),
+    };
+    this.db.setKv(this.resolveMemoryRepoKey(effectiveRepoId), record);
+    return record;
+  }
+
+  async compactLeadSession(): Promise<{ summary: string; message: ChatMessage }> {
+    const settings = this.db.getSettings();
+    const leadProfile = this.db.getProfile(settings.leadAgentId);
+    const repoKey = settings.activeRepoId || settings.repos[0]?.id || 'default';
+    const sessionKey = `lead_session_id:${settings.leadAgentId}`;
+    const existingSessionId = this.db.getKv<string>(sessionKey);
+    const cwd =
+      settings.repos.find((r) => r.id === settings.activeRepoId)?.path ??
+      settings.repos[0]?.path ??
+      settings.allowedWorkspaceRoots[0] ??
+      process.cwd();
+
+    let summary = '';
+    if (leadProfile && leadProfile.enabled && existingSessionId) {
+      const compactPrompt =
+        'Hãy tóm tắt NGẮN GỌN toàn bộ tiến độ phiên hội thoại này bằng tiếng Việt thành 4 mục gạch đầu dòng để nạp sang phiên mới sạch ngữ cảnh: (1) Mục tiêu chính, (2) Việc đã hoàn tất & nhánh/file đã sửa, (3) Quyết định kỹ thuật đã chốt, (4) Việc còn dở/bước kế tiếp. Không gọi tool hay sửa file.';
+      try {
+        const res = await runLeadChatViaCli({
+          leadProfile,
+          userMessage: compactPrompt,
+          sessionId: existingSessionId,
+          mcpUrl: this.getMcpUrl(),
+          agentToken: this.agentToken,
+          cwd,
+          runner: this.runner,
+          adminMode: false,
+          alwaysOnSkills: [],
+          model: settings.leadModel ?? 'auto',
+          reasoningEffort: 'low',
+        });
+        summary = res.reply.trim();
+      } catch {
+        summary = '';
+      }
+    }
+
+    if (!summary) {
+      const recent = this.db.listChatMessages(20);
+      summary = recent
+        .slice(-10)
+        .map((m) => `- [${m.role === 'user' ? 'Người dùng' : m.agentId ?? 'Lead'}] ${m.content.replace(/\s+/g, ' ').slice(0, 180)}`)
+        .join('\n');
+    }
+
+    this.db.setKv(`lead_compacted_summary:${repoKey}`, summary.slice(0, 6000));
+    this.db.deleteKv(sessionKey);
+
+    const msg = this.db.addChatMessage({
+      id: `msg_${crypto.randomBytes(6).toString('hex')}`,
+      role: 'lead',
+      agentId: 'agenthub',
+      content: `**Đã nén ngữ cảnh (\`/compact\`) cho Lead \`${settings.leadAgentId}\`!**\nPhiên cũ đã được làm mới về ngữ cảnh sạch và tự động nạp bản tóm tắt sau cho lượt tiếp theo:\n\n${summary || '(Không có nội dung trước đó)'}`,
+      createdAt: new Date().toISOString(),
+    });
+    this.broadcast({ type: 'chat_message', message: msg });
+    return { summary, message: msg };
+  }
+
   sendFollowup(
     taskId: string,
     input: string,
@@ -1632,6 +1848,12 @@ export class LeadOrchestrator {
         ? `${displayUserContent}\n\n[Tệp đính kèm từ người dùng — bạn có thể đọc/xem trực tiếp tại đường dẫn dưới đây]\n${attachmentNotes.join('\n')}`
         : userMessage;
 
+    // Built-in /compact: summarize & reset Lead session context cleanly without losing project progress
+    if (/^\/compact\b/i.test(userMessage.trim())) {
+      const compacted = await this.compactLeadSession();
+      return { userMsg, leadMsg: compacted.message };
+    }
+
     // 1. Built-in instant slash commands (/help, /quota, /status, /pc, /mode, /admin, /new, /clear, /skills, /stop, /diff, /apply, /plan)
     const slashResult = await handleSlashCommand(
       userMessage,
@@ -1682,6 +1904,12 @@ export class LeadOrchestrator {
     } else if (leadProfile && leadProfile.enabled) {
       const sessionKey = `lead_session_id:${leadProfile.id}`;
       const existingSessionId = this.db.getKv<string>(sessionKey);
+      const repoKey = settings.activeRepoId || settings.repos[0]?.id || 'default';
+      const activeProjectMemory = this.getProjectMemory(repoKey).content;
+      const compactedKey = `lead_compacted_summary:${repoKey}`;
+      const pendingCompactedSummary = !existingSessionId
+        ? this.db.getKv<string>(compactedKey)
+        : null;
       const cwd =
         settings.repos.find((r) => r.id === settings.activeRepoId)?.path ??
         settings.repos[0]?.path ??
@@ -1741,6 +1969,8 @@ export class LeadOrchestrator {
             runner: this.runner,
             adminMode: Boolean(settings.agentAdminMode),
             alwaysOnSkills: settings.alwaysOnSkills ?? DEFAULT_ALWAYS_ON_SKILLS,
+            projectMemory: activeProjectMemory || null,
+            compactedSummary: pendingCompactedSummary || null,
             model: settings.leadModel ?? 'auto',
             reasoningEffort: settings.leadReasoningEffort ?? 'auto',
             imagePaths,
@@ -1813,6 +2043,9 @@ export class LeadOrchestrator {
 
       if (leadSessionId) {
         this.db.setKv(sessionKey, leadSessionId);
+        if (pendingCompactedSummary) {
+          this.db.deleteKv(compactedKey);
+        }
       }
       replyContent = leadReply;
     } else {

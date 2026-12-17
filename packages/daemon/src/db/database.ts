@@ -419,6 +419,10 @@ export class AgentHubDatabase {
     ]);
   }
 
+  deleteKv(key: string): void {
+    this.run('DELETE FROM kv_store WHERE key = ?', [key]);
+  }
+
   getSettings(): HubSettings {
     const defaults = createDefaultSettings();
     const stored = this.getKv<Partial<HubSettings>>('hub_settings');

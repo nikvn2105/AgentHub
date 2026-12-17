@@ -29,9 +29,11 @@ import { recoverInterruptedTasks } from '../agents/recover-tasks.js';
 import { GitWorktreeManager, resolveWorktreesBaseDir } from '../git/worktree-manager.js';
 import { HybridQuotaEngine, ProbeCommandExecutor } from '../quota/quota-engine.js';
 import { createDaemonLogger } from '../observability/logger.js';
+import { computeAnalyticsSummary } from '../observability/analytics.js';
 import { WebPushService } from '../observability/push-service.js';
 import { CriticEvaluator, LeadOrchestrator } from '../orchestrator/lead-orchestrator.js';
 import { LocalMcpServer } from '../orchestrator/mcp-server.js';
+import { TaskSchedulerService } from '../orchestrator/scheduler-service.js';
 import { RemoteAuthManager } from '../security/remote-auth.js';
 import { MAX_MEDIA_BYTES, MediaStore } from './media.js';
 
@@ -144,6 +146,7 @@ export async function createAgentHubServer(
   const WS_REPLAY_LIMIT = 500;
   let wsSeq = 0;
   const wsEventBuffer: Array<{ seq: number; payload: string }> = [];
+  const notifiedFinishedTasks = new Set<string>();
 
   const broadcast = (event: WsEvent): void => {
     const seq = ++wsSeq;
@@ -162,6 +165,19 @@ export async function createAgentHubServer(
       void pushService.notifyApproval(event.approval).catch((err) => {
         logger.warn({ err }, 'Web Push notification failed');
       });
+    } else if (
+      event.type === 'task_updated' &&
+      !event.task.id.startsWith('lead_chat_') &&
+      (event.task.status === 'completed' || event.task.status === 'failed')
+    ) {
+      const key = `${event.task.id}:${event.task.status}`;
+      if (!notifiedFinishedTasks.has(key)) {
+        notifiedFinishedTasks.add(key);
+        if (notifiedFinishedTasks.size > 300) notifiedFinishedTasks.clear();
+        void pushService.notifyTaskFinished(event.task).catch((err) => {
+          logger.warn({ err }, 'Task finished Web Push notification failed');
+        });
+      }
     }
   };
 
@@ -202,6 +218,26 @@ export async function createAgentHubServer(
     mediaStore,
   );
   const mcp = new LocalMcpServer(orchestrator);
+  const scheduler = new TaskSchedulerService(
+    db,
+    () => quota.getLatestSnapshots(),
+    async (job) => {
+      const settings = db.getSettings();
+      const targetRepo = job.repoId
+        ? settings.repos.find((r) => r.id === job.repoId)?.path
+        : undefined;
+      const res = await orchestrator.dispatchTask({
+        title: `[Lịch] ${job.name}`,
+        prompt: job.prompt,
+        repoPath: targetRepo,
+        requestedByAgentId: settings.leadAgentId,
+      });
+      return res.message;
+    },
+  );
+  if (options.startWatcher !== false) {
+    scheduler.start(30_000);
+  }
 
   const app = express();
   app.use(createHostAndOriginMiddleware(() => db.getSettings()));
@@ -1008,6 +1044,61 @@ export async function createAgentHubServer(
     res.json({ messages: db.listChatMessages(limit, beforeId) });
   });
 
+  app.get('/api/projects/:id/memory', (req, res) => {
+    res.json({ memory: orchestrator.getProjectMemory(req.params.id) });
+  });
+
+  app.put('/api/projects/:id/memory', (req: AuthenticatedRequest, res) => {
+    const content = typeof req.body?.content === 'string' ? req.body.content : '';
+    const memory = orchestrator.saveProjectMemory(content, req.params.id);
+    db.recordAudit({
+      action: 'project_memory_updated',
+      actor: req.auth?.actor ?? 'local-admin',
+      scope: req.auth?.scope ?? 'admin',
+      deviceId: req.auth?.deviceId ?? null,
+      targetId: memory.repoId,
+      details: { length: memory.content.length },
+    });
+    res.json({ memory });
+  });
+
+  app.post('/api/tasks/batch-apply/preview', async (req, res) => {
+    const taskIds = Array.isArray(req.body?.taskIds)
+      ? (req.body.taskIds as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : [];
+    if (taskIds.length === 0) {
+      res.status(400).json({ error: 'Cần chọn ít nhất 1 task để kiểm tra gộp.' });
+      return;
+    }
+    const preview = await orchestrator.previewBatchApply(taskIds);
+    res.json(preview);
+  });
+
+  app.post('/api/tasks/batch-apply', async (req: AuthenticatedRequest, res) => {
+    const taskIds = Array.isArray(req.body?.taskIds)
+      ? (req.body.taskIds as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : [];
+    if (taskIds.length === 0) {
+      res.status(400).json({ error: 'Cần chọn ít nhất 1 task để gộp.' });
+      return;
+    }
+    const mode = req.body?.mode === 'cherry-pick' ? 'cherry-pick' : 'merge';
+    const targetBranch =
+      typeof req.body?.targetBranch === 'string' && req.body.targetBranch.trim()
+        ? req.body.targetBranch.trim()
+        : undefined;
+    const result = await orchestrator.executeBatchApply(taskIds, mode, targetBranch);
+    db.recordAudit({
+      action: 'batch_apply_executed',
+      actor: req.auth?.actor ?? 'local-admin',
+      scope: req.auth?.scope ?? 'admin',
+      deviceId: req.auth?.deviceId ?? null,
+      targetId: taskIds.join(','),
+      details: { mode, ok: result.ok, count: taskIds.length },
+    });
+    res.json(result);
+  });
+
   // Web Push notifications (iOS 16.4+ PWA & desktop browsers)
   app.get('/api/push/vapid-public-key', (_req, res) => {
     res.json({ publicKey: pushService.getPublicKey() });
@@ -1027,6 +1118,75 @@ export async function createAgentHubServer(
       deviceId: req.auth?.deviceId ?? null,
     });
     res.status(201).json({ ok: true, subscription: { endpoint: saved.endpoint, deviceId: saved.deviceId } });
+  });
+
+  app.post('/api/push/test', async (_req, res) => {
+    const result = await pushService.sendTestNotification();
+    res.json(result);
+  });
+
+  app.post('/api/chat/compact', async (_req, res) => {
+    try {
+      const result = await orchestrator.compactLeadSession();
+      res.json({ ok: true, ...result });
+    } catch (err: unknown) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // Scheduled Jobs (once / interval / quota_reset)
+  app.get('/api/schedules', (_req, res) => {
+    res.json({ jobs: scheduler.list() });
+  });
+
+  app.post('/api/schedules', (req, res) => {
+    const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+    const triggerKind = req.body?.triggerKind;
+    if (!prompt) {
+      res.status(400).json({ error: 'Thiếu nội dung lệnh/prompt cho lịch chạy.' });
+      return;
+    }
+    if (triggerKind !== 'once' && triggerKind !== 'interval' && triggerKind !== 'quota_reset') {
+      res.status(400).json({ error: 'triggerKind phải là once, interval hoặc quota_reset.' });
+      return;
+    }
+    try {
+      const job = scheduler.create({
+        name: typeof req.body?.name === 'string' ? req.body.name : prompt.slice(0, 48),
+        prompt,
+        repoId: typeof req.body?.repoId === 'string' ? req.body.repoId : null,
+        triggerKind,
+        runAt: typeof req.body?.runAt === 'string' ? req.body.runAt : null,
+        everyMinutes: typeof req.body?.everyMinutes === 'number' ? req.body.everyMinutes : Number(req.body?.everyMinutes ?? 60),
+      });
+      res.status(201).json({ job });
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/schedules/:id/toggle', (req, res) => {
+    const job = scheduler.toggle(req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Không tìm thấy lịch chạy.' });
+      return;
+    }
+    res.json({ job });
+  });
+
+  app.delete('/api/schedules/:id', (req, res) => {
+    const removed = scheduler.remove(req.params.id);
+    if (!removed) {
+      res.status(404).json({ error: 'Không tìm thấy lịch chạy.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // Daily / Weekly Analytics
+  app.get('/api/analytics', (req, res) => {
+    const days = Number(req.query.days ?? 7);
+    res.json({ summary: computeAnalyticsSummary(db, Number.isFinite(days) ? days : 7) });
   });
 
   // Diagnostics & Unified Audit Log
@@ -1356,6 +1516,7 @@ export async function createAgentHubServer(
   });
 
   const close = async (): Promise<void> => {
+    scheduler.stop();
     quota.stopWatcher();
     await mcp.close();
     await orchestrator.triggerKillSwitch();

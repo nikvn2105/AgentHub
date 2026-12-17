@@ -36,6 +36,23 @@ export const RemotePairingView: React.FC<RemotePairingViewProps> = ({
     }
   };
 
+  const handleTestPush = async () => {
+    setPushMsg(null);
+    try {
+      const res = await apiRequest<{ sent: number; failed: number; subscriptions: number }>(
+        '/api/push/test',
+        { method: 'POST' },
+      );
+      setPushMsg(
+        res.subscriptions === 0
+          ? 'Chưa có thiết bị nào đăng ký nhận thông báo. Hãy bấm "Bật thông báo" trước.'
+          : `Đã gửi thử thông báo tới ${res.sent}/${res.subscriptions} thiết bị.`,
+      );
+    } catch (err: unknown) {
+      setPushMsg(err instanceof Error ? err.message : 'Không thể gửi thử thông báo.');
+    }
+  };
+
   const handleGenerateQr = async () => {
     const res = await apiRequest<{ qrSvg: string; pairingUrl: string; expiresAt: string }>(
       '/api/remote/pairing',
@@ -200,16 +217,25 @@ export const RemotePairingView: React.FC<RemotePairingViewProps> = ({
               <Bell className="w-4 h-4 text-blue-400" /> Thông báo Đẩy (Web Push cho iPhone PWA)
             </h2>
             <p className="text-slate-400 mt-0.5">
-              Nhận thông báo khi có thẻ duyệt mới (iOS 16.4+ yêu cầu đã bấm &ldquo;Thêm vào MH chính&rdquo;).
+              Nhận thông báo khi có thẻ duyệt mới hoặc khi Executor hoàn tất / lỗi task (iOS 16.4+ yêu cầu đã bấm &ldquo;Thêm vào MH chính&rdquo;).
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => void handleEnablePush()}
-            className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium"
-          >
-            Bật thông báo đẩy
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleEnablePush()}
+              className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium"
+            >
+              Bật thông báo đẩy
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleTestPush()}
+              className="px-3 py-1.5 rounded-lg bg-hub-card hover:bg-hub-border border border-hub-border text-slate-200 text-xs font-medium"
+            >
+              Gửi thử thông báo
+            </button>
+          </div>
         </div>
         {pushMsg && <p className="text-emerald-300">{pushMsg}</p>}
       </section>

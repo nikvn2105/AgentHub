@@ -285,6 +285,35 @@ export class GitWorktreeManager {
     return Array.from(files.values());
   }
 
+  async getBranchDiffStat(
+    repoPath: string,
+    branchName: string,
+    baseCommit?: string,
+  ): Promise<DiffFileSummary[]> {
+    if (!fs.existsSync(repoPath)) return [];
+    const base = baseCommit || 'HEAD';
+    const files = new Map<string, DiffFileSummary>();
+    try {
+      const numstat = await this.git(repoPath, [
+        'diff',
+        '--numstat',
+        `${base}...${branchName}`,
+      ]);
+      for (const line of numstat.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        const [addStr, delStr, ...rest] = line.split('\t');
+        const filePath = rest.join('\t').trim();
+        if (!filePath) continue;
+        const additions = addStr === '-' ? 0 : Number.parseInt(addStr, 10) || 0;
+        const deletions = delStr === '-' ? 0 : Number.parseInt(delStr, 10) || 0;
+        files.set(filePath, { path: filePath, additions, deletions, status: 'modified' });
+      }
+    } catch {
+      return [];
+    }
+    return Array.from(files.values());
+  }
+
   async getFileDiff(worktreePath: string, filePath: string, baseCommit?: string): Promise<{
     path: string;
     diff: string;

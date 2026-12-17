@@ -298,6 +298,8 @@ export async function runLeadChatViaCli(params: {
   runner: AgentProcessRunner;
   adminMode?: boolean;
   alwaysOnSkills?: string[];
+  projectMemory?: string | null;
+  compactedSummary?: string | null;
   model?: string | null;
   reasoningEffort?: ReasoningEffort | null;
   imagePaths?: string[];
@@ -318,6 +320,8 @@ export async function runLeadChatViaCli(params: {
     runner,
     adminMode = false,
     alwaysOnSkills = DEFAULT_ALWAYS_ON_SKILLS,
+    projectMemory = null,
+    compactedSummary = null,
     model = 'auto',
     reasoningEffort = 'auto',
     imagePaths = [],
@@ -338,8 +342,16 @@ export async function runLeadChatViaCli(params: {
     const fullSkillsBlock = buildSkillsPromptSection(alwaysOnSkills, explicitSkills, true);
     const explicitOnlyBlock =
       explicitSkills.length > 0 ? buildSkillsPromptSection([], explicitSkills, false) : '';
+    const memorySection = projectMemory?.trim()
+      ? `[GHI NHỚ DÀI HẠN DỰ ÁN — LUÔN TUÂN THỦ]\n${projectMemory.trim().slice(0, 6000)}`
+      : '';
+    const compactedSection = compactedSummary?.trim()
+      ? `[TÓM TẮT PHIÊN TRƯỚC SAU KHI NÉN NGỮ CẢNH (/compact)]\n${compactedSummary.trim().slice(0, 6000)}`
+      : '';
     const activeSystemPrompt = [
       adminMode ? LEAD_ADMIN_SYSTEM_PROMPT_VI : LEAD_SYSTEM_PROMPT_VI,
+      memorySection,
+      compactedSection,
       fullSkillsBlock,
     ]
       .filter(Boolean)

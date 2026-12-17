@@ -19,9 +19,14 @@ import {
   FilePenLine,
   Brain,
   ArrowDown,
+  AlertTriangle,
+  CheckSquare,
+  Square,
 } from 'lucide-react';
 import {
   ApplyResultMode,
+  BatchApplyItemResult,
+  BatchApplyPreview,
   DiffFileSummary,
   PaginatedTaskLogs,
   QuotaSnapshot,
@@ -226,6 +231,14 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const [loadingFileDiff, setLoadingFileDiff] = useState(false);
   const [applyMode, setApplyMode] = useState<ApplyResultMode>('merge');
   const [applyFeedback, setApplyFeedback] = useState<string | null>(null);
+  const [batchOpen, setBatchOpen] = useState(false);
+  const [batchSelectedIds, setBatchSelectedIds] = useState<string[]>([]);
+  const [batchMode, setBatchMode] = useState<'merge' | 'cherry-pick'>('merge');
+  const [batchPreview, setBatchPreview] = useState<BatchApplyPreview | null>(null);
+  const [batchLoadingPreview, setBatchLoadingPreview] = useState(false);
+  const [batchRunning, setBatchRunning] = useState(false);
+  const [batchResults, setBatchResults] = useState<BatchApplyItemResult[] | null>(null);
+  const [batchError, setBatchError] = useState<string | null>(null);
   const [stickToBottom, setStickToBottom] = useState(true);
   const streamScrollRef = useRef<HTMLDivElement | null>(null);
 
@@ -383,6 +396,71 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const sortedTasks = useMemo(() => {
     return [...tasks].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
   }, [tasks]);
+
+  const completedBranchTasks = useMemo(
+    () => sortedTasks.filter((t) => t.status === 'completed' && Boolean(t.branchName)),
+    [sortedTasks],
+  );
+
+  // Auto-preview file overlaps whenever selected batch branches change
+  useEffect(() => {
+    if (!batchOpen || batchSelectedIds.length === 0) {
+      setBatchPreview(null);
+      return;
+    }
+    let cancelled = false;
+    setBatchLoadingPreview(true);
+    setBatchError(null);
+    void apiRequest<BatchApplyPreview>('/api/tasks/batch-apply/preview', {
+      method: 'POST',
+      body: JSON.stringify({ taskIds: batchSelectedIds }),
+    })
+      .then((res) => {
+        if (!cancelled) setBatchPreview(res);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setBatchError(err instanceof Error ? err.message : 'Không thể phân tích trùng lặp nhánh.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setBatchLoadingPreview(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [batchOpen, batchSelectedIds]);
+
+  const toggleBatchTask = (id: string) => {
+    setBatchResults(null);
+    setBatchSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  };
+
+  const handleRunBatchApply = async () => {
+    if (batchSelectedIds.length === 0 || batchRunning) return;
+    setBatchRunning(true);
+    setBatchError(null);
+    setBatchResults(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        results: BatchApplyItemResult[];
+      }>('/api/tasks/batch-apply', {
+        method: 'POST',
+        body: JSON.stringify({ taskIds: batchSelectedIds, mode: batchMode }),
+      });
+      setBatchResults(res.results);
+      if (taskId) {
+        void onRefreshDiff(taskId);
+      }
+    } catch (err: unknown) {
+      setBatchError(err instanceof Error ? err.message : 'Gộp hàng loạt thất bại.');
+    } finally {
+      setBatchRunning(false);
+    }
+  };
 
   const anyActiveTask = useMemo(
     () => Boolean((task && isTaskActiveStatus(task.status)) || tasks.some((t) => isTaskActiveStatus(t.status))),
@@ -908,6 +986,130 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             {applyFeedback && (
               <div className="rounded-lg bg-blue-500/10 border border-blue-500/30 p-2 text-[11px] text-blue-200">
                 {applyFeedback}
+              </div>
+            )}
+
+            {/* Batch Multi-Branch Apply Panel */}
+            {completedBranchTasks.length >= 2 && (
+              <div className="rounded-xl bg-hub-card/70 border border-hub-border overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setBatchOpen((v) => !v)}
+                  className="w-full px-2.5 py-2 flex items-center justify-between text-left text-[11px] font-semibold text-slate-200 hover:bg-hub-card"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <GitMerge className="w-3.5 h-3.5 text-emerald-400" />
+                    Gộp nhiều nhánh ({completedBranchTasks.length} nhánh hoàn tất)
+                  </span>
+                  {batchOpen ? (
+                    <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                  )}
+                </button>
+                {batchOpen && (
+                  <div className="p-2.5 border-t border-hub-border space-y-2 text-[11px]">
+                    <div className="max-h-36 overflow-y-auto space-y-1">
+                      {completedBranchTasks.slice(0, 15).map((bt) => {
+                        const checked = batchSelectedIds.includes(bt.id);
+                        return (
+                          <button
+                            key={bt.id}
+                            type="button"
+                            onClick={() => toggleBatchTask(bt.id)}
+                            className={`w-full px-2 py-1 rounded-lg border text-left flex items-center justify-between gap-2 ${
+                              checked
+                                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-100'
+                                : 'bg-hub-bg/60 border-hub-border text-slate-300 hover:bg-hub-card'
+                            }`}
+                          >
+                            <span className="flex items-center gap-1.5 min-w-0">
+                              {checked ? (
+                                <CheckSquare className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                              ) : (
+                                <Square className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                              )}
+                              <span className="truncate">{bt.title}</span>
+                            </span>
+                            <span className="font-mono text-[10px] text-slate-400 shrink-0">
+                              {bt.branchName?.replace(/^agenthub\//, '')}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {batchLoadingPreview && (
+                      <div className="text-[11px] text-slate-400">Đang kiểm tra file trùng lặp...</div>
+                    )}
+
+                    {batchPreview && batchPreview.overlaps.length > 0 && (
+                      <div className="rounded-lg bg-amber-500/10 border border-amber-500/40 p-2 space-y-1 text-amber-200">
+                        <div className="font-semibold flex items-center gap-1">
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          Cảnh báo trùng file ({batchPreview.overlaps.length} file sửa ở ≥2 nhánh)
+                        </div>
+                        <div className="max-h-24 overflow-y-auto space-y-0.5 font-mono text-[10px]">
+                          {batchPreview.overlaps.map((ov) => (
+                            <div key={ov.path} className="truncate">
+                              • {ov.path} ({ov.taskIds.length} nhánh)
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {batchPreview &&
+                      batchPreview.overlaps.length === 0 &&
+                      batchSelectedIds.length >= 2 && (
+                        <div className="rounded-lg bg-emerald-500/10 border border-emerald-500/30 px-2 py-1 text-emerald-300">
+                          Không có file trùng lặp giữa {batchSelectedIds.length} nhánh đã chọn.
+                        </div>
+                      )}
+
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <select
+                        value={batchMode}
+                        onChange={(e) => setBatchMode(e.target.value as 'merge' | 'cherry-pick')}
+                        className="rounded bg-hub-bg border border-hub-border px-2 py-1 text-[11px] text-slate-200"
+                      >
+                        <option value="merge">Merge --no-ff tuần tự</option>
+                        <option value="cherry-pick">Cherry-pick tuần tự</option>
+                      </select>
+                      <button
+                        type="button"
+                        disabled={batchSelectedIds.length === 0 || batchRunning}
+                        onClick={() => void handleRunBatchApply()}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-semibold flex items-center gap-1"
+                      >
+                        <GitMerge className="w-3 h-3" />
+                        {batchRunning
+                          ? 'Đang gộp...'
+                          : `Gộp tuần tự (${batchSelectedIds.length})`}
+                      </button>
+                    </div>
+
+                    {batchError && <div className="text-rose-300">{batchError}</div>}
+
+                    {batchResults && (
+                      <div className="space-y-1 pt-1 border-t border-hub-border">
+                        {batchResults.map((r) => (
+                          <div
+                            key={r.taskId}
+                            className={`px-2 py-1 rounded text-[10px] ${
+                              r.ok
+                                ? 'bg-emerald-500/15 text-emerald-200'
+                                : 'bg-rose-500/15 text-rose-200'
+                            }`}
+                          >
+                            <strong>{r.branchName || r.taskId}:</strong> {r.message}
+                            {r.conflicts?.length ? ` (Conflict: ${r.conflicts.join(', ')})` : ''}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 

@@ -188,6 +188,79 @@ export interface AuditLogEntry {
   createdAt: string;
 }
 
+export interface BatchApplyTaskPreview {
+  taskId: string;
+  title: string;
+  executorAgentId: string;
+  branchName: string;
+  files: DiffFileSummary[];
+}
+
+export interface BatchApplyPreview {
+  tasks: BatchApplyTaskPreview[];
+  overlaps: Array<{ path: string; taskIds: string[] }>;
+}
+
+export interface BatchApplyItemResult {
+  taskId: string;
+  branchName: string;
+  ok: boolean;
+  message: string;
+  conflicts?: string[];
+  skipped?: boolean;
+}
+
+export interface ProjectMemoryRecord {
+  repoId: string;
+  content: string;
+  updatedAt: string;
+}
+
+export type ScheduleTriggerKind = 'once' | 'interval' | 'quota_reset';
+
+export interface ScheduledJob {
+  id: string;
+  name: string;
+  prompt: string;
+  repoId: string | null;
+  triggerKind: ScheduleTriggerKind;
+  runAt: string | null; // ISO timestamp for 'once'
+  everyMinutes: number | null; // interval minutes for 'interval'
+  enabled: boolean;
+  lastRunAt: string | null;
+  nextRunAt: string | null;
+  lastResult: string | null;
+  createdAt: string;
+}
+
+export interface AnalyticsSummary {
+  days: number;
+  todayCompleted: number;
+  todayFailed: number;
+  periodTotal: number;
+  periodCompleted: number;
+  periodFailed: number;
+  periodKilled: number;
+  criticFirstPassRatePct: number | null;
+  criticTotalReviewed: number;
+  byAgent: Array<{
+    agentId: string;
+    total: number;
+    completed: number;
+    failed: number;
+    avgDurationSec: number;
+    totalInputTokens: number;
+    totalOutputTokens: number;
+    totalCostUsd: number;
+  }>;
+  byDay: Array<{
+    date: string;
+    completed: number;
+    failed: number;
+    other: number;
+  }>;
+}
+
 export interface TaskRecord {
   id: string;
   title: string;
