@@ -541,7 +541,7 @@ export const App: React.FC = () => {
   return (
     <div className="h-full flex flex-col bg-hub-bg text-zinc-100 overflow-hidden">
       {/* Slim Linear Top Bar with iOS Standalone Safe-Area Top Inset */}
-      <header className="pt-[env(safe-area-inset-top)] border-b border-hub-border bg-hub-panel shrink-0">
+      <header className="pwa-safe-top pt-[env(safe-area-inset-top)] border-b border-hub-border bg-hub-panel shrink-0">
         <div className="h-10 sm:h-11 px-2.5 sm:px-3.5 flex items-center justify-between gap-1.5">
         <div className="flex items-center gap-2 min-w-0">
           {view === 'command' && (

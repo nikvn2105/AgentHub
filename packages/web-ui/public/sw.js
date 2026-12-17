@@ -1,5 +1,5 @@
 /* AgentHub PWA Service Worker: Web Push (iOS 16.4+) & Read-Only Offline Shell */
-const CACHE_NAME = 'agenthub-static-v2';
+const CACHE_NAME = 'agenthub-static-v3';
 const STATIC_ASSETS = ['/', '/index.html', '/manifest.webmanifest', '/apple-touch-icon.png', '/icon-192.png'];
 
 self.addEventListener('install', (event) => {
