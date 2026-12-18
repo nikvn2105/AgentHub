@@ -251,6 +251,7 @@ export const ROUTE_POLICIES: ReadonlyArray<RoutePolicy> = [
   { method: 'PATCH', pattern: '/api/conversations/:id', allowedScopes: ['admin', 'remote'], description: 'Rename conversation' },
   { method: 'DELETE', pattern: '/api/conversations/:id', allowedScopes: ['admin', 'remote'], description: 'Delete conversation' },
   { method: 'GET', pattern: '/api/chat', allowedScopes: ['admin', 'remote'], description: 'Read chat history' },
+  { method: 'GET', pattern: '/api/chat/search', allowedScopes: ['admin', 'remote'], description: 'Search chat history' },
   { method: 'POST', pattern: '/api/chat', allowedScopes: ['admin', 'remote'], description: 'Send chat message to Lead' },
   {
     method: 'POST',

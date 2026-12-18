@@ -39,6 +39,7 @@ import {
   AutonomyMode,
   ChatAttachment,
   ChatMessage,
+  ChatSearchMatch,
   DiffFileSummary,
   HubSettings,
   PROVIDER_MODEL_CATALOG,
@@ -271,6 +272,7 @@ interface CenterChatProps {
   snapshots?: Record<string, QuotaSnapshot>;
   skills?: Array<{ name: string; description: string }>;
   messages: ChatMessage[];
+  searchTarget?: ChatSearchMatch;
   approvals: ApprovalRequest[];
   tasks: TaskRecord[];
   hasOlderChat?: boolean;
@@ -285,7 +287,7 @@ interface CenterChatProps {
   onSelectProject: (repoId: string) => Promise<void>;
   onUpdateSettings: (patch: Partial<HubSettings>) => Promise<void>;
   onResolveApproval: (id: string, decision: 'approved' | 'rejected') => Promise<void>;
-  onSelectTask: (taskId: string) => void;
+  onSelectTask: (taskId: string, tab?: 'diff') => void;
 }
 
 const SLASH_COMMAND_SUGGESTIONS: Array<{
@@ -346,6 +348,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   snapshots,
   skills = [],
   messages,
+  searchTarget,
   approvals,
   tasks,
   hasOlderChat,
@@ -510,6 +513,8 @@ export const CenterChat: React.FC<CenterChatProps> = ({
     }
   };
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const searchMessageRef = useRef<HTMLDivElement>(null);
+  const scrolledSearchTarget = useRef<ChatSearchMatch>();
   const stickChatToBottomRef = useRef(true);
   const [showScrollDown, setShowScrollDown] = useState(false);
 
@@ -542,6 +547,15 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   useLayoutEffect(() => {
     if (messages.length > 0 && stickChatToBottomRef.current) scrollChatToBottom();
   }, [messages]);
+
+  useLayoutEffect(() => {
+    const message = searchMessageRef.current;
+    if (!searchTarget || scrolledSearchTarget.current === searchTarget || !message?.getClientRects().length) return;
+    scrolledSearchTarget.current = searchTarget;
+    stickChatToBottomRef.current = false;
+    setExpandedBranchIds((previous) => ({ ...previous, [searchTarget.messageId]: true }));
+    message.scrollIntoView({ block: 'center' });
+  }, [messages, searchTarget]);
 
   const handleChatScroll = (e: React.UIEvent<HTMLDivElement>) => {
     const el = e.currentTarget;
@@ -1397,6 +1411,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
           const isUser = msg.role === 'user';
           const childReplies = childrenByLeadId.get(msg.id) ?? [];
           const linkedTask = msg.taskId ? taskById.get(msg.taskId) : null;
+          const executorTaskId = isExecutorChildMsg(msg) ? msg.taskId : undefined;
           const retryPrompt = (() => {
             if (msg.role !== 'lead' || !isLeadAnchorMsg(msg) || msg.attachments?.length) return;
             for (let i = msgIdx - 1; i >= 0; i--) {
@@ -1429,6 +1444,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
           return (
             <div
               key={msg.id}
+              ref={searchTarget?.messageId === msg.id ? searchMessageRef : undefined}
               className={`flex gap-2.5 ${isUser ? 'justify-end' : 'justify-start'}`}
             >
               {!isUser && (
@@ -1613,7 +1629,8 @@ export const CenterChat: React.FC<CenterChatProps> = ({
 
                       <div className="border-l-2 border-sky-500/30 pl-2.5 ml-1 space-y-1.5">
                         {childReplies.map((cm) => {
-                          const childTask = cm.taskId ? taskById.get(cm.taskId) : null;
+                          const childTaskId = cm.taskId;
+                          const childTask = childTaskId ? taskById.get(childTaskId) : null;
                           const childTel = childTask ? deriveTaskTelemetry(childTask, nowMs, snapshots) : null;
                           const childAgent = cm.agentId ?? childTask?.executorAgentId ?? 'executor';
                           const childMood = childTel
@@ -1631,6 +1648,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                           return (
                             <div
                               key={cm.id}
+                              ref={searchTarget?.messageId === cm.id ? searchMessageRef : undefined}
                               className={`rounded-xl border transition overflow-hidden ${
                                 childTel?.isActive
                                   ? 'bg-hub-bg/90 border-sky-500/40'
@@ -1644,7 +1662,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                                   setExpandedBranchIds((prev) => ({ ...prev, [cm.id]: !isOpen }))
                                 }
                                 onKeyDown={(e) => {
-                                  if (e.key === 'Enter' || e.key === ' ') {
+                                  if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
                                     e.preventDefault();
                                     setExpandedBranchIds((prev) => ({ ...prev, [cm.id]: !isOpen }));
                                   }
@@ -1694,6 +1712,18 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                                 </div>
 
                                 <div className="flex items-center gap-1 shrink-0">
+                                  {childTaskId && (
+                                    <button
+                                      type="button"
+                                      onClick={(event) => {
+                                        event.stopPropagation();
+                                        onSelectTask(childTaskId, 'diff');
+                                      }}
+                                      className="rounded px-1.5 py-1 text-[10px] text-sky-300 hover:bg-sky-500/15"
+                                    >
+                                      Xem thay đổi
+                                    </button>
+                                  )}
                                   {childTask && (
                                     <button
                                       type="button"
@@ -1784,6 +1814,15 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                       </div>
                     </div>
                     <Play className="w-4 h-4 text-blue-400 shrink-0" />
+                  </button>
+                )}
+                {executorTaskId && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectTask(executorTaskId, 'diff')}
+                    className="rounded px-2 py-1 text-xs text-sky-300 hover:bg-sky-500/15"
+                  >
+                    Xem thay đổi
                   </button>
                 )}
               </div>

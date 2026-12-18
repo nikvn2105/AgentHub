@@ -357,6 +357,15 @@ export interface ChatMessage {
   createdAt: string;
 }
 
+export interface ChatSearchMatch {
+  conversationId: string;
+  conversationTitle: string;
+  messageId: string;
+  role: ChatMessage['role'];
+  snippet: string;
+  createdAt: string;
+}
+
 export interface PairedDevice {
   id: string;
   name: string;

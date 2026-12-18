@@ -7,6 +7,7 @@ import {
   ApprovalRequest,
   AuditLogEntry,
   ChatMessage,
+  ChatSearchMatch,
   Conversation,
   DEFAULT_CONVERSATION_ID,
   HubSettings,
@@ -20,7 +21,7 @@ import {
   createDefaultSettings,
 } from '@agenthub/shared';
 
-export const CURRENT_SCHEMA_VERSION = 6;
+export const CURRENT_SCHEMA_VERSION = 7;
 const NEW_CONVERSATION_TITLE = 'Cuộc trò chuyện mới';
 
 export interface WorktreeRecord {
@@ -97,6 +98,7 @@ export class AgentHubDatabase {
   protected db: NodeDatabaseSync;
   protected readonly filePath: string | null;
   private closed = false;
+  private chatSearchFts = false;
 
   private constructor(filePath: string | null) {
     this.filePath = filePath;
@@ -117,6 +119,7 @@ export class AgentHubDatabase {
     instance.migrateLegacyQuotaProbes();
     instance.migrateHardLimits();
     instance.migrateConversations();
+    instance.migrateChatSearch();
     instance.seedDefaultsIfEmpty();
     return instance;
   }
@@ -398,6 +401,46 @@ export class AgentHubDatabase {
       );
       this.run("UPDATE kv_store SET key = key || ? WHERE key GLOB 'lead_compacted_summary:*'", [`:${DEFAULT_CONVERSATION_ID}`]);
       this.setKv('schema_version', 6);
+    });
+  }
+
+  private migrateChatSearch(): void {
+    try {
+      this.db.exec("CREATE VIRTUAL TABLE temp.chat_fts_probe USING fts5(content, tokenize='trigram')");
+      this.db.exec('DROP TABLE temp.chat_fts_probe');
+      this.chatSearchFts = true;
+    } catch (error) {
+      if (!(error instanceof Error) || !/no such (module|tokenizer)/i.test(error.message)) throw error;
+    }
+
+    const hasTriggers = () => Boolean(this.db.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'chat_fts_insert'",
+    ).get());
+    const version = () => this.getKv<number>('schema_version') ?? 1;
+    if (version() >= 7 && this.chatSearchFts === hasTriggers()) return;
+    this.transaction(() => {
+      if (this.chatSearchFts && !hasTriggers()) {
+        this.db.exec(`
+          CREATE VIRTUAL TABLE IF NOT EXISTS chat_messages_fts USING fts5(content, tokenize='trigram');
+          DELETE FROM chat_messages_fts;
+          INSERT INTO chat_messages_fts(rowid, content)
+            SELECT rowid, json_extract(data_json, '$.content') FROM chat_messages;
+          CREATE TRIGGER chat_fts_insert AFTER INSERT ON chat_messages BEGIN
+            INSERT INTO chat_messages_fts(rowid, content) VALUES (new.rowid, json_extract(new.data_json, '$.content'));
+          END;
+          CREATE TRIGGER chat_fts_delete AFTER DELETE ON chat_messages BEGIN
+            DELETE FROM chat_messages_fts WHERE rowid = old.rowid;
+          END;
+          CREATE TRIGGER chat_fts_update AFTER UPDATE ON chat_messages BEGIN
+            DELETE FROM chat_messages_fts WHERE rowid = old.rowid;
+            INSERT INTO chat_messages_fts(rowid, content) VALUES (new.rowid, json_extract(new.data_json, '$.content'));
+          END;
+        `);
+      } else if (!this.chatSearchFts && hasTriggers()) {
+        // Allow writes when a database indexed by an earlier runtime is opened without FTS5.
+        this.db.exec('DROP TRIGGER chat_fts_insert; DROP TRIGGER chat_fts_delete; DROP TRIGGER chat_fts_update;');
+      }
+      if (version() < 7) this.setKv('schema_version', 7);
     });
   }
 
@@ -828,9 +871,12 @@ export class AgentHubDatabase {
           );
         }
       }
-      this.run('INSERT OR REPLACE INTO chat_messages (id, created_at, data_json, conversation_id) VALUES (?, ?, ?, ?)', [
-        msg.id, msg.createdAt, JSON.stringify(message), conversationId,
-      ]);
+      this.run(
+        `INSERT INTO chat_messages (id, created_at, data_json, conversation_id) VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET created_at = excluded.created_at,
+           data_json = excluded.data_json, conversation_id = excluded.conversation_id`,
+        [msg.id, msg.createdAt, JSON.stringify(message), conversationId],
+      );
       this.run('UPDATE conversations SET updated_at = ? WHERE id = ?', [new Date().toISOString(), conversationId]);
       return message;
     });
@@ -867,6 +913,35 @@ export class AgentHubDatabase {
       );
     }
     return rows.reverse().map((r) => ({ ...(JSON.parse(String(r.data_json)) as ChatMessage), conversationId }));
+  }
+
+  searchChatMessages(query: string, limit = 30): ChatSearchMatch[] {
+    const q = query.trim().slice(0, 200);
+    if (!q || q.includes('\0')) return [];
+    const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.max(1, Math.min(100, Math.trunc(limit))) : 30;
+    // Trigrams need at least three characters. Quote MATCH phrases so punctuation is literal.
+    const useFts = this.chatSearchFts && [...q].length >= 3;
+    const predicate = useFts
+      ? 'm.rowid IN (SELECT rowid FROM chat_messages_fts WHERE chat_messages_fts MATCH ?)'
+      : "json_extract(m.data_json, '$.content') LIKE ? ESCAPE '!'";
+    const term = useFts ? `"${q.replaceAll('"', '""')}"` : `%${q.replace(/[!%_]/g, '!$&')}%`;
+    const rows = this.queryAll(
+      `SELECT m.conversation_id AS conversationId, c.title AS conversationTitle, m.id AS messageId,
+         json_extract(m.data_json, '$.role') AS role, json_extract(m.data_json, '$.content') AS content,
+         m.created_at AS createdAt
+       FROM chat_messages m JOIN conversations c ON c.id = m.conversation_id
+       WHERE ${predicate} ORDER BY m.created_at DESC, m.id DESC LIMIT ?`,
+      [term, safeLimit],
+    ) as unknown as Array<Omit<ChatSearchMatch, 'snippet'> & { content: string }>;
+    const literal = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu');
+    return rows.map(({ content: rawContent, ...match }) => {
+      const content = String(rawContent ?? '');
+      const index = Math.max(0, content.search(literal));
+      const start = Math.max(0, index - 50);
+      const end = index + q.length + 100;
+      const snippet = `${start > 0 ? '…' : ''}${content.slice(start, end)}${end < content.length ? '…' : ''}`;
+      return { ...match, snippet };
+    });
   }
 
   upsertWorktree(record: WorktreeRecord): WorktreeRecord {

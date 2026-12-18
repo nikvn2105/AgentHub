@@ -170,6 +170,7 @@ function detectLangLabel(filePath: string): string {
 
 interface RightInspectorProps {
   task: TaskRecord | null;
+  requestedDiff?: { taskId: string };
   tasks?: TaskRecord[];
   snapshots?: Record<string, QuotaSnapshot>;
   onSelectTask?: (taskId: string) => void;
@@ -203,6 +204,7 @@ type InspectorTab = 'stream' | 'diff' | 'quota' | 'critic';
 
 export const RightInspector: React.FC<RightInspectorProps> = ({
   task,
+  requestedDiff,
   tasks = [],
   snapshots,
   onSelectTask,
@@ -211,7 +213,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onAskCritic,
   onCollapse,
 }) => {
-  const [tab, setTab] = useState<InspectorTab>('stream');
+  const [tab, setTab] = useState<InspectorTab>(() => requestedDiff && requestedDiff.taskId === task?.id ? 'diff' : 'stream');
   const [tasksExpanded, setTasksExpanded] = useState(false);
   const [taskSearch, setTaskSearch] = useState('');
   const [streamMode, setStreamMode] = useState<'cards' | 'raw'>('cards');
@@ -227,6 +229,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const [hasMoreLogs, setHasMoreLogs] = useState(false);
   const [loadingLogs, setLoadingLogs] = useState(false);
   const [diffFiles, setDiffFiles] = useState<DiffFileSummary[]>([]);
+  const diffFilesRequest = useRef<AbortController>();
   const [diffFilter, setDiffFilter] = useState('');
   const [selectedDiffFile, setSelectedDiffFile] = useState<string | null>(null);
   const [selectedFileDiffText, setSelectedFileDiffText] = useState<string>('');
@@ -339,22 +342,31 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   };
 
   const loadDiffFiles = async (id: string) => {
+    diffFilesRequest.current?.abort();
+    const controller = new AbortController();
+    diffFilesRequest.current = controller;
     try {
-      const res = await apiRequest<{ files: DiffFileSummary[] }>(`/api/tasks/${id}/diff/files`);
-      setDiffFiles(res.files ?? []);
+      const res = await apiRequest<{ files: DiffFileSummary[] }>(`/api/tasks/${id}/diff/files`, { signal: controller.signal });
+      if (!controller.signal.aborted) setDiffFiles(res.files ?? []);
     } catch {
-      setDiffFiles([]);
+      if (!controller.signal.aborted) setDiffFiles([]);
     }
   };
 
   useEffect(() => {
+    if (taskId && requestedDiff?.taskId === taskId) setTab('diff');
+  }, [requestedDiff, taskId]);
+
+  useEffect(() => {
     setConfirmKill(false);
+    setDiffFiles([]);
     setSelectedDiffFile(null);
     setSelectedFileDiffText('');
     setApplyFeedback(null);
     if (taskId && tab === 'diff') {
       void loadDiffFiles(taskId);
     }
+    return () => diffFilesRequest.current?.abort();
   }, [taskId, tab]);
 
   const handleOpenDiffFile = async (filePath: string) => {

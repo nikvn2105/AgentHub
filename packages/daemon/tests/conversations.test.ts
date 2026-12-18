@@ -7,7 +7,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
-import { DEFAULT_CONVERSATION_ID, type ChatMessage, type Conversation, type WsEvent } from '@agenthub/shared';
+import { DEFAULT_CONVERSATION_ID, type ChatMessage, type ChatSearchMatch, type Conversation, type WsEvent } from '@agenthub/shared';
 import { AgentHubDatabase, CURRENT_SCHEMA_VERSION } from '../src/db/database.js';
 import { runLeadChatViaCli } from '../src/orchestrator/lead-critic-cli.js';
 import { createAgentHubServer, type AgentHubServerContext } from '../src/server/app.js';
@@ -73,6 +73,13 @@ describe('Conversations', () => {
     return (await response.json()).messages;
   }
 
+  async function search(query: string, limit = 30, token?: string): Promise<ChatSearchMatch[]> {
+    const params = new URLSearchParams({ q: query, limit: String(limit) });
+    const response = await request(`/chat/search?${params}`, 'GET', undefined, token);
+    expect(response.status).toBe(200);
+    return (await response.json()).matches;
+  }
+
   it('migrates a version 5 database, keeping the original message and resumable Lead session', async () => {
     const file = path.join(tmp, 'old.sqlite');
     const legacy = new DatabaseSync(file);
@@ -96,11 +103,114 @@ describe('Conversations', () => {
           { id: DEFAULT_CONVERSATION_ID, title: 'Cuộc trò chuyện đầu tiên', createdAt, updatedAt: createdAt },
         ]);
         expect(db.listChatMessages()).toEqual([{ ...message, conversationId: DEFAULT_CONVERSATION_ID }]);
+        expect(db.searchChatMessages('sử cũ')).toEqual([{
+          conversationId: DEFAULT_CONVERSATION_ID,
+          conversationTitle: 'Cuộc trò chuyện đầu tiên',
+          messageId: message.id,
+          role: message.role,
+          snippet: message.content,
+          createdAt,
+        }]);
         expect(db.getLeadSession('claude', DEFAULT_CONVERSATION_ID)).toBe('original-lead-session');
         expect(db.getLeadSession('claude', 'other')).toBeNull();
       } finally {
         db.close();
       }
+    }
+  });
+
+  it('searches across conversations newest first with chat history scopes and excludes deleted messages', async () => {
+    const { db, auth, agentToken } = await startServer();
+    const other = await createConversation('Kế hoạch');
+    const older = db.addChatMessage({
+      id: 'older', role: 'user', agentId: null, content: 'Cần kiểm tra phần này',
+      createdAt: '2025-01-01T00:00:00.000Z', conversationId: DEFAULT_CONVERSATION_ID,
+    });
+    const newer = db.addChatMessage({
+      id: 'newer', role: 'lead', agentId: 'claude',
+      content: `${'A'.repeat(240)} Đã kiểm tra kết quả ${'B'.repeat(240)}`,
+      createdAt: '2025-01-02T00:00:00.000Z', conversationId: other.id,
+    });
+    vi.spyOn(auth, 'verifyJwtDetailed').mockReturnValue({
+      ok: true,
+      payload: { sub: 'fake-device', name: 'Test', scope: 'remote', iat: 0, exp: 1 },
+    });
+
+    const matches = await search('kiểm tra', 30, 'fake-remote-bearer');
+    expect(matches).toEqual([
+      {
+        conversationId: other.id, conversationTitle: other.title, messageId: newer.id,
+        role: newer.role, snippet: expect.stringContaining('kiểm tra'), createdAt: newer.createdAt,
+      },
+      {
+        conversationId: DEFAULT_CONVERSATION_ID, conversationTitle: 'Cuộc trò chuyện đầu tiên',
+        messageId: older.id, role: older.role, snippet: older.content, createdAt: older.createdAt,
+      },
+    ]);
+    expect(matches[0].snippet.length).toBeLessThan(200);
+    expect(await search('kiểm tra', 1)).toEqual(matches.slice(0, 1));
+    expect((await request('/chat/search?q=abc', 'GET', undefined, agentToken)).status).toBe(403);
+
+    expect((await request(`/conversations/${other.id}`, 'DELETE')).status).toBe(200);
+    expect(await search('kiểm tra')).toEqual(matches.slice(1));
+    db.clearConversationData(DEFAULT_CONVERSATION_ID);
+    expect(await search('kiểm tra')).toEqual([]);
+  });
+
+  it('treats SQL wildcards, quotes and FTS operators as literal text and updates replaced messages', async () => {
+    const { db } = await startServer();
+    const message = {
+      id: 'literal', role: 'user', agentId: null, content: `Giá trị 50%_" và ' OR '`,
+      createdAt: '2025-01-01T00:00:00.000Z',
+    } satisfies ChatMessage;
+    db.addChatMessage(message);
+    db.addChatMessage({ ...message, id: 'other', content: 'Giá trị 50xy và OR' });
+
+    for (const query of ['%', '_', '"', '%_"', "' OR '", '50%_']) {
+      expect((await search(query)).map(({ messageId }) => messageId)).toEqual([message.id]);
+    }
+    expect(await search('OR NOT "')).toEqual([]);
+    db.addChatMessage({ ...message, content: 'Đã sửa nội dung' });
+    expect(await search('50%_')).toEqual([]);
+    expect((await search('sửa nội dung')).map(({ messageId }) => messageId)).toEqual([message.id]);
+  });
+
+  it('falls back to literal LIKE without FTS5 and refreshes the index when FTS5 returns', async () => {
+    const file = path.join(tmp, 'search.sqlite');
+    const message = {
+      id: 'search', role: 'user', agentId: null, content: 'Phiên bản đầu',
+      createdAt: '2025-01-01T00:00:00.000Z',
+    } satisfies ChatMessage;
+    const original = await AgentHubDatabase.create(file);
+    original.addChatMessage(message);
+    original.close();
+
+    const exec = DatabaseSync.prototype.exec;
+    const probe = vi.spyOn(DatabaseSync.prototype, 'exec').mockImplementation(function (this: InstanceType<typeof DatabaseSync>, sql) {
+      if (sql.includes('temp.chat_fts_probe')) throw new Error('no such module: fts5');
+      return exec.call(this, sql);
+    });
+    let fallback: AgentHubDatabase;
+    try {
+      fallback = await AgentHubDatabase.create(file);
+    } finally {
+      probe.mockRestore();
+    }
+    try {
+      fallback.addChatMessage({ ...message, content: `Ký tự !%_" an toàn` });
+      fallback.addChatMessage({ ...message, id: 'decoy', content: `Ký tự !ab" an toàn` });
+      expect(fallback.searchChatMessages('!%_"').map(({ messageId }) => messageId)).toEqual([message.id]);
+      expect(fallback.searchChatMessages('Phiên bản đầu')).toEqual([]);
+    } finally {
+      fallback.close();
+    }
+
+    const restored = await AgentHubDatabase.create(file);
+    try {
+      expect(restored.searchChatMessages('!%_"').map(({ messageId }) => messageId)).toEqual([message.id]);
+      expect(restored.searchChatMessages('Phiên bản đầu')).toEqual([]);
+    } finally {
+      restored.close();
     }
   });
 

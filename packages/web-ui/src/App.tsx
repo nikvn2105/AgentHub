@@ -11,7 +11,7 @@ import {
   PanelLeftOpen,
   PanelRightOpen,
 } from 'lucide-react';
-import { ChatAttachment, ChatMessage, Conversation, DEFAULT_CONVERSATION_ID, HubSettings, WsEvent } from '@agenthub/shared';
+import { ChatAttachment, ChatMessage, ChatSearchMatch, Conversation, DEFAULT_CONVERSATION_ID, HubSettings, TaskRecord, WsEvent } from '@agenthub/shared';
 import {
   BootstrapState,
   apiRequest,
@@ -26,6 +26,7 @@ import {
 } from './api/client';
 import { LeftSidebar } from './components/LeftSidebar';
 import { ApprovalCard, CenterChat } from './components/CenterChat';
+import { ChatSearchDialog } from './components/ChatSearchDialog';
 import { ConversationList } from './components/ConversationList';
 import { RightInspector } from './components/RightInspector';
 import { SettingsView } from './components/SettingsView';
@@ -60,7 +61,10 @@ export const App: React.FC = () => {
   const [chat, setChat] = useState<{ id: string; messages: ChatMessage[]; hasOlder: boolean; loadingOlder: boolean }>();
   const chatRequest = useRef<{ id: string; controller: AbortController }>();
   const [chatReload, setChatReload] = useState(0);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchTarget, setSearchTarget] = useState<ChatSearchMatch>();
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [requestedDiff, setRequestedDiff] = useState<{ taskId: string }>();
   const [view, setView] = useState<TopView>('command');
   const [mobileTab, setMobileTab] = useState<MobileTab>('chat');
   const [wsConnected, setWsConnected] = useState(false);
@@ -115,6 +119,39 @@ export const App: React.FC = () => {
   const killArmTimerRef = useRef<number | null>(null);
   const knownTaskIdsRef = useRef<Set<string>>(new Set());
   const taskStatusMapRef = useRef<Map<string, string>>(new Map());
+
+  const canSearch = Boolean(state);
+  useEffect(() => {
+    if (!canSearch) return;
+    const handleShortcut = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setSearchOpen(true);
+      }
+    };
+    window.addEventListener('keydown', handleShortcut);
+    return () => window.removeEventListener('keydown', handleShortcut);
+  }, [canSearch]);
+
+  const requestedTaskId = requestedDiff?.taskId === selectedTaskId ? selectedTaskId : null;
+  const hasRequestedTask = state?.tasks.some((task) => task.id === requestedTaskId);
+  useEffect(() => {
+    if (!requestedTaskId || hasRequestedTask) return;
+    const controller = new AbortController();
+    void apiRequest<{ task: TaskRecord }>(`/api/tasks/${encodeURIComponent(requestedTaskId)}`, {
+      signal: controller.signal,
+    }).then(({ task }) => {
+      if (controller.signal.aborted) return;
+      setState((previous) => previous && !previous.tasks.some((item) => item.id === task.id)
+        ? { ...previous, tasks: [...previous.tasks, task] }
+        : previous);
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) {
+        setActionError(error instanceof Error ? error.message : 'Không thể tải tác vụ.');
+      }
+    });
+    return () => controller.abort();
+  }, [hasRequestedTask, requestedDiff, requestedTaskId]);
 
   const loadState = useCallback(async () => {
     try {
@@ -428,8 +465,16 @@ export const App: React.FC = () => {
 
   const selectConversation = (id: string) => {
     setSavedConversationId(id);
+    setSearchTarget(undefined);
     setMobileTab('chat');
     setActionError(null);
+  };
+
+  const selectSearchMatch = (match: ChatSearchMatch) => {
+    selectConversation(match.conversationId);
+    setSearchTarget(match);
+    setView('command');
+    setSearchOpen(false);
   };
 
   const handleCreateConversation = async () => {
@@ -497,7 +542,7 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleLoadOlderChat = async () => {
+  const handleLoadOlderChat = useCallback(async () => {
     const request = chatRequest.current;
     if (!conversationId || chat?.id !== conversationId || !chat.messages.length ||
         chat.loadingOlder || request?.id !== conversationId || request.controller.signal.aborted) return;
@@ -523,7 +568,15 @@ export const App: React.FC = () => {
     } finally {
       if (!signal.aborted) setChat((previous) => previous?.id === conversationId ? { ...previous, loadingOlder: false } : previous);
     }
-  };
+  }, [chat, conversationId]);
+
+  useEffect(() => {
+    if (!searchTarget || searchTarget.conversationId !== conversationId || chat?.id !== conversationId ||
+        !chat?.hasOlder || chat.loadingOlder || actionError || chat.messages.length >= CHAT_PAGE_SIZE * 5 ||
+        chat.messages[0]?.createdAt < searchTarget.createdAt ||
+        chat.messages.some((message) => message.id === searchTarget.messageId)) return;
+    void handleLoadOlderChat();
+  }, [actionError, chat, conversationId, handleLoadOlderChat, searchTarget]);
 
   const handleResolveApproval = async (id: string, decision: 'approved' | 'rejected') => {
     try {
@@ -658,12 +711,13 @@ export const App: React.FC = () => {
     );
   }
 
-  const selectedTask = state.tasks.find((t) => t.id === selectedTaskId) ?? state.tasks[0] ?? null;
+  const selectedTask = state.tasks.find((t) => t.id === selectedTaskId) ?? (requestedTaskId ? null : state.tasks[0] ?? null);
   const pendingApprovals = state.approvals.filter((a) => a.status === 'pending');
   const activeTaskCount = state.tasks.filter(
     (t) => t.status === 'running' || t.status === 'fixing' || t.status === 'reviewing' || t.status === 'queued',
   ).length;
   const activeChat = chat?.id === conversationId ? chat : undefined;
+  const chatSearchTarget = searchTarget?.conversationId === conversationId ? searchTarget : undefined;
   const chatTasks = state.tasks.filter((task) => (task.conversationId ?? DEFAULT_CONVERSATION_ID) === conversationId);
   const chatApprovals = state.approvals.filter((approval) => (approval.conversationId ?? DEFAULT_CONVERSATION_ID) === conversationId);
   const conversationList = conversationId && (
@@ -672,6 +726,7 @@ export const App: React.FC = () => {
       selectedId={conversationId}
       onSelect={selectConversation}
       onCreate={handleCreateConversation}
+      onSearch={() => setSearchOpen(true)}
       onRename={handleRenameConversation}
       onDelete={handleDeleteConversation}
     />
@@ -679,6 +734,7 @@ export const App: React.FC = () => {
 
   return (
     <div className="h-full flex flex-col bg-hub-bg text-zinc-100 overflow-hidden">
+      {searchOpen && <ChatSearchDialog onClose={() => setSearchOpen(false)} onSelect={selectSearchMatch} />}
       {/* Slim Linear Top Bar with iOS Standalone Safe-Area Top Inset */}
       <header className="pwa-safe-top pt-[env(safe-area-inset-top)] border-b border-hub-border bg-hub-panel shrink-0">
         <div className="h-10 sm:h-11 px-2.5 sm:px-3.5 flex items-center justify-between gap-1.5">
@@ -962,6 +1018,7 @@ export const App: React.FC = () => {
                 snapshots={state.snapshots}
                 skills={state.skills ?? []}
                 messages={activeChat?.messages ?? []}
+                searchTarget={chatSearchTarget}
                 approvals={chatApprovals}
                 tasks={chatTasks}
                 hasOlderChat={activeChat?.hasOlder}
@@ -972,8 +1029,9 @@ export const App: React.FC = () => {
                 onSelectProject={handleSelectProject}
                 onUpdateSettings={handleUpdateSettings}
                 onResolveApproval={handleResolveApproval}
-                onSelectTask={(id) => {
+                onSelectTask={(id, tab) => {
                   setSelectedTaskId(id);
+                  setRequestedDiff(tab === 'diff' ? { taskId: id } : undefined);
                   if (!rightPanelOpen) setRightPanelOpen(true);
                 }}
               />}
@@ -981,6 +1039,7 @@ export const App: React.FC = () => {
               {rightPanelOpen ? (
                 <RightInspector
                   task={selectedTask}
+                  requestedDiff={requestedDiff}
                   tasks={state.tasks}
                   snapshots={state.snapshots}
                   onSelectTask={setSelectedTaskId}
@@ -1028,6 +1087,7 @@ export const App: React.FC = () => {
                   snapshots={state.snapshots}
                   skills={state.skills ?? []}
                   messages={activeChat?.messages ?? []}
+                  searchTarget={chatSearchTarget}
                   approvals={chatApprovals}
                   tasks={chatTasks}
                   hasOlderChat={activeChat?.hasOlder}
@@ -1038,8 +1098,9 @@ export const App: React.FC = () => {
                   onSelectProject={handleSelectProject}
                   onUpdateSettings={handleUpdateSettings}
                   onResolveApproval={handleResolveApproval}
-                  onSelectTask={(id) => {
+                  onSelectTask={(id, tab) => {
                     setSelectedTaskId(id);
+                    setRequestedDiff(tab === 'diff' ? { taskId: id } : undefined);
                     setMobileTab('tasks');
                   }}
                 />
@@ -1052,6 +1113,7 @@ export const App: React.FC = () => {
               {mobileTab === 'tasks' && (
                 <RightInspector
                   task={selectedTask}
+                  requestedDiff={requestedDiff}
                   tasks={state.tasks}
                   snapshots={state.snapshots}
                   onSelectTask={setSelectedTaskId}

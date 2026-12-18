@@ -1097,6 +1097,12 @@ export async function createAgentHubServer(
     res.json({ messages: db.listChatMessages(limit, beforeId, conversationId) });
   });
 
+  app.get('/api/chat/search', (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+    res.json({ matches: db.searchChatMessages(q, limit) });
+  });
+
   app.get('/api/projects/:id/memory', (req, res) => {
     res.json({ memory: orchestrator.getProjectMemory(req.params.id) });
   });

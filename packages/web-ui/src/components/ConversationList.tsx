@@ -1,5 +1,5 @@
 import React from 'react';
-import { Pencil, Plus, Trash2 } from 'lucide-react';
+import { Pencil, Plus, Search, Trash2 } from 'lucide-react';
 import type { Conversation } from '@agenthub/shared';
 
 interface ConversationListProps {
@@ -7,6 +7,7 @@ interface ConversationListProps {
   selectedId: string;
   onSelect: (id: string) => void;
   onCreate: () => Promise<void>;
+  onSearch: () => void;
   onRename: (conversation: Conversation) => Promise<void>;
   onDelete: (conversation: Conversation) => Promise<void>;
 }
@@ -21,7 +22,7 @@ function formatUpdatedAt(updatedAt: string): string {
   return relativeTime.format(-Math.floor(minutes / 1440), 'day');
 }
 
-export function ConversationList({ conversations, selectedId, onSelect, onCreate, onRename, onDelete }: ConversationListProps) {
+export function ConversationList({ conversations, selectedId, onSelect, onCreate, onSearch, onRename, onDelete }: ConversationListProps) {
   return (
     <section className="space-y-2">
       <div className="flex items-center justify-between gap-2">
@@ -30,6 +31,9 @@ export function ConversationList({ conversations, selectedId, onSelect, onCreate
           <Plus className="h-3.5 w-3.5" /> Chat mới
         </button>
       </div>
+      <button type="button" onClick={onSearch} className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-xs text-slate-300 hover:bg-hub-card hover:text-slate-100">
+        <Search aria-hidden="true" className="h-3.5 w-3.5" /> Tìm tin nhắn
+      </button>
       <ul className="space-y-1">
         {conversations.map((conversation) => {
           const active = conversation.id === selectedId;
