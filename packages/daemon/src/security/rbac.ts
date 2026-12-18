@@ -97,6 +97,12 @@ export const ROUTE_POLICIES: ReadonlyArray<RoutePolicy> = [
   { method: 'GET', pattern: '/api/settings', allowedScopes: ['admin'], description: 'Read hub settings' },
   { method: 'PUT', pattern: '/api/settings', allowedScopes: ['admin'], description: 'Update hub settings' },
   {
+    method: 'POST',
+    pattern: '/api/maintenance/cleanup-worktrees',
+    allowedScopes: ['admin'],
+    description: 'Clean up finished task worktrees',
+  },
+  {
     method: 'PUT',
     pattern: '/api/session/roles',
     allowedScopes: ['admin', 'remote'],

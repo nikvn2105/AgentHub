@@ -1112,6 +1112,7 @@ export const App: React.FC = () => {
         {view === 'settings' && (
           <SettingsView
             settings={state.settings}
+            canManageWorktrees={state.canManageWorktrees}
             profiles={state.profiles}
             onUpdateSettings={handleUpdateSettings}
             onProfilesChanged={loadState}

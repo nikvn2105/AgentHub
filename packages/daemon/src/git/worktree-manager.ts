@@ -7,7 +7,9 @@ import { promisify } from 'node:util';
 import type {
   ApplyResultMode,
   DiffFileSummary,
+  TaskStatus,
   WorktreeBaseStrategy,
+  WorktreeCleanupResult,
 } from '@agenthub/shared';
 import type { AgentHubDatabase, WorktreeRecord } from '../db/database.js';
 
@@ -15,6 +17,27 @@ const execFileAsync = promisify(execFile);
 
 const MAX_UNTRACKED_FILE_BYTES = 256 * 1024; // 256 KB per untracked file
 const MAX_TOTAL_DIFF_BYTES = 2 * 1024 * 1024; // 2 MB cap for combined diff
+const TERMINAL_STATUSES = new Set<TaskStatus>(['completed', 'failed', 'interrupted', 'killed', 'rejected']);
+const EMPTY_BRANCH_STATUSES = new Set<TaskStatus>(['failed', 'killed', 'rejected']);
+const BRANCH_REMOVED_MESSAGE = 'Worktree và nhánh Git của tác vụ đã được dọn. Không còn diff để hiển thị.';
+
+type DiffBranch = { repoPath: string; branchName: string | null };
+
+interface ApplyWorktreeOptions {
+  repoPath: string;
+  taskId: string;
+  branchName: string;
+  baseCommit: string;
+  mode: ApplyResultMode;
+  targetBranch?: string;
+}
+
+interface CleanupOptions {
+  signal?: AbortSignal;
+  isTaskBusy?: (taskId: string) => boolean;
+  onLowDisk?: (result: WorktreeCleanupResult) => void;
+  onError?: (taskId: string, error: unknown) => void;
+}
 
 export interface WorktreeInfo {
   taskId: string;
@@ -68,10 +91,25 @@ function shortTaskId(taskId: string): string {
   return `${safe.slice(0, 8)}_${crypto.createHash('sha256').update(safe).digest('hex').slice(0, 6)}`;
 }
 
+async function worktreeFreeGb(): Promise<number> {
+  let directory = path.resolve(resolveWorktreesBaseDir());
+  while (!fs.existsSync(directory) && directory !== path.dirname(directory)) {
+    directory = path.dirname(directory);
+  }
+  const { bavail, bsize } = await fs.promises.statfs(directory);
+  return (bavail * bsize) / 1024 ** 3;
+}
+
 export class GitWorktreeManager {
   private fallbackWorktrees = new Map<string, WorktreeRecord>();
+  private worktreesInUse = new Set<string>();
+  private cleaningTaskId: string | null = null;
+  private cleanupInFlight: Promise<WorktreeCleanupResult> | null = null;
 
-  constructor(private readonly db?: AgentHubDatabase) {}
+  constructor(
+    private readonly db?: AgentHubDatabase,
+    private readonly freeGb: () => Promise<number> = worktreeFreeGb,
+  ) {}
 
   private async git(cwd: string, args: string[]): Promise<string> {
     const { stdout } = await execFileAsync('git', args, {
@@ -95,6 +133,44 @@ export class GitWorktreeManager {
   private removeRecord(taskId: string): void {
     if (this.db) this.db.deleteWorktree(taskId);
     else this.fallbackWorktrees.delete(taskId);
+  }
+
+  isCleaningTask(taskId: string): boolean {
+    return this.cleaningTaskId === taskId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  }
+
+  async withWorktreeUse<T>(taskId: string, operation: () => Promise<T>): Promise<T> {
+    const safeId = taskId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    if (this.isCleaningTask(safeId) || this.worktreesInUse.has(safeId)) {
+      throw new Error('Worktree đang được xử lý. Vui lòng thử lại sau.');
+    }
+    this.worktreesInUse.add(safeId);
+    try {
+      return await operation();
+    } finally {
+      this.worktreesInUse.delete(safeId);
+    }
+  }
+
+  private async branchTip(repoPath: string, branchName: string): Promise<string | null> {
+    try {
+      return await this.git(repoPath, ['rev-parse', '--verify', '--quiet', '--end-of-options', `refs/heads/${branchName}^{commit}`]);
+    } catch (error) {
+      if ((error as { code?: unknown }).code === 1) return null;
+      throw error;
+    }
+  }
+
+  private async diffSource(worktreePath: string, baseCommit?: string, branch?: DiffBranch) {
+    if (fs.existsSync(worktreePath)) return { cwd: worktreePath, revision: baseCommit || 'HEAD', cleaned: false };
+    const record = branch ? undefined : Array.from(this.db?.listWorktrees() ?? this.fallbackWorktrees.values())
+      .find((rec) => rec.worktreePath === worktreePath);
+    const source = branch ?? record;
+    if (!source) return { cleaned: false };
+    if (!fs.existsSync(source.repoPath)) return { cleaned: true, message: 'Không tìm thấy kho Git để hiển thị diff.' };
+    const tip = source.branchName && await this.branchTip(source.repoPath, source.branchName);
+    if (!tip) return { cleaned: true, message: BRANCH_REMOVED_MESSAGE };
+    return { cwd: source.repoPath, revision: `${baseCommit || record?.baseCommit || 'HEAD'}..${tip}`, cleaned: true };
   }
 
   async isGitRepo(repoPath: string): Promise<boolean> {
@@ -200,16 +276,26 @@ export class GitWorktreeManager {
     };
   }
 
-  async getDiffStat(worktreePath: string, baseCommit?: string): Promise<DiffFileSummary[]> {
-    if (!fs.existsSync(worktreePath)) return [];
+  async getDiffStat(worktreePath: string, baseCommit?: string, branch?: DiffBranch): Promise<DiffFileSummary[]> {
+    return (await this.getDiffFiles(worktreePath, baseCommit, branch)).files;
+  }
+
+  async getDiffFiles(worktreePath: string, baseCommit?: string, branch?: DiffBranch) {
+    const { cwd, revision, cleaned, message } = await this.diffSource(worktreePath, baseCommit, branch);
+    const files = cwd && revision ? await this.diffStat(cwd, revision, !cleaned) : [];
+    return { files, worktreeCleaned: cleaned, message };
+  }
+
+  private async diffStat(cwd: string, revision: string, includeUntracked: boolean): Promise<DiffFileSummary[]> {
     const files = new Map<string, DiffFileSummary>();
 
     try {
       // Compare baseCommit directly to working tree (captures both commits on HEAD and uncommitted edits)
-      const numstat = await this.git(worktreePath, [
+      const numstat = await this.git(cwd, [
         'diff',
         '--numstat',
-        baseCommit || 'HEAD',
+        revision,
+        '--',
       ]);
       for (const line of numstat.split(/\r?\n/)) {
         if (!line.trim()) continue;
@@ -226,10 +312,11 @@ export class GitWorktreeManager {
         });
       }
 
-      const nameStatus = await this.git(worktreePath, [
+      const nameStatus = await this.git(cwd, [
         'diff',
         '--name-status',
-        baseCommit || 'HEAD',
+        revision,
+        '--',
       ]);
       for (const line of nameStatus.split(/\r?\n/)) {
         if (!line.trim()) continue;
@@ -254,14 +341,16 @@ export class GitWorktreeManager {
       }
     }
 
+    if (!includeUntracked) return Array.from(files.values());
+
     try {
-      const untrackedRaw = await this.git(worktreePath, [
+      const untrackedRaw = await this.git(cwd, [
         'ls-files',
         '--others',
         '--exclude-standard',
       ]);
       for (const rel of untrackedRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
-        const abs = path.join(worktreePath, rel);
+        const abs = path.join(cwd, rel);
         try {
           const stat = fs.statSync(abs);
           const tooLarge = stat.size > MAX_UNTRACKED_FILE_BYTES;
@@ -314,14 +403,13 @@ export class GitWorktreeManager {
     return Array.from(files.values());
   }
 
-  async getFileDiff(worktreePath: string, filePath: string, baseCommit?: string): Promise<{
+  async getFileDiff(worktreePath: string, filePath: string, baseCommit?: string, branch?: DiffBranch): Promise<{
     path: string;
     diff: string;
     tooLarge: boolean;
   }> {
-    if (!fs.existsSync(worktreePath)) {
-      return { path: filePath, diff: '', tooLarge: false };
-    }
+    const { cwd, revision, cleaned, message } = await this.diffSource(worktreePath, baseCommit, branch);
+    if (!cwd || !revision) return { path: filePath, diff: message ?? '', tooLarge: false };
     const normalized = filePath.replace(/\\/g, '/').replace(/^\/+/, '');
     if (!normalized || normalized.split('/').includes('..')) {
       throw new Error('Đường dẫn file diff không hợp lệ.');
@@ -334,7 +422,7 @@ export class GitWorktreeManager {
     }
 
     // Check if untracked
-    const untrackedRaw = await this.git(worktreePath, [
+    const untrackedRaw = cleaned ? '' : await this.git(cwd, [
       'ls-files',
       '--others',
       '--exclude-standard',
@@ -362,7 +450,7 @@ export class GitWorktreeManager {
     }
 
     try {
-      const tracked = await this.git(worktreePath, ['diff', baseCommit || 'HEAD', '--', normalized]);
+      const tracked = await this.git(cwd, ['diff', revision, '--', normalized]);
       if (Buffer.byteLength(tracked, 'utf8') > MAX_TOTAL_DIFF_BYTES) {
         return {
           path: normalized,
@@ -384,10 +472,11 @@ export class GitWorktreeManager {
     }
   }
 
-  async getDiff(worktreePath: string, baseCommit?: string): Promise<string> {
-    if (!fs.existsSync(worktreePath)) return '';
+  async getDiff(worktreePath: string, baseCommit?: string, branch?: DiffBranch): Promise<string> {
+    const { cwd, revision, cleaned, message } = await this.diffSource(worktreePath, baseCommit, branch);
+    if (!cwd || !revision) return message ?? '';
     try {
-      const trackedDiff = await this.git(worktreePath, ['diff', baseCommit || 'HEAD']);
+      const trackedDiff = await this.git(cwd, ['diff', revision, '--']);
       const parts: string[] = [];
       let totalBytes = 0;
 
@@ -400,7 +489,9 @@ export class GitWorktreeManager {
         totalBytes += bytes;
       }
 
-      const untrackedRaw = await this.git(worktreePath, [
+      if (cleaned) return trackedDiff;
+
+      const untrackedRaw = await this.git(cwd, [
         'ls-files',
         '--others',
         '--exclude-standard',
@@ -453,15 +544,15 @@ export class GitWorktreeManager {
    * Applies a task worktree branch to the target branch safely inside a temporary worktree.
    * Never auto-resolves conflicts; on conflict, aborts and returns exact conflicting file paths.
    */
-  async applyWorktreeResult(params: {
-    repoPath: string;
-    taskId: string;
-    branchName: string;
-    baseCommit: string;
-    mode: ApplyResultMode;
-    targetBranch?: string;
-  }): Promise<ApplyWorktreeOutcome> {
+  async applyWorktreeResult(params: ApplyWorktreeOptions): Promise<ApplyWorktreeOutcome> {
+    return this.withWorktreeUse(params.taskId, () => this.applyBranch(params));
+  }
+
+  private async applyBranch(params: ApplyWorktreeOptions): Promise<ApplyWorktreeOutcome> {
     const { repoPath, taskId, branchName, baseCommit, mode } = params;
+    if (!(await this.branchTip(repoPath, branchName))) {
+      return { ok: false, mode, message: 'Nhánh Git của tác vụ đã được dọn. Không còn nhánh để áp dụng.' };
+    }
     const targetBranch =
       params.targetBranch?.trim() ||
       (await this.git(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']).catch(() => 'main'));
@@ -528,7 +619,7 @@ export class GitWorktreeManager {
         await this.git(repoPath, ['update-ref', `refs/heads/${targetBranch}`, newHead]);
       }
 
-      const rec = this.loadRecord(taskId);
+      const rec = this.loadRecord(taskId.replace(/[^a-zA-Z0-9_-]/g, '_'));
       if (rec) {
         this.saveRecord({ ...rec, status: 'applied', completedAt: new Date().toISOString() });
       }
@@ -556,12 +647,7 @@ export class GitWorktreeManager {
     const branchName = info?.branchName ?? `agenthub/${shortTaskId(safeId)}`;
 
     for (const target of new Set([worktreePath, legacyPath])) {
-      if (!fs.existsSync(target)) continue;
-      try {
-        await this.git(repoPath, ['worktree', 'remove', '--force', target]);
-      } catch {
-        fs.rmSync(target, { recursive: true, force: true });
-      }
+      if (fs.existsSync(target)) await this.removeWorktreeDirectory(repoPath, target);
     }
 
     await this.git(repoPath, ['worktree', 'prune']).catch(() => {});
@@ -569,38 +655,143 @@ export class GitWorktreeManager {
     this.removeRecord(safeId);
   }
 
-  async pruneAndGarbageCollect(retentionDays = 7): Promise<{ prunedRepos: number; removedTasks: string[] }> {
-    if (!this.db) return { prunedRepos: 0, removedTasks: [] };
-    const records = this.db.listWorktrees();
-    const seenRepos = new Set<string>();
-    const removedTasks: string[] = [];
-    const cutoffMs = Date.now() - Math.max(0, retentionDays) * 86_400_000;
+  private async removeWorktreeDirectory(repoPath: string, worktreePath: string): Promise<void> {
+    try {
+      await this.git(repoPath, ['worktree', 'remove', '--force', worktreePath]);
+    } catch {
+      await fs.promises.rm(worktreePath, { recursive: true, force: true });
+      // Retry the registration removal now that the directory is gone.
+      await this.git(repoPath, ['worktree', 'remove', '--force', worktreePath]).catch(() => {});
+    }
+  }
 
-    for (const rec of records) {
-      seenRepos.add(rec.repoPath);
-      const task = this.db.getTask(rec.taskId);
-      const isFinished =
-        rec.status === 'applied' ||
-        rec.status === 'cleaned' ||
-        !task ||
-        ['killed', 'rejected', 'interrupted'].includes(task.status);
-      const completedMs = Date.parse(rec.completedAt ?? task?.completedAt ?? rec.createdAt);
-      const expired = !Number.isNaN(completedMs) && completedMs < cutoffMs;
+  private async preserveWorktreeChanges(record: WorktreeRecord, tip: string | null): Promise<string> {
+    const { worktreePath, branchName } = record;
+    const ref = `refs/heads/${branchName}`;
+    // Git reports long paths; stored paths may be 8.3 short names (ADMINI~1), so compare real paths.
+    const real = (p: string) => {
+      try { return fs.realpathSync.native(p); } catch { return path.resolve(p); }
+    };
+    const root = real(await this.git(worktreePath, ['rev-parse', '--show-toplevel']));
+    const headRef = await this.git(worktreePath, ['symbolic-ref', 'HEAD']);
+    if (!tip || !path.relative(real(record.repoPath), root) || path.relative(real(worktreePath), root) || headRef !== ref ||
+      !fs.lstatSync(path.join(worktreePath, '.git')).isFile()) {
+      throw new Error('Thư mục hoặc nhánh Git không khớp với worktree của tác vụ.');
+    }
+    const statusArgs = ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'];
+    if (!(await this.git(worktreePath, statusArgs))) return tip;
 
-      if ((isFinished && (rec.status === 'applied' || expired || retentionDays === 0)) || !fs.existsSync(rec.worktreePath)) {
-        await this.cleanupWorktree(rec.repoPath, rec.taskId).catch(() => {});
-        removedTasks.push(rec.taskId);
+    // Save staged, unstaged and untracked changes in the task branch before removing its checkout.
+    await this.git(worktreePath, ['add', '-A']);
+    const tree = await this.git(worktreePath, ['write-tree']);
+    const saved = await this.git(worktreePath, [
+      '-c', 'user.name=AgentHub', '-c', 'user.email=agenthub@localhost', '-c', 'commit.gpgSign=false',
+      'commit-tree', tree, '-p', tip, '-m', 'Lưu thay đổi trước khi dọn worktree',
+    ]);
+    // A previous apply only covers the original tip.
+    if (record.status === 'applied') this.saveRecord({ ...record, status: 'active' });
+    await this.git(worktreePath, ['update-ref', ref, saved, tip]);
+    if (await this.git(worktreePath, statusArgs)) throw new Error('Worktree còn thay đổi chưa được lưu.');
+    return saved;
+  }
+
+  cleanupFinishedWorktrees(options: CleanupOptions = {}): Promise<WorktreeCleanupResult> {
+    this.cleanupInFlight ??= this.runCleanup(options).finally(() => { this.cleanupInFlight = null; });
+    return this.cleanupInFlight;
+  }
+
+  private async runCleanup(options: CleanupOptions): Promise<WorktreeCleanupResult> {
+    const db = this.db;
+    const freeGbBefore = await this.freeGb();
+    const result: WorktreeCleanupResult = {
+      removedWorktrees: 0, deletedBranches: 0, keptBranches: 0, freeGbBefore, freeGbAfter: freeGbBefore,
+    };
+    if (!db) return result;
+
+    const { worktreeRetentionHours, worktreeMinFreeGb } = db.getSettings();
+    const cutoff = Date.now() - worktreeRetentionHours * 3_600_000;
+    const needsSpace = () => result.freeGbAfter < worktreeMinFreeGb;
+    const lowDisk = needsSpace();
+    const mergedBranches = new Map<string, Set<string>>();
+    const candidates = db.listWorktrees().flatMap((record) => {
+      const task = db.getTask(record.taskId);
+      if (!task || !TERMINAL_STATUSES.has(task.status)) return [];
+      const updated = Date.parse(task.updatedAt);
+      return Number.isFinite(updated) ? [{ record, updated }] : [];
+    }).sort((a, b) => a.updated - b.updated);
+
+    for (const { record, updated } of candidates) {
+      if (options.signal?.aborted || (updated >= cutoff && !needsSpace())) break;
+      const { taskId, repoPath, worktreePath, branchName, baseCommit } = record;
+      const eligibleTask = () => {
+        const task = db.getTask(taskId);
+        const updatedAt = Date.parse(task?.updatedAt ?? '');
+        if (!task || !TERMINAL_STATUSES.has(task.status) || !Number.isFinite(updatedAt) || (updatedAt >= cutoff && !needsSpace()) ||
+          options.signal?.aborted || options.isTaskBusy?.(taskId) || this.worktreesInUse.has(taskId) ||
+          db.listApprovals('pending').some((approval) => approval.taskId === taskId)) return null;
+        return task;
+      };
+      if (!eligibleTask() || !branchName.startsWith('agenthub/')) continue;
+      this.cleaningTaskId = taskId;
+      try {
+        // The result may have been applied while an earlier candidate was being cleaned.
+        const current = db.getWorktree(taskId);
+        if (!current || current.worktreePath !== worktreePath) continue;
+        if (current.status === 'cleaned') {
+          // Revisit retained branches if they are merged into the default target later.
+          let merged = mergedBranches.get(repoPath);
+          if (!merged) {
+            const refs = await this.git(repoPath, ['for-each-ref', '--merged=HEAD', '--format=%(refname:short)', 'refs/heads/agenthub/']);
+            merged = new Set(refs.split(/\r?\n/));
+            mergedBranches.set(repoPath, merged);
+          }
+          if (!merged.has(branchName) || !eligibleTask()) continue;
+        }
+        const originalTip = await this.branchTip(repoPath, branchName);
+        const exists = current.status !== 'cleaned' && fs.existsSync(worktreePath);
+        let tip = originalTip;
+        if (exists) {
+          if (!eligibleTask()) continue;
+          tip = await this.preserveWorktreeChanges(current, tip);
+        }
+
+        const applied = tip && tip === originalTip && current.status === 'applied';
+        // The repository's checked-out branch is the default target used by apply.
+        const merged = tip && !applied && await this.git(repoPath, ['merge-base', '--is-ancestor', tip, 'HEAD'])
+          .then(() => true, () => false);
+        const task = eligibleTask();
+        if (!task) continue;
+        const deleteBranch = tip && (applied || merged || (tip === baseCommit && EMPTY_BRANCH_STATUSES.has(task.status)));
+        if (current.status === 'cleaned' && !deleteBranch) continue;
+
+        if (exists) {
+          await this.removeWorktreeDirectory(repoPath, worktreePath);
+          result.removedWorktrees++;
+        }
+        if (current.status !== 'cleaned') await this.git(repoPath, ['worktree', 'prune']);
+
+        if (deleteBranch && eligibleTask() && (await this.branchTip(repoPath, branchName)) === tip && eligibleTask()) {
+          try {
+            await this.git(repoPath, ['branch', '-D', '--', branchName]);
+            result.deletedBranches++;
+            tip = null;
+          } catch (error) {
+            options.onError?.(taskId, error);
+          }
+        }
+        if (tip) result.keptBranches++;
+        this.saveRecord({ ...current, status: 'cleaned' });
+      } catch (error) {
+        options.onError?.(taskId, error);
+      } finally {
+        this.cleaningTaskId = null;
       }
+      if (needsSpace()) result.freeGbAfter = await this.freeGb();
     }
 
-    for (const repo of seenRepos) {
-      if (fs.existsSync(repo)) {
-        this.ensureGitInfoExclude(repo);
-        await this.git(repo, ['worktree', 'prune']).catch(() => {});
-      }
-    }
-
-    return { prunedRepos: seenRepos.size, removedTasks };
+    result.freeGbAfter = await this.freeGb();
+    if (lowDisk && !options.signal?.aborted) options.onLowDisk?.(result);
+    return result;
   }
 
   listActiveWorktrees(): WorktreeInfo[] {

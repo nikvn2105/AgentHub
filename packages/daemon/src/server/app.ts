@@ -140,11 +140,6 @@ export async function createAgentHubServer(
   const pushService = new WebPushService(db);
   const pool = new CodexPoolManager(db);
   const worktrees = new GitWorktreeManager(db);
-  try {
-    await worktrees.pruneAndGarbageCollect(db.getSettings().worktreeRetentionDays ?? 7);
-  } catch (err) {
-    logger.warn({ err }, 'Worktree startup GC failed');
-  }
   const auth = new RemoteAuthManager(db);
   const runner = options.processRunner ?? new LocalProcessRunner();
 
@@ -244,6 +239,50 @@ export async function createAgentHubServer(
   if (options.startWatcher !== false) {
     scheduler.start(30_000);
   }
+
+  let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
+  let cleanupController: AbortController | undefined;
+  let cleanupRun: ReturnType<GitWorktreeManager['cleanupFinishedWorktrees']> | undefined;
+  let closing = false;
+  const runWorktreeCleanup = () => {
+    if (cleanupRun) return cleanupRun;
+    cleanupController = new AbortController();
+    cleanupRun = worktrees.cleanupFinishedWorktrees({
+      signal: cleanupController.signal,
+      isTaskBusy: (taskId) => orchestrator.isTaskExecuting(taskId),
+      onError: (taskId, err) => logger.warn({ taskId, err }, 'Worktree cleanup failed'),
+      onLowDisk: ({ freeGbAfter, removedWorktrees }) => {
+        const lastNotice = db.getKv<number>('worktree_cleanup_last_notice');
+        if (lastNotice !== null && Date.now() - lastNotice < 6 * 3_600_000) return;
+        orchestrator.postChatMessage({
+          id: `chat_${crypto.randomBytes(6).toString('hex')}`,
+          role: 'system',
+          agentId: null,
+          content: `Ổ đĩa còn ${freeGbAfter.toFixed(1)} GB — đã dọn ${removedWorktrees} worktree cũ`,
+          createdAt: new Date().toISOString(),
+        });
+        db.setKv('worktree_cleanup_last_notice', Date.now());
+      },
+    }).finally(() => {
+      cleanupRun = undefined;
+      cleanupController = undefined;
+    });
+    return cleanupRun;
+  };
+  const scheduleWorktreeCleanup = (delay: number) => {
+    cleanupTimer = setTimeout(() => {
+      scheduleWorktreeCleanup(30 * 60_000);
+      if (db.getSettings().worktreeCleanupEnabled) {
+        void runWorktreeCleanup().catch((err) => logger.warn({ err }, 'Worktree cleanup failed'));
+      }
+    }, delay);
+    cleanupTimer.unref();
+  };
+  const stopWorktreeCleanup = () => {
+    clearTimeout(cleanupTimer);
+    cleanupController?.abort();
+  };
+  if (options.startWatcher !== false) scheduleWorktreeCleanup(60_000);
 
   const app = express();
   app.use(createHostAndOriginMiddleware(() => db.getSettings()));
@@ -355,9 +394,10 @@ export async function createAgentHubServer(
   });
 
   // Bootstrap state
-  app.get('/api/state', (_req, res) => {
+  app.get('/api/state', (req: AuthenticatedRequest, res) => {
     res.json({
       settings: db.getSettings(),
+      canManageWorktrees: req.auth?.scope === 'admin',
       profiles: db.listProfiles(),
       snapshots: quota.getLatestSnapshots(),
       tasks: db.listTasks(50),
@@ -524,6 +564,19 @@ export async function createAgentHubServer(
     logger.info({ keys: Object.keys(body), actor: req.auth?.actor }, 'Settings updated');
     broadcast({ type: 'settings_updated', settings: updated });
     res.json({ settings: updated });
+  });
+
+  app.post('/api/maintenance/cleanup-worktrees', async (_req, res) => {
+    if (closing) {
+      res.status(503).json({ error: 'Daemon đang tắt.' });
+      return;
+    }
+    try {
+      res.json(await runWorktreeCleanup());
+    } catch (err) {
+      logger.warn({ err }, 'Manual worktree cleanup failed');
+      res.status(500).json({ error: 'Không thể hoàn tất việc dọn worktree.' });
+    }
   });
 
   // Safe remote/admin session role, autonomy mode & agent admin mode switch
@@ -891,8 +944,8 @@ export async function createAgentHubServer(
 
   app.get('/api/tasks/:id/diff/files', async (req, res) => {
     try {
-      const stat = await orchestrator.readTaskDiffStat(req.params.id);
-      res.json({ taskId: req.params.id, ...stat });
+      const { files, ...info } = await orchestrator.readTaskDiffFiles(req.params.id);
+      res.json({ taskId: req.params.id, ...files, ...info });
     } catch (err: unknown) {
       res.status(404).json({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -990,6 +1043,7 @@ export async function createAgentHubServer(
   });
 
   app.post('/api/kill-switch', async (req: AuthenticatedRequest, res) => {
+    stopWorktreeCleanup();
     const result = await orchestrator.triggerKillSwitch();
     db.recordAudit({
       action: 'kill_switch',
@@ -1655,10 +1709,13 @@ export async function createAgentHubServer(
   });
 
   const close = async (): Promise<void> => {
+    closing = true;
+    stopWorktreeCleanup();
     scheduler.stop();
     quota.stopWatcher();
     await mcp.close();
     await orchestrator.triggerKillSwitch();
+    await cleanupRun?.catch(() => {});
     orchestrator.flushLogs();
     for (const ws of clients) {
       ws.close();

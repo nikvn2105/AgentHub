@@ -53,7 +53,9 @@ const ALLOWED_SETTINGS_KEYS = new Set([
   'maxHandoffLoops',
   'maxConcurrentTasks',
   'maxConcurrentPerAccount',
-  'worktreeRetentionDays',
+  'worktreeCleanupEnabled',
+  'worktreeRetentionHours',
+  'worktreeMinFreeGb',
   'requirePinForRemoteApproval',
   'allowCrossProviderFallback',
   'agentAdminMode',
@@ -227,12 +229,21 @@ export function validateSettingsPatch(
     patch.maxConcurrentPerAccount = Math.trunc(num);
   }
 
-  if ('worktreeRetentionDays' in rawBody) {
-    const num = Number(rawBody.worktreeRetentionDays);
-    if (!Number.isFinite(num) || num < 0 || num > 90) {
-      return { ok: false, error: 'worktreeRetentionDays phải trong khoảng 0..90.' };
+  if ('worktreeCleanupEnabled' in rawBody) {
+    if (typeof rawBody.worktreeCleanupEnabled !== 'boolean') {
+      return { ok: false, error: 'worktreeCleanupEnabled phải là boolean.' };
     }
-    patch.worktreeRetentionDays = Math.trunc(num);
+    patch.worktreeCleanupEnabled = rawBody.worktreeCleanupEnabled;
+  }
+
+  for (const key of ['worktreeRetentionHours', 'worktreeMinFreeGb'] as const) {
+    if (key in rawBody) {
+      const value = rawBody[key];
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+        return { ok: false, error: `${key} phải là số không âm.` };
+      }
+      patch[key] = value;
+    }
   }
 
   if ('requirePinForRemoteApproval' in rawBody) {

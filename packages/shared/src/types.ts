@@ -123,6 +123,14 @@ export type TaskStatus =
   | 'killed'
   | 'rejected';
 
+export interface WorktreeCleanupResult {
+  removedWorktrees: number;
+  deletedBranches: number;
+  keptBranches: number;
+  freeGbBefore: number;
+  freeGbAfter: number;
+}
+
 export interface TaskLogEntry {
   seq?: number;
   timestamp: string;
@@ -408,7 +416,9 @@ export interface HubSettings {
   maxHandoffLoops: number;
   maxConcurrentTasks?: number;
   maxConcurrentPerAccount?: number;
-  worktreeRetentionDays?: number;
+  worktreeCleanupEnabled: boolean;
+  worktreeRetentionHours: number;
+  worktreeMinFreeGb: number;
   requirePinForRemoteApproval?: boolean;
   agentAdminMode?: boolean;
   alwaysOnSkills?: string[];

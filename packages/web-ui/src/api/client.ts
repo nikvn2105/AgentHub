@@ -34,6 +34,7 @@ interface TauriWindow extends Window {
 
 export interface BootstrapState {
   settings: HubSettings;
+  canManageWorktrees: boolean;
   profiles: AgentProfile[];
   snapshots: Record<string, QuotaSnapshot>;
   tasks: TaskRecord[];
@@ -231,13 +232,19 @@ export async function apiRequest<T>(
   return data;
 }
 
-export async function loadTaskDiffFiles(taskId: string, signal?: AbortSignal): Promise<DiffFileSummary[]> {
-  const result = await apiRequest<{ files?: DiffFileSummary[]; [index: number]: DiffFileSummary }>(
+export async function loadTaskDiffFiles(taskId: string, signal?: AbortSignal) {
+  const result = await apiRequest<{
+    files?: DiffFileSummary[];
+    worktreeCleaned?: boolean;
+    message?: string;
+    [index: number]: DiffFileSummary;
+  }>(
     `/api/tasks/${encodeURIComponent(taskId)}/diff/files`,
     { signal },
   );
   // The daemon spreads the file array into the response alongside taskId.
-  return result.files ?? Object.keys(result).filter((key) => /^\d+$/.test(key)).map((key) => result[Number(key)]);
+  const files = result.files ?? Object.keys(result).filter((key) => /^\d+$/.test(key)).map((key) => result[Number(key)]);
+  return { files, worktreeCleaned: result.worktreeCleaned ?? false, message: result.message };
 }
 
 export async function uploadMediaFile(file: File, allowRefresh = true): Promise<ChatAttachment> {

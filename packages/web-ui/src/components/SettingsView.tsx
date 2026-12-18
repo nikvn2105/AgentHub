@@ -6,6 +6,7 @@ import {
   AuditLogEntry,
   HubSettings,
   QuotaSnapshot,
+  WorktreeCleanupResult,
 } from '@agenthub/shared';
 import { apiRequest } from '../api/client';
 
@@ -26,6 +27,7 @@ interface DiagnosticsInfo {
 
 interface SettingsViewProps {
   settings: HubSettings;
+  canManageWorktrees: boolean;
   profiles: AgentProfile[];
   onUpdateSettings: (patch: Partial<HubSettings>) => Promise<void>;
   onProfilesChanged: () => Promise<void>;
@@ -33,6 +35,7 @@ interface SettingsViewProps {
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
+  canManageWorktrees,
   profiles,
   onUpdateSettings,
   onProfilesChanged,
@@ -46,6 +49,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [newProbe, setNewProbe] = useState('');
   const [diagnostics, setDiagnostics] = useState<DiagnosticsInfo | null>(null);
   const [auditEntries, setAuditEntries] = useState<AuditLogEntry[]>([]);
+  const [cleaningWorktrees, setCleaningWorktrees] = useState(false);
+  const [cleanupMessage, setCleanupMessage] = useState('');
 
   useEffect(() => {
     void apiRequest<DiagnosticsInfo>('/api/diagnostics')
@@ -74,6 +79,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       }));
     } finally {
       setTestingId(null);
+    }
+  };
+
+  const handleCleanupWorktrees = async () => {
+    setCleaningWorktrees(true);
+    setCleanupMessage('');
+    try {
+      const result = await apiRequest<WorktreeCleanupResult>('/api/maintenance/cleanup-worktrees', { method: 'POST' });
+      const formatGb = new Intl.NumberFormat('vi-VN', { maximumFractionDigits: 1 });
+      setCleanupMessage(
+        `Đã dọn ${result.removedWorktrees} worktree, xóa ${result.deletedBranches} nhánh và giữ ${result.keptBranches} nhánh. ` +
+        `Dung lượng trống trước và sau khi dọn là ${formatGb.format(result.freeGbBefore)} và ${formatGb.format(result.freeGbAfter)} GB.`,
+      );
+    } catch (err) {
+      setCleanupMessage(err instanceof Error ? err.message : 'Không thể dọn worktree.');
+    } finally {
+      setCleaningWorktrees(false);
     }
   };
 
@@ -170,6 +192,55 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </button>
       </div>
 
+      <section className="rounded-2xl bg-hub-panel border border-hub-border p-4 space-y-3 text-xs">
+        <h2 className="font-semibold text-slate-200">Dọn dẹp tự động</h2>
+        <fieldset disabled={!canManageWorktrees} className="space-y-3 disabled:opacity-60">
+          <label className="flex min-h-11 items-center gap-2 text-slate-200">
+            <input
+              type="checkbox"
+              checked={settings.worktreeCleanupEnabled}
+              onChange={(e) => void onUpdateSettings({ worktreeCleanupEnabled: e.currentTarget.checked })}
+              className="size-4 accent-blue-500"
+            />
+            Dọn worktree của tác vụ đã kết thúc
+          </label>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {([
+              ['worktreeRetentionHours', 'Giữ worktree (giờ)'],
+              ['worktreeMinFreeGb', 'Dung lượng trống tối thiểu (GB)'],
+            ] as const).map(([key, label]) => (
+              <label key={key} className="space-y-1">
+                <span className="text-slate-400">{label}</span>
+                <input
+                  key={settings[key]}
+                  type="number"
+                  min={0}
+                  step="any"
+                  defaultValue={settings[key]}
+                  onBlur={(e) => {
+                    const input = e.currentTarget;
+                    const value = input.valueAsNumber;
+                    if (!Number.isFinite(value) || value < 0) input.value = String(settings[key]);
+                    else if (value !== settings[key]) void onUpdateSettings({ [key]: value });
+                  }}
+                  className="w-full min-h-11 rounded-lg bg-hub-bg border border-hub-border px-2.5 text-base sm:text-sm text-slate-100 focus-visible:outline-sky-400"
+                />
+              </label>
+            ))}
+          </div>
+          <button
+            type="button"
+            disabled={cleaningWorktrees}
+            onClick={() => void handleCleanupWorktrees()}
+            className="min-h-11 rounded-lg bg-blue-600 hover:bg-blue-500 px-3 text-white font-medium focus-visible:outline-sky-400 disabled:opacity-60"
+          >
+            {cleaningWorktrees ? 'Đang dọn…' : 'Dọn ngay'}
+          </button>
+        </fieldset>
+        {!canManageWorktrees && <p className="text-slate-400">Cần quyền admin để đổi cài đặt hoặc dọn ngay.</p>}
+        {cleanupMessage && <p role="status" className="text-slate-300">{cleanupMessage}</p>}
+      </section>
+
       {/* Guardrails & Quota Engine Settings */}
       <section className="rounded-2xl bg-hub-panel border border-hub-border p-4 grid grid-cols-1 sm:grid-cols-5 gap-3 text-xs">
         <label className="space-y-1">
@@ -231,17 +302,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             max={600}
             value={settings.quotaCacheTtlSec}
             onChange={(e) => void onUpdateSettings({ quotaCacheTtlSec: Number(e.target.value) })}
-            className="w-full rounded-lg bg-hub-bg border border-hub-border px-2.5 py-1.5 text-slate-100"
-          />
-        </label>
-        <label className="space-y-1">
-          <span className="text-slate-400">Giữ Worktree đã xong (ngày)</span>
-          <input
-            type="number"
-            min={0}
-            max={90}
-            value={settings.worktreeRetentionDays ?? 7}
-            onChange={(e) => void onUpdateSettings({ worktreeRetentionDays: Number(e.target.value) })}
             className="w-full rounded-lg bg-hub-bg border border-hub-border px-2.5 py-1.5 text-slate-100"
           />
         </label>

@@ -149,9 +149,9 @@ describe('P1 & P2 Complete Verification Suite', () => {
     expect(confRes.ok).toBe(false);
     expect(confRes.conflicts).toContain('index.ts');
 
-    // A3: GC cleans up merged worktree when retentionDays = 0
-    await mgr.pruneAndGarbageCollect(0);
-    expect(fs.existsSync(wtClean.worktreePath)).toBe(false);
+    // A3: A worktree without a matching terminal task is ineligible for automatic cleanup.
+    await mgr.cleanupFinishedWorktrees();
+    expect(fs.existsSync(wtClean.worktreePath)).toBe(true);
   });
 
   // =========================================================================

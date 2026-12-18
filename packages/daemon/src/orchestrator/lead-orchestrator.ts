@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -209,6 +210,9 @@ export class LeadOrchestrator {
   }
 
   private emitApprovalWithChat(approval: ApprovalRequest): void {
+    if (approval.taskId && this.worktrees.isCleaningTask(approval.taskId)) {
+      throw new Error('Worktree đang được dọn. Vui lòng thử lại sau.');
+    }
     this.db.upsertApproval(approval);
     this.broadcast({ type: 'approval_created', approval });
 
@@ -1596,24 +1600,33 @@ export class LeadOrchestrator {
     return this.db.getTask(taskId);
   }
 
+  isTaskExecuting(taskId: string): boolean {
+    return this.activeTasks.has(taskId);
+  }
+
   async readTaskDiff(taskId: string): Promise<string> {
     const task = this.db.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
     if (task.worktreePath) {
-      const diff = await this.worktrees.getDiff(task.worktreePath, task.baseCommit ?? undefined);
-      task.diffText = diff;
-      task.updatedAt = new Date().toISOString();
-      this.db.upsertTask(task);
+      const diff = await this.worktrees.getDiff(task.worktreePath, task.baseCommit ?? undefined, task);
+      const latest = this.db.getTask(taskId);
+      if (latest && latest.updatedAt === task.updatedAt && latest.diffText !== diff && fs.existsSync(task.worktreePath)) {
+        this.db.upsertTask({ ...latest, diffText: diff });
+      }
       return diff;
     }
     return task.diffText;
   }
 
   async readTaskDiffStat(taskId: string): Promise<DiffFileSummary[]> {
+    return (await this.readTaskDiffFiles(taskId)).files;
+  }
+
+  async readTaskDiffFiles(taskId: string) {
     const task = this.db.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
-    if (!task.worktreePath) return [];
-    return this.worktrees.getDiffStat(task.worktreePath, task.baseCommit ?? undefined);
+    if (!task.worktreePath) return { files: [], worktreeCleaned: false, message: undefined };
+    return this.worktrees.getDiffFiles(task.worktreePath, task.baseCommit ?? undefined, task);
   }
 
   async readTaskFileDiff(taskId: string, filePath: string): Promise<{
@@ -1624,7 +1637,7 @@ export class LeadOrchestrator {
     const task = this.db.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
     if (!task.worktreePath) return { path: filePath, diff: '', tooLarge: false };
-    return this.worktrees.getFileDiff(task.worktreePath, filePath, task.baseCommit ?? undefined);
+    return this.worktrees.getFileDiff(task.worktreePath, filePath, task.baseCommit ?? undefined, task);
   }
 
   async requestApplyResult(
@@ -1638,22 +1651,26 @@ export class LeadOrchestrator {
     if (!task.branchName || !task.worktreePath) {
       throw new Error(`Task ${taskId} không có git worktree/branch để áp dụng.`);
     }
-    const diffStat = await this.readTaskDiffStat(taskId);
-    return this.requestApproval({
-      title: `Áp dụng kết quả (${mode}): ${task.title}`,
-      summary: `Áp dụng nhánh ${task.branchName} (${diffStat.length} file thay đổi) vào ${targetBranch || 'nhánh mặc định'} bằng ${mode}.`,
-      taskId,
-      conversationId,
-      targetAgentId: task.executorAgentId,
-      payload: {
-        kind: 'apply_result',
+    return this.worktrees.withWorktreeUse(taskId, async () => {
+      const { files, message } = await this.readTaskDiffFiles(taskId);
+      if (message) throw new Error(message);
+      return this.requestApproval({
+        title: `Áp dụng kết quả (${mode}): ${task.title}`,
+        summary: `Áp dụng nhánh ${task.branchName} (${files.length} file thay đổi) vào ${targetBranch || 'nhánh mặc định'} bằng ${mode}.`,
         taskId,
-        mode,
-        targetBranch: targetBranch || undefined,
-        branchName: task.branchName,
-        repoPath: task.repoPath,
-        diffStat,
-      },
+        conversationId,
+        targetAgentId: task.executorAgentId,
+        kind: 'apply_result',
+        payload: {
+          kind: 'apply_result',
+          taskId,
+          mode,
+          targetBranch: targetBranch || undefined,
+          branchName: task.branchName,
+          repoPath: task.repoPath,
+          diffStat: files,
+        },
+      });
     });
   }
 
@@ -1688,7 +1705,7 @@ export class LeadOrchestrator {
       let files: DiffFileSummary[] = [];
       try {
         if (task.worktreePath) {
-          files = await this.worktrees.getDiffStat(task.worktreePath, task.baseCommit ?? undefined);
+          files = await this.worktrees.getDiffStat(task.worktreePath, task.baseCommit ?? undefined, task);
         }
         if (files.length === 0) {
           files = await this.worktrees.getBranchDiffStat(
@@ -1980,6 +1997,7 @@ export class LeadOrchestrator {
     requestedByAgentId?: string;
     targetAgentId?: string;
     taskId?: string | null;
+    kind?: ApprovalRequest['kind'];
     payload?: Record<string, unknown>;
     conversationId?: string;
   }): ApprovalRequest {
@@ -1990,7 +2008,7 @@ export class LeadOrchestrator {
         this.db.defaultConversationId(),
       id: `apr_${crypto.randomBytes(6).toString('hex')}`,
       taskId: params.taskId ?? null,
-      kind: 'custom',
+      kind: params.kind ?? 'custom',
       requestedByAgentId: params.requestedByAgentId ?? settings.leadAgentId,
       targetAgentId: params.targetAgentId ?? settings.executorTarget,
       title: params.title,

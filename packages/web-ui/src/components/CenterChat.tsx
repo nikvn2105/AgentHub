@@ -443,7 +443,7 @@ function ExecutorDiffSummary({ taskId, completed, onSelectTask }: {
     const load = () => {
       let pending = executorDiffSummaries.get(taskId);
       if (!pending) {
-        pending = loadTaskDiffFiles(taskId).then((files) => {
+        pending = loadTaskDiffFiles(taskId).then(({ files }) => {
           if (!files.length || files.some((file) => file.tooLarge && file.sizeBytes == null)) return null;
           if (files.some((file) => file.tooLarge)) return `${files.length} file`;
           const additions = files.reduce((total, file) => total + file.additions, 0);

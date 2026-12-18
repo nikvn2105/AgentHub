@@ -27,7 +27,6 @@ import {
   ApplyResultMode,
   BatchApplyItemResult,
   BatchApplyPreview,
-  DiffFileSummary,
   PaginatedTaskLogs,
   QuotaSnapshot,
   StructuredStreamCard,
@@ -235,7 +234,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const [nextAfter, setNextAfter] = useState(0);
   const [hasMoreLogs, setHasMoreLogs] = useState(false);
   const [loadingLogs, setLoadingLogs] = useState(false);
-  const [diffFiles, setDiffFiles] = useState<DiffFileSummary[]>([]);
+  const [diffInfo, setDiffInfo] = useState<Awaited<ReturnType<typeof loadTaskDiffFiles>>>();
+  const diffFiles = diffInfo?.files ?? [];
   const diffFilesRequest = useRef<AbortController>();
   const [diffFilter, setDiffFilter] = useState('');
   const [selectedDiffFile, setSelectedDiffFile] = useState<string | null>(null);
@@ -354,10 +354,13 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     const controller = new AbortController();
     diffFilesRequest.current = controller;
     try {
-      const files = await loadTaskDiffFiles(id, controller.signal);
-      if (!controller.signal.aborted) setDiffFiles(files);
+      const info = await loadTaskDiffFiles(id, controller.signal);
+      if (!controller.signal.aborted) {
+        setDiffInfo(info);
+        if (info.worktreeCleaned && !info.message) await onRefreshDiff(id);
+      }
     } catch {
-      if (!controller.signal.aborted) setDiffFiles([]);
+      if (!controller.signal.aborted) setDiffInfo(undefined);
     }
   };
 
@@ -377,7 +380,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
   useEffect(() => {
     setConfirmKill(false);
-    setDiffFiles([]);
+    setDiffInfo(undefined);
     setSelectedDiffFile(null);
     setSelectedFileDiffText('');
     setApplyFeedback(null);
@@ -1017,8 +1020,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 </select>
                 <button
                   type="button"
+                  disabled={Boolean(diffInfo?.message)}
                   onClick={() => void handleApplyResult()}
-                  className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium flex items-center gap-1 max-md:min-h-11 focus-visible:outline-sky-400"
+                  className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium flex items-center gap-1 max-md:min-h-11 focus-visible:outline-sky-400 disabled:opacity-50"
                 >
                   <GitMerge className="w-3 h-3" /> Áp dụng
                 </button>
@@ -1035,6 +1039,12 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 </button>
               </div>
             </div>
+
+            {diffInfo?.worktreeCleaned && (
+              <p className="text-xs text-slate-400" role="status">
+                {diffInfo.message ?? 'Worktree đã được dọn. Diff lấy từ nhánh Git.'}
+              </p>
+            )}
 
             {applyFeedback && (
               <div className="rounded-lg bg-blue-500/10 border border-blue-500/30 p-2 text-[11px] text-blue-200">
@@ -1209,7 +1219,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               </div>
             )}
 
-            <pre
+            {!diffInfo?.message && <pre
               tabIndex={diffOnly ? 0 : undefined}
               aria-label={diffOnly ? 'Nội dung Git Diff' : undefined}
               className="max-w-full rounded-xl bg-black/70 border border-hub-border p-3 font-mono text-[11px] overflow-x-auto whitespace-pre-wrap max-md:whitespace-pre focus-visible:outline-sky-400"
@@ -1236,7 +1246,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               ) : (
                 <span className="text-slate-500">Chưa có thay đổi git diff.</span>
               )}
-            </pre>
+            </pre>}
           </div>
         )}
 
