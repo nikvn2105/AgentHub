@@ -367,4 +367,63 @@ describe('Quota Engine, Real Fixtures, 429 Detection & Probe Migration', () => {
     expect(claudeCtx!.usedPct).toBe(5);
     expect(claudeCtx!.model).toBe('claude-opus-5-5');
   });
+
+  it('auto-refreshes expired Claude OAuth token and parses reset 5h/7d usage windows', async () => {
+    const { probeClaudeOAuthUsage } = await import('../src/quota/quota-engine.js');
+    const claudeDir = path.join(tmpDir, 'claude-oauth-test');
+    fs.mkdirSync(claudeDir, { recursive: true });
+    const credPath = path.join(claudeDir, '.credentials.json');
+    fs.writeFileSync(
+      credPath,
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: 'expired-token',
+          expiresAt: Date.now() - 3600_000,
+        },
+      }),
+      'utf8',
+    );
+
+    let refreshCount = 0;
+    const seenAuthHeaders: string[] = [];
+    const snap = await probeClaudeOAuthUsage(
+      { ...db.getProfile('claude')!, env: { CLAUDE_CONFIG_DIR: claudeDir } },
+      null,
+      {
+        bypassVitestGuard: true,
+        refreshFn: async (_p, dir) => {
+          refreshCount += 1;
+          fs.writeFileSync(
+            path.join(dir, '.credentials.json'),
+            JSON.stringify({
+              claudeAiOauth: {
+                accessToken: 'fresh-token',
+                expiresAt: Date.now() + 8 * 3600_000,
+              },
+            }),
+            'utf8',
+          );
+          return true;
+        },
+        fetchFn: (async (_url: string | URL | Request, init?: RequestInit) => {
+          const auth = (init?.headers as Record<string, string>)?.Authorization ?? '';
+          seenAuthHeaders.push(auth);
+          return new Response(
+            JSON.stringify({
+              five_hour: { utilization: 1.0, resets_at: '2026-12-18T07:00:00+00:00' },
+              seven_day: { utilization: 0.0, resets_at: '2026-12-25T00:00:00+00:00' },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }) as typeof fetch,
+      },
+    );
+
+    expect(refreshCount).toBe(1);
+    expect(seenAuthHeaders).toEqual(['Bearer fresh-token']);
+    expect(snap).not.toBeNull();
+    expect(snap!.primaryRemainingPct).toBe(99);
+    expect(snap!.secondaryRemainingPct).toBe(100);
+    expect(snap!.secondary?.label).toBe('7d');
+  });
 });

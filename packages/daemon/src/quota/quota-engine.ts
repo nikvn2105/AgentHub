@@ -76,11 +76,62 @@ async function defaultProbeExecutor(
   }
 }
 
-async function probeClaudeOAuthUsage(
+const lastClaudeRefreshAttemptMs = new Map<string, number>();
+
+function readClaudeOAuthCreds(credPath: string): { accessToken: string; expiresAt: number } | null {
+  if (!fs.existsSync(credPath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(credPath, 'utf8')) as {
+      claudeAiOauth?: { accessToken?: string; expiresAt?: number };
+    };
+    const oauth = parsed.claudeAiOauth;
+    if (!oauth?.accessToken) return null;
+    return {
+      accessToken: oauth.accessToken,
+      expiresAt: typeof oauth.expiresAt === 'number' ? oauth.expiresAt : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function defaultRefreshClaudeToken(profile: AgentProfile, configDir: string): Promise<boolean> {
+  const now = Date.now();
+  const prev = lastClaudeRefreshAttemptMs.get(configDir) ?? 0;
+  if (now - prev < 60_000) return false;
+  lastClaudeRefreshAttemptMs.set(configDir, now);
+
+  let cmd = resolveExecutable(profile.cliCommand || 'claude') ?? (profile.cliCommand || 'claude');
+  if (cmd === 'claude' && process.platform === 'win32') {
+    const nativeClaude = path.join(os.homedir(), '.local', 'bin', 'claude.exe');
+    if (fs.existsSync(nativeClaude)) cmd = nativeClaude;
+  }
+  const env = buildIsolatedEnv(profile);
+  if (configDir) env.CLAUDE_CONFIG_DIR = configDir;
+  try {
+    await execFileAsync(cmd, ['doctor'], {
+      env,
+      timeout: 15_000,
+      windowsHide: true,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function probeClaudeOAuthUsage(
   profile: AgentProfile,
   previous: QuotaSnapshot | null,
+  deps?: {
+    fetchFn?: typeof fetch;
+    refreshFn?: (profile: AgentProfile, configDir: string) => Promise<boolean>;
+    bypassVitestGuard?: boolean;
+  },
 ): Promise<QuotaSnapshot | null> {
-  if (process.env.VITEST) return null;
+  if (process.env.VITEST && !deps?.bypassVitestGuard) return null;
+  const fetchFn = deps?.fetchFn ?? fetch;
+  const refreshFn = deps?.refreshFn ?? defaultRefreshClaudeToken;
   const configDir =
     profile.env?.CLAUDE_CONFIG_DIR?.trim() ||
     process.env.CLAUDE_CONFIG_DIR?.trim() ||
@@ -88,32 +139,41 @@ async function probeClaudeOAuthUsage(
   const credPath = path.join(configDir, '.credentials.json');
   if (!fs.existsSync(credPath)) return null;
 
-  let accessToken = '';
-  try {
-    const parsed = JSON.parse(fs.readFileSync(credPath, 'utf8')) as {
-      claudeAiOauth?: { accessToken?: string; expiresAt?: number };
-    };
-    const oauth = parsed.claudeAiOauth;
-    if (!oauth?.accessToken) return null;
-    if (typeof oauth.expiresAt === 'number' && oauth.expiresAt > 0 && oauth.expiresAt < Date.now() - 60_000) {
-      return null;
-    }
-    accessToken = oauth.accessToken;
-  } catch {
-    return null;
+  let creds = readClaudeOAuthCreds(credPath);
+  if (!creds) return null;
+
+  let refreshed = false;
+  if (creds.expiresAt > 0 && creds.expiresAt < Date.now() + 60_000) {
+    refreshed = await refreshFn(profile, configDir);
+    creds = readClaudeOAuthCreds(credPath);
+    if (!creds) return null;
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6000);
+  const fetchUsage = async (accessToken: string) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      return await fetchFn('https://api.anthropic.com/api/oauth/usage', {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'anthropic-beta': 'oauth-2025-04-20',
+          'User-Agent': 'claude-code/2.1',
+        },
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   try {
-    const res = await fetch('https://api.anthropic.com/api/oauth/usage', {
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'anthropic-beta': 'oauth-2025-04-20',
-        'User-Agent': 'claude-code/2.1',
-      },
-      signal: controller.signal,
-    });
+    let res = await fetchUsage(creds.accessToken);
+    if (res.status === 401 && !refreshed) {
+      await refreshFn(profile, configDir);
+      const nextCreds = readClaudeOAuthCreds(credPath);
+      if (!nextCreds) return null;
+      res = await fetchUsage(nextCreds.accessToken);
+    }
     if (!res.ok) return null;
     const data = (await res.json()) as {
       five_hour?: { utilization?: number | null; resets_at?: string | null } | null;
@@ -170,8 +230,6 @@ async function probeClaudeOAuthUsage(
     };
   } catch {
     return null;
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -254,13 +312,25 @@ export class HybridQuotaEngine {
     }
   }
 
-  /** Sequential on purpose: one short-lived `codex app-server` process at a time. */
+  /** Sequential on purpose: one short-lived `codex app-server` process at a time, plus live Claude OAuth usage. */
   async refreshAllCodex(): Promise<void> {
     const profiles = this.db
       .listProfiles()
-      .filter((p) => p.enabled && p.provider === 'codex' && !(p.quotaProbeCommand ?? '').trim());
+      .filter((p) => p.enabled && !(p.quotaProbeCommand ?? '').trim());
     for (const p of profiles) {
-      await this.refreshCodexRateLimits(p);
+      if (p.provider === 'codex') {
+        await this.refreshCodexRateLimits(p);
+      } else if (p.provider === 'claude') {
+        const previous = this.cache.get(p.id)?.snapshot ?? this.db.getLatestQuotaSnapshot(p.id);
+        const liveClaude = await probeClaudeOAuthUsage(p, previous ?? null).catch(() => null);
+        if (liveClaude) {
+          try {
+            this.handleRealtimeSnapshot(liveClaude);
+          } catch {
+            // DB closed during shutdown
+          }
+        }
+      }
     }
   }
 
