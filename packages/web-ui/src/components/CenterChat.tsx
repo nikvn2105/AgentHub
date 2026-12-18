@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal, flushSync } from 'react-dom';
 import {
   Send,
@@ -12,11 +12,10 @@ import {
   FileCode2,
   History,
   FolderPlus,
-  FolderGit2,
+  Plus,
   Sparkles,
   ChevronDown,
   ChevronUp,
-  SlidersHorizontal,
   Copy,
   Clock,
   Terminal,
@@ -287,10 +286,8 @@ interface CenterChatProps {
     mode?: 'queue' | 'steer',
   ) => Promise<void>;
   onCreateProject: (name: string) => Promise<void>;
-  onSelectProject: (repoId: string) => Promise<void>;
   onUpdateSettings: (patch: Partial<HubSettings>) => Promise<void>;
   onResolveApproval: (id: string, decision: 'approved' | 'rejected') => Promise<void>;
-  onOpenQuota: () => void;
   onSelectTask: (taskId: string, tab?: 'diff') => void;
 }
 
@@ -440,10 +437,8 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   onFindOlderUserMessage,
   onSendChat,
   onCreateProject,
-  onSelectProject,
   onUpdateSettings,
   onResolveApproval,
-  onOpenQuota,
   onSelectTask,
 }) => {
   const [input, setInput] = useState('');
@@ -454,6 +449,11 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   const [reloadingSkills, setReloadingSkills] = useState(false);
   const [skillsMsg, setSkillsMsg] = useState<string | null>(null);
   const [controlsExpanded, setControlsExpanded] = useState(false);
+  const [composerMenuOpen, setComposerMenuOpen] = useState(false);
+  const composerMenuId = useId();
+  const composerMenuRef = useRef<HTMLDivElement>(null);
+  const composerMenuButtonRef = useRef<HTMLButtonElement>(null);
+  const chatControlsRef = useRef<HTMLDialogElement>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [slashPaletteOpen, setSlashPaletteOpen] = useState(false);
   const [pendingAttachments, setPendingAttachments] = useState<
@@ -1001,27 +1001,39 @@ export const CenterChat: React.FC<CenterChatProps> = ({
     await sendTextNow(input.trim());
   };
 
-  const poolSlots = profiles.filter((profile) => profile.enabled && profile.poolGroup === 'codex-pool').map((profile) => {
-    const snapshot = snapshots?.[profile.id];
-    const primary = snapshot?.primaryRemainingPct ?? null;
-    const secondary = snapshot?.secondaryRemainingPct ?? null;
-    const remaining = Math.min(primary ?? Infinity, secondary ?? Infinity);
-    const exhausted = remaining <= 0 || snapshot?.status === 'rate_limited' || snapshot?.status === 'cooldown' ||
-      Boolean(profile.cooldownUntil && Date.parse(profile.cooldownUntil) > Date.now());
-    return { id: profile.id, primary, secondary, remaining, exhausted, status: snapshot?.status };
-  });
-  const bestSlot = poolSlots.filter((slot) => slot.status === 'ok' && !slot.exhausted && Number.isFinite(slot.remaining))
-    .sort((a, b) => b.remaining - a.remaining)[0];
-  const poolExhausted = poolSlots.length > 0 && poolSlots.every((slot) => slot.exhausted);
-  const quotaRemaining = bestSlot?.remaining ?? (poolExhausted ? 0 : null);
-  const formatRemaining = (value: number | null) => value === null ? 'chưa rõ' : `còn ${Math.floor(value)}%`;
-  const describeSlot = (slot: typeof poolSlots[number]) =>
-    `${slot.id} · 5h ${formatRemaining(slot.primary)} · tuần ${formatRemaining(slot.secondary)}`;
-  const quotaLabel = `Mở bảng Quota · ${bestSlot ? describeSlot(bestSlot) : poolExhausted
-    ? `Hết quota khả dụng · ${poolSlots.map(describeSlot).join(' / ')}`
-    : 'Chưa có dữ liệu quota khả dụng'}`;
-  const quotaTone = quotaRemaining === null ? 'text-slate-400' : quotaRemaining < 10
-    ? 'text-rose-300' : quotaRemaining < 30 ? 'text-amber-300' : 'text-slate-200';
+  const leadProvider = profiles.find((profile) => profile.id === settings.leadAgentId)?.provider ?? 'codex';
+  const leadModels = PROVIDER_MODEL_CATALOG[leadProvider];
+  const leadModel = settings.leadModel ?? 'auto';
+  const leadModelLabel = leadModel === 'auto' ? 'Tự động' : leadModels.find((model) => model.id === leadModel)?.label ?? leadModel;
+  const leadEffortLabel = REASONING_EFFORT_OPTIONS.find((effort) => effort.id === (settings.leadReasoningEffort ?? 'auto'))?.label ?? 'Tự động';
+  const leadConfigLabel = 'Model và mức tư duy · ' + leadModelLabel + ' · ' + leadEffortLabel;
+  const execProf =
+    settings.executorTarget === 'codex-pool'
+      ? null
+      : profiles.find((p) => p.id === settings.executorTarget);
+  const execProvider: AgentProvider =
+    settings.executorTarget === 'codex-pool' ? 'codex' : execProf?.provider ?? 'codex';
+  const execModels = PROVIDER_MODEL_CATALOG[execProvider] ?? [];
+  const leadPriority = PROVIDER_PRIORITY_MODEL[leadProvider] || 'mặc định';
+  const execPriority = PROVIDER_PRIORITY_MODEL[execProvider] || 'mặc định';
+  const chatControlsOpen = creatingProject || Boolean(memoryOpen && settings.activeRepoId) || controlsExpanded;
+
+  const closeChatControls = () => {
+    setCreatingProject(false);
+    setMemoryOpen(false);
+    setControlsExpanded(false);
+  };
+
+  useLayoutEffect(() => {
+    if (composerMenuOpen) composerMenuRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
+  }, [composerMenuOpen]);
+
+  useLayoutEffect(() => {
+    if (!chatControlsOpen) return;
+    const dialog = chatControlsRef.current!;
+    dialog.showModal();
+    return () => dialog.close();
+  }, [chatControlsOpen]);
 
   return (
     <main
@@ -1043,494 +1055,343 @@ export const CenterChat: React.FC<CenterChatProps> = ({
         }
       }}
     >
-      {/* Top Controls + Floating Popover Sheet */}
-      <div className="relative z-20 border-b border-hub-border bg-hub-panel shrink-0">
-        <div className="px-2.5 sm:px-4 py-1.5 flex flex-wrap items-center justify-between gap-1.5 text-xs">
-          {/* Left: Project Switcher + New Project + Project Memory */}
-          <div className="flex items-center gap-1.5 min-w-0 flex-1 basis-32">
-            <div className="flex items-center gap-1.5 min-w-0 max-w-[200px] sm:max-w-[260px]">
-              <FolderGit2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-              <select
-                value={settings.activeRepoId ?? ''}
-                onChange={(e) => {
-                  if (e.target.value) void onSelectProject(e.target.value);
-                }}
-                className="min-w-0 flex-1 rounded-md bg-hub-card/90 border border-hub-border px-2 py-1 text-xs font-medium text-zinc-100 truncate focus:outline-none focus:border-sky-500/60"
-              >
-                {settings.repos.length === 0 && (
-                  <option value="">Chưa có dự án...</option>
-                )}
-                {settings.repos.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                setCreatingProject((v) => !v);
-                setMemoryOpen(false);
-                setControlsExpanded(false);
-              }}
-              className={`px-2 py-1 rounded-md border font-medium flex items-center gap-1 shrink-0 transition ${
-                creatingProject
-                  ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-200'
-                  : 'bg-hub-bg/70 hover:bg-hub-card border-hub-border text-zinc-300 hover:text-emerald-300'
-              }`}
-              title="Tạo dự án mới trong AgentHub/projects"
-            >
-              <FolderPlus className="w-3.5 h-3.5 text-emerald-400" />
-              <span className="hidden sm:inline">Mới</span>
-            </button>
-            {settings.activeRepoId && (
-              <button
-                type="button"
-                onClick={() => {
-                  setMemoryOpen((v) => !v);
-                  setCreatingProject(false);
-                  setControlsExpanded(false);
-                }}
-                className={`px-2 py-1 rounded-md border font-medium flex items-center gap-1 shrink-0 transition ${
-                  memoryOpen
-                    ? 'bg-purple-500/20 border-purple-500/50 text-purple-200'
-                    : 'bg-hub-bg/70 hover:bg-hub-card border-hub-border text-zinc-300 hover:text-purple-200'
-                }`}
-                title="Ghi nhớ dài hạn của dự án (tự nạp vào Lead & Executor kể cả sau /clear)"
-              >
-                <BookOpen className="w-3.5 h-3.5 text-purple-400" />
-                <span className="hidden lg:inline">Ghi nhớ</span>
-              </button>
+      {/* Ultra-slim 2px Context Progress Line */}
+      {leadContextInfo && leadContextInfo.pct !== null && (
+        <div className="h-[2px] w-full bg-hub-bg overflow-hidden">
+          <div
+            className={`h-full transition-all duration-300 ${leadContextInfo.barClass}`}
+            style={{ width: `${Math.max(2, leadContextInfo.pct)}%` }}
+          />
+        </div>
+      )}
+
+      {skillsMsg && (
+        <div className="px-3 py-1 text-[11px] text-emerald-300 bg-emerald-500/10 border-t border-emerald-500/30">
+          {skillsMsg}
+        </div>
+      )}
+
+      {chatControlsOpen && createPortal(
+        <dialog
+          ref={chatControlsRef}
+          aria-label={controlsExpanded ? 'Model và cấu hình Agent' : creatingProject ? 'Tạo dự án mới' : 'Ghi nhớ dự án'}
+          onCancel={(event) => {
+            event.preventDefault();
+            closeChatControls();
+          }}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) closeChatControls();
+          }}
+          className="fixed inset-x-2.5 top-[calc(env(safe-area-inset-top)+3.25rem)] bottom-auto m-0 max-h-[min(72dvh,calc(var(--kb-h,var(--app-h,100dvh))-env(safe-area-inset-top)-3.75rem))] w-[calc(100%-1.25rem)] max-w-none overflow-y-auto rounded-2xl border border-hub-border bg-hub-panel p-0 text-zinc-100 shadow-2xl backdrop:bg-black/55 sm:left-1/2 sm:right-auto sm:w-[min(640px,calc(100vw-2rem))] sm:-translate-x-1/2"
+        >
+          <div className="space-y-2.5 px-4 py-3">
+            {creatingProject && (
+              <form onSubmit={handleCreateProjectSubmit} className="space-y-2.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-emerald-300 flex items-center gap-1.5">
+                    <FolderPlus className="w-3.5 h-3.5" /> Tạo dự án / phiên mới
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCreatingProject(false)}
+                    className="min-h-11 rounded px-2 text-zinc-400 hover:text-zinc-200 text-[11px] focus-visible:outline-sky-400 md:min-h-8"
+                  >
+                    Đóng
+                  </button>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    aria-label="Tên dự án mới"
+                    value={newProjectName}
+                    onChange={(e) => setNewProjectName(e.target.value)}
+                    placeholder="Nhập tên dự án (tự tạo trong AgentHub/projects)..."
+                    className="flex-1 min-w-0 rounded-lg bg-hub-bg border border-emerald-500/50 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-emerald-400"
+                    autoFocus
+                    required
+                  />
+                  <button
+                    type="submit"
+                    disabled={submittingProject || !newProjectName.trim()}
+                    className="min-h-11 rounded-lg px-3.5 py-2 focus-visible:outline-sky-400 md:min-h-8 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-semibold shrink-0"
+                  >
+                    {submittingProject ? 'Đang tạo...' : 'Tạo'}
+                  </button>
+                </div>
+              </form>
             )}
-          </div>
 
-          {/* Right: Quota + Lead Context + Floating Config Toggle */}
-          <div className="ml-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1.5">
-            <span className="hidden xl:inline-flex items-center gap-1 text-[11px] text-zinc-400 mr-1">
-              <strong className="text-sky-300 font-medium">{settings.leadAgentId}</strong>
-              <span>·</span>
-              <strong className="text-emerald-300 font-medium">{settings.executorTarget}</strong>
-            </span>
-
-            <button
-              type="button"
-              title={quotaLabel}
-              aria-label={quotaLabel}
-              onClick={onOpenQuota}
-              className={`inline-flex min-w-11 items-center justify-center gap-1 rounded-md border border-hub-border bg-hub-bg/90 px-1.5 py-1 font-mono hover:bg-hub-card max-md:min-h-11 focus-visible:outline-sky-400 ${quotaTone}`}
-            >
-              <Zap aria-hidden="true" className="h-3 w-3" />
-              {quotaRemaining === null ? '—' : `${Math.floor(quotaRemaining)}%`}
-            </button>
-
-            {leadContextInfo && (
-              <div className="inline-flex items-center rounded-md bg-hub-bg/90 border border-hub-border overflow-hidden text-[10px]">
-                <span
-                  className={`inline-flex items-center gap-1 px-1.5 py-1 font-mono ${leadContextInfo.toneClass}`}
-                  title={`Ngữ cảnh Lead (${settings.leadAgentId}): ${leadContextInfo.full}`}
-                >
-                  <Brain className="w-3 h-3" />
-                  <span>{leadContextInfo.short}</span>
-                </span>
-                <button
-                  type="button"
-                  disabled={compacting || sending}
-                  onClick={() => void handleCompactContext()}
-                  className={`inline-flex items-center gap-0.5 px-1.5 py-1 border-l border-hub-border font-medium transition disabled:opacity-40 ${
-                    (leadContextInfo.pct ?? 0) >= 65
-                      ? 'bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
-                      : 'text-zinc-300 hover:text-sky-200 hover:bg-hub-card'
-                  }`}
-                  title="Nén ngữ cảnh (/compact): tóm tắt phiên hiện tại & mở phiên Lead sạch"
-                >
-                  <Minimize2 className="w-2.5 h-2.5" />
-                  <span>{compacting ? '...' : 'Nén'}</span>
-                </button>
+            {memoryOpen && settings.activeRepoId && (
+              <div className="space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-purple-200 font-semibold">
+                    <BookOpen className="w-3.5 h-3.5 text-purple-400" />
+                    <span>Ghi nhớ dài hạn của dự án</span>
+                    {memoryUpdatedAt && (
+                      <span className="text-[10px] font-normal text-zinc-400">
+                        • Cập nhật {new Date(memoryUpdatedAt).toLocaleString('vi-VN')}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setMemoryOpen(false)}
+                    className="min-h-11 rounded px-2 text-zinc-400 hover:text-zinc-200 text-[11px] focus-visible:outline-sky-400 md:min-h-8"
+                  >
+                    Đóng
+                  </button>
+                </div>
+                <textarea
+                  aria-label="Ghi nhớ dài hạn của dự án"
+                  value={memoryText}
+                  onChange={(e) => setMemoryText(e.target.value)}
+                  rows={5}
+                  disabled={memoryLoading}
+                  placeholder="Ghi quy ước kiến trúc, lệnh test, giới hạn môi trường, lưu ý quan trọng của dự án này... (Tự động nạp cho mọi Lead & Executor kể cả sau /clear hoặc đổi model)"
+                  className="w-full rounded-lg bg-hub-bg border border-hub-border px-2.5 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 font-mono"
+                />
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-emerald-300 truncate">{memoryFeedback || ''}</span>
+                  <button
+                    type="button"
+                    disabled={memorySaving || memoryLoading}
+                    onClick={() => void handleSaveMemory()}
+                    className="min-h-11 rounded-lg px-3 py-1.5 focus-visible:outline-sky-400 md:min-h-8 bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white text-xs font-semibold shrink-0"
+                  >
+                    {memorySaving ? 'Đang lưu...' : 'Lưu ghi nhớ'}
+                  </button>
+                </div>
               </div>
             )}
 
-            <button
-              type="button"
-              onClick={() => {
-                setControlsExpanded((v) => !v);
-                setCreatingProject(false);
-                setMemoryOpen(false);
-              }}
-              className={`px-2 py-1 rounded-md border font-medium flex items-center gap-1 shrink-0 transition ${
-                controlsExpanded
-                  ? 'bg-sky-500/15 border-sky-500/50 text-sky-200'
-                  : 'bg-hub-card/90 hover:bg-hub-border/70 border-hub-border text-zinc-200'
-              }`}
-              title={`Cấu hình Agent, Model & Chế độ (Lead: ${settings.leadAgentId} · Exec: ${settings.executorTarget} · ${AUTONOMY_MODES.find((m) => m.id === settings.autonomyMode)?.label ?? settings.autonomyMode})`}
-            >
-              {settings.agentAdminMode && (
-                <span className="w-1.5 h-1.5 rounded-full bg-rose-500 shrink-0" title="Chế độ Admin đang BẬT" />
-              )}
-              <SlidersHorizontal className="w-3.5 h-3.5 text-sky-400" />
-              <span className="hidden sm:inline">Cấu hình</span>
-              {controlsExpanded ? (
-                <ChevronUp className="w-3 h-3 text-zinc-400" />
-              ) : (
-                <ChevronDown className="w-3 h-3 text-zinc-400" />
-              )}
-            </button>
-          </div>
-        </div>
+            {controlsExpanded && (
+              <div className="space-y-2.5 pt-1">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[10px] uppercase tracking-wider text-slate-400">
+                      Lead Agent (Tư vấn + Điều phối)
+                    </span>
+                    <select
+                      value={settings.leadAgentId}
+                      onChange={(e) =>
+                        void onUpdateSettings({ leadAgentId: e.target.value, leadModel: 'auto' })
+                      }
+                      className="min-w-0 min-h-11 focus-visible:outline-sky-400 md:min-h-0 rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100"
+                    >
+                      {profiles.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} ({p.id})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
 
-        {/* Ultra-slim 2px Context Progress Line */}
-        {leadContextInfo && leadContextInfo.pct !== null && (
-          <div className="h-[2px] w-full bg-hub-bg overflow-hidden">
-            <div
-              className={`h-full transition-all duration-300 ${leadContextInfo.barClass}`}
-              style={{ width: `${Math.max(2, leadContextInfo.pct)}%` }}
-            />
-          </div>
-        )}
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[10px] uppercase tracking-wider text-slate-400">
+                      Executor (Thực thi)
+                    </span>
+                    <select
+                      value={settings.executorTarget}
+                      onChange={(e) =>
+                        void onUpdateSettings({ executorTarget: e.target.value, executorModel: 'auto' })
+                      }
+                      className="min-w-0 min-h-11 focus-visible:outline-sky-400 md:min-h-0 rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100"
+                    >
+                      <option value="codex-pool">Codex Pool (Tự xoay 5 tài khoản)</option>
+                      {profiles.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} ({p.id})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
 
-        {skillsMsg && (
-          <div className="px-3 py-1 text-[11px] text-emerald-300 bg-emerald-500/10 border-t border-emerald-500/30">
-            {skillsMsg}
-          </div>
-        )}
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[10px] uppercase tracking-wider text-slate-400">
+                      Critic (Kiểm duyệt)
+                    </span>
+                    <select
+                      value={settings.criticAgentId}
+                      onChange={(e) => void onUpdateSettings({ criticAgentId: e.target.value })}
+                      className="min-w-0 min-h-11 focus-visible:outline-sky-400 md:min-h-0 rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100"
+                    >
+                      {profiles.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} ({p.id})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
 
-        {/* Top-Anchored Portal Sheet (always above MobileNav & iOS keyboard, never pushes chat scroll!) */}
-        {(creatingProject || (memoryOpen && settings.activeRepoId) || controlsExpanded) &&
-          typeof document !== 'undefined' &&
-          createPortal(
-            <>
-              <div
-                className="fixed inset-0 z-[70] bg-black/55 backdrop-blur-[2px]"
-                onClick={() => {
-                  setCreatingProject(false);
-                  setMemoryOpen(false);
-                  setControlsExpanded(false);
-                }}
-              />
-              <div role="dialog" aria-modal="true" aria-label="Điều khiển cuộc trò chuyện" className="fixed inset-x-2.5 top-[calc(env(safe-area-inset-top)+3.25rem)] z-[80] sm:left-1/2 sm:right-auto sm:-translate-x-1/2 sm:w-[min(640px,calc(100vw-2rem))] rounded-2xl border border-hub-border bg-hub-panel shadow-2xl shadow-black/80 px-4 py-3 max-h-[72dvh] overflow-y-auto space-y-2.5 text-zinc-100">
-                {creatingProject && (
-                  <form onSubmit={handleCreateProjectSubmit} className="space-y-2.5 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-emerald-300 flex items-center gap-1.5">
-                        <FolderPlus className="w-3.5 h-3.5" /> Tạo dự án / phiên mới
+                {/* Model & Reasoning Effort selectors for Lead and Executor */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                  <div className="rounded-xl bg-hub-bg/75 border border-hub-border p-2 space-y-1.5">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-blue-300">
+                      Lead: Model & Mức tư duy
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <select
+                        value={settings.leadModel ?? 'auto'}
+                        onChange={(e) => void onUpdateSettings({ leadModel: e.target.value })}
+                        className="min-w-0 min-h-11 focus-visible:outline-sky-400 md:min-h-0 rounded-lg bg-hub-card border border-hub-border px-2 py-1 text-[11px] text-slate-100"
+                        aria-label="Model cho Lead Agent"
+                        title="Model cho Lead Agent"
+                      >
+                        <option value="auto">Tự động ({leadPriority})</option>
+                        {leadModels.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={settings.leadReasoningEffort ?? 'auto'}
+                        onChange={(e) =>
+                          void onUpdateSettings({
+                            leadReasoningEffort: e.target.value as ReasoningEffort,
+                          })
+                        }
+                        className="min-w-0 min-h-11 focus-visible:outline-sky-400 md:min-h-0 rounded-lg bg-hub-card border border-hub-border px-2 py-1 text-[11px] text-slate-100"
+                        aria-label="Mức tư duy cho Lead Agent"
+                        title="Mức độ tư duy cho Lead Agent"
+                      >
+                        {REASONING_EFFORT_OPTIONS.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.id === 'auto' ? 'Tư duy: Tự động' : opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl bg-hub-bg/75 border border-hub-border p-2 space-y-1.5">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                      Executor: Model & Mức tư duy
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <select
+                        value={settings.executorModel ?? 'auto'}
+                        onChange={(e) => void onUpdateSettings({ executorModel: e.target.value })}
+                        className="min-w-0 min-h-11 focus-visible:outline-sky-400 md:min-h-0 rounded-lg bg-hub-card border border-hub-border px-2 py-1 text-[11px] text-slate-100"
+                        aria-label="Model cho Executor"
+                        title="Tự động = để Lead tự đề xuất model ưu tiên Sol 6.2 / Opus 5.5 / Neon"
+                      >
+                        <option value="auto">Lead đề xuất ({execPriority})</option>
+                        {execModels.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={settings.executorReasoningEffort ?? 'auto'}
+                        onChange={(e) =>
+                          void onUpdateSettings({
+                            executorReasoningEffort: e.target.value as ReasoningEffort,
+                          })
+                        }
+                        className="min-w-0 min-h-11 focus-visible:outline-sky-400 md:min-h-0 rounded-lg bg-hub-card border border-hub-border px-2 py-1 text-[11px] text-slate-100"
+                        aria-label="Mức tư duy cho Executor"
+                        title="Tự động = để Lead tự chọn mức tư duy theo độ khó từng task"
+                      >
+                        {REASONING_EFFORT_OPTIONS.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                {/* 3-Mode Autonomy Switch */}
+                <div className="grid grid-cols-3 gap-1.5 bg-hub-bg p-1 rounded-xl border border-hub-border">
+                  {AUTONOMY_MODES.map((m) => {
+                    const active = settings.autonomyMode === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => void onUpdateSettings({ autonomyMode: m.id })}
+                        className={`flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium transition max-md:min-h-11 focus-visible:outline-sky-400 ${
+                          active
+                            ? m.id === 'advisory'
+                              ? 'bg-slate-700 text-white'
+                              : m.id === 'supervised'
+                                ? 'bg-blue-600 text-white'
+                                : 'bg-emerald-600 text-white'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                        title={m.desc}
+                      >
+                        {m.icon}
+                        <span className="truncate">{m.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => updateFollowUpMode(followUpMode === 'steer' ? 'queue' : 'steer')}
+                    className="inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-hub-card px-2.5 text-slate-200 hover:bg-hub-border focus-visible:outline-sky-400 md:min-h-8"
+                  >
+                    {followUpMode === 'steer' ? <Zap aria-hidden="true" className="size-4 text-amber-300" /> : <ListEnd aria-hidden="true" className="size-4 text-indigo-300" />}
+                    Khi Lead bận: {followUpMode === 'steer' ? 'Chuyển hướng' : 'Hàng chờ'}
+                  </button>
+                  {leadContextInfo && (
+                    <div className="inline-flex items-center rounded-md bg-hub-bg/90 border border-hub-border text-[10px]">
+                      <span
+                        className={`inline-flex items-center gap-1 px-1.5 py-1 font-mono ${leadContextInfo.toneClass}`}
+                        title={`Ngữ cảnh Lead (${settings.leadAgentId}): ${leadContextInfo.full}`}
+                      >
+                        <Brain className="w-3 h-3" />
+                        <span>{leadContextInfo.short}</span>
                       </span>
                       <button
                         type="button"
-                        onClick={() => setCreatingProject(false)}
-                        className="text-zinc-400 hover:text-zinc-200 text-[11px]"
+                        disabled={compacting || sending}
+                        onClick={() => void handleCompactContext()}
+                        className={`inline-flex min-h-11 min-w-11 items-center justify-center gap-0.5 px-1.5 py-1 border-l focus-visible:outline-sky-400 md:min-h-8 border-hub-border font-medium transition disabled:opacity-40 ${
+                          (leadContextInfo.pct ?? 0) >= 65
+                            ? 'bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
+                            : 'text-zinc-300 hover:text-sky-200 hover:bg-hub-card'
+                        }`}
+                        aria-label="Nén ngữ cảnh Lead"
+                        title="Nén ngữ cảnh (/compact): tóm tắt phiên hiện tại & mở phiên Lead sạch"
                       >
-                        Đóng
+                        <Minimize2 className="w-2.5 h-2.5" />
+                        <span>{compacting ? '...' : 'Nén'}</span>
                       </button>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        value={newProjectName}
-                        onChange={(e) => setNewProjectName(e.target.value)}
-                        placeholder="Nhập tên dự án (tự tạo trong AgentHub/projects)..."
-                        className="flex-1 min-w-0 rounded-lg bg-hub-bg border border-emerald-500/50 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-emerald-400"
-                        autoFocus
-                        required
-                      />
-                      <button
-                        type="submit"
-                        disabled={submittingProject || !newProjectName.trim()}
-                        className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-semibold shrink-0"
-                      >
-                        {submittingProject ? 'Đang tạo...' : 'Tạo'}
-                      </button>
-                    </div>
-                  </form>
-                )}
-
-              {memoryOpen && settings.activeRepoId && (
-                <div className="space-y-2 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 text-purple-200 font-semibold">
-                      <BookOpen className="w-3.5 h-3.5 text-purple-400" />
-                      <span>Ghi nhớ dài hạn của dự án</span>
-                      {memoryUpdatedAt && (
-                        <span className="text-[10px] font-normal text-zinc-400">
-                          • Cập nhật {new Date(memoryUpdatedAt).toLocaleString('vi-VN')}
-                        </span>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setMemoryOpen(false)}
-                      className="text-zinc-400 hover:text-zinc-200 text-[11px]"
-                    >
-                      Đóng
-                    </button>
-                  </div>
-                  <textarea
-                    value={memoryText}
-                    onChange={(e) => setMemoryText(e.target.value)}
-                    rows={5}
-                    disabled={memoryLoading}
-                    placeholder="Ghi quy ước kiến trúc, lệnh test, giới hạn môi trường, lưu ý quan trọng của dự án này... (Tự động nạp cho mọi Lead & Executor kể cả sau /clear hoặc đổi model)"
-                    className="w-full rounded-lg bg-hub-bg border border-hub-border px-2.5 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 font-mono"
-                  />
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] text-emerald-300 truncate">{memoryFeedback || ''}</span>
-                    <button
-                      type="button"
-                      disabled={memorySaving || memoryLoading}
-                      onClick={() => void handleSaveMemory()}
-                      className="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white text-xs font-semibold shrink-0"
-                    >
-                      {memorySaving ? 'Đang lưu...' : 'Lưu ghi nhớ'}
-                    </button>
-                  </div>
+                  )}
                 </div>
-              )}
 
-              {controlsExpanded && (() => {
-          const leadProf = profiles.find((p) => p.id === settings.leadAgentId);
-          const leadProvider: AgentProvider = leadProf?.provider ?? 'codex';
-          const execProf =
-            settings.executorTarget === 'codex-pool'
-              ? null
-              : profiles.find((p) => p.id === settings.executorTarget);
-          const execProvider: AgentProvider =
-            settings.executorTarget === 'codex-pool' ? 'codex' : execProf?.provider ?? 'codex';
-          const leadModels = PROVIDER_MODEL_CATALOG[leadProvider] ?? [];
-          const execModels = PROVIDER_MODEL_CATALOG[execProvider] ?? [];
-          const leadPriority = PROVIDER_PRIORITY_MODEL[leadProvider] || 'mặc định';
-          const execPriority = PROVIDER_PRIORITY_MODEL[execProvider] || 'mặc định';
-
-          return (
-          <div className="space-y-2.5 pt-1">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
-              <label className="flex flex-col gap-1">
-                <span className="text-[10px] uppercase tracking-wider text-slate-400">
-                  Lead Agent (Tư vấn + Điều phối)
-                </span>
-                <select
-                  value={settings.leadAgentId}
-                  onChange={(e) =>
-                    void onUpdateSettings({ leadAgentId: e.target.value, leadModel: 'auto' })
-                  }
-                  className="rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100"
-                >
-                  {profiles.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({p.id})
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="flex flex-col gap-1">
-                <span className="text-[10px] uppercase tracking-wider text-slate-400">
-                  Executor (Thực thi)
-                </span>
-                <select
-                  value={settings.executorTarget}
-                  onChange={(e) =>
-                    void onUpdateSettings({ executorTarget: e.target.value, executorModel: 'auto' })
-                  }
-                  className="rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100"
-                >
-                  <option value="codex-pool">Codex Pool (Tự xoay 5 tài khoản)</option>
-                  {profiles.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({p.id})
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="flex flex-col gap-1">
-                <span className="text-[10px] uppercase tracking-wider text-slate-400">
-                  Critic (Kiểm duyệt)
-                </span>
-                <select
-                  value={settings.criticAgentId}
-                  onChange={(e) => void onUpdateSettings({ criticAgentId: e.target.value })}
-                  className="rounded-lg bg-hub-card border border-hub-border px-2 py-1.5 text-slate-100"
-                >
-                  {profiles.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({p.id})
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-
-            {/* Model & Reasoning Effort selectors for Lead and Executor */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-              <div className="rounded-xl bg-hub-bg/75 border border-hub-border p-2 space-y-1.5">
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-blue-300">
-                  Lead: Model & Mức tư duy
-                </div>
-                <div className="grid grid-cols-2 gap-1.5">
-                  <select
-                    value={settings.leadModel ?? 'auto'}
-                    onChange={(e) => void onUpdateSettings({ leadModel: e.target.value })}
-                    className="rounded-lg bg-hub-card border border-hub-border px-2 py-1 text-[11px] text-slate-100"
-                    title="Model cho Lead Agent"
-                  >
-                    <option value="auto">Tự động ({leadPriority})</option>
-                    {leadModels.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.label}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    value={settings.leadReasoningEffort ?? 'auto'}
-                    onChange={(e) =>
-                      void onUpdateSettings({
-                        leadReasoningEffort: e.target.value as ReasoningEffort,
-                      })
-                    }
-                    className="rounded-lg bg-hub-card border border-hub-border px-2 py-1 text-[11px] text-slate-100"
-                    title="Mức độ tư duy cho Lead Agent"
-                  >
-                    {REASONING_EFFORT_OPTIONS.map((opt) => (
-                      <option key={opt.id} value={opt.id}>
-                        {opt.id === 'auto' ? 'Tư duy: Tự động' : opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="rounded-xl bg-hub-bg/75 border border-hub-border p-2 space-y-1.5">
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
-                  Executor: Model & Mức tư duy
-                </div>
-                <div className="grid grid-cols-2 gap-1.5">
-                  <select
-                    value={settings.executorModel ?? 'auto'}
-                    onChange={(e) => void onUpdateSettings({ executorModel: e.target.value })}
-                    className="rounded-lg bg-hub-card border border-hub-border px-2 py-1 text-[11px] text-slate-100"
-                    title="Tự động = để Lead tự đề xuất model ưu tiên Sol 6.2 / Opus 5.5 / Neon"
-                  >
-                    <option value="auto">Lead đề xuất ({execPriority})</option>
-                    {execModels.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.label}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    value={settings.executorReasoningEffort ?? 'auto'}
-                    onChange={(e) =>
-                      void onUpdateSettings({
-                        executorReasoningEffort: e.target.value as ReasoningEffort,
-                      })
-                    }
-                    className="rounded-lg bg-hub-card border border-hub-border px-2 py-1 text-[11px] text-slate-100"
-                    title="Tự động = để Lead tự chọn mức tư duy theo độ khó từng task"
-                  >
-                    {REASONING_EFFORT_OPTIONS.map((opt) => (
-                      <option key={opt.id} value={opt.id}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-            </div>
-
-            {/* 3-Mode Autonomy Switch */}
-            <div className="grid grid-cols-3 gap-1.5 bg-hub-bg p-1 rounded-xl border border-hub-border">
-              {AUTONOMY_MODES.map((m) => {
-                const active = settings.autonomyMode === m.id;
-                return (
+                <div className="flex items-center justify-between gap-2 text-xs">
                   <button
-                    key={m.id}
                     type="button"
-                    onClick={() => void onUpdateSettings({ autonomyMode: m.id })}
-                    className={`flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium transition ${
-                      active
-                        ? m.id === 'advisory'
-                          ? 'bg-slate-700 text-white'
-                          : m.id === 'supervised'
-                            ? 'bg-blue-600 text-white'
-                            : 'bg-emerald-600 text-white'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                    title={m.desc}
+                    disabled={reloadingSkills}
+                    onClick={() => void handleReloadSkills()}
+                    className="min-h-11 focus-visible:outline-sky-400 md:min-h-8 px-2.5 py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 text-blue-300 font-medium flex items-center gap-1 disabled:opacity-50"
+                    title="Đồng bộ lại toàn bộ skills từ ~/.agents/skills cho tất cả agent"
                   >
-                    {m.icon}
-                    <span className="truncate">{m.label}</span>
+                    <Sparkles className="w-3.5 h-3.5" /> {reloadingSkills ? 'Đang tải...' : 'Reload Skills'}
                   </button>
-                );
-              })}
-            </div>
-
-            {/* Full-Computer Agent Admin Mode toggle */}
-            <div
-              className={`rounded-xl border px-3 py-2 flex items-center justify-between gap-2 text-xs ${
-                settings.agentAdminMode
-                  ? 'bg-rose-600/15 border-rose-500/60 text-rose-100'
-                  : 'bg-hub-bg border-hub-border text-slate-300'
-              }`}
-            >
-              <div className="min-w-0">
-                <div className="font-semibold flex items-center gap-1.5">
-                  <ShieldAlert className={`w-3.5 h-3.5 ${settings.agentAdminMode ? 'text-rose-400' : 'text-slate-400'}`} />
-                  Chế độ Admin (Toàn quyền máy tính)
-                </div>
-                <div className="text-[10px] opacity-80">
-                  {settings.agentAdminMode
-                    ? 'Đang BẬT: Agent toàn quyền đọc/ghi/xóa/PowerShell/desktop trên toàn máy.'
-                    : 'Đang TẮT: Agent chỉ thao tác trong thư mục dự án.'}
+                  <button
+                    type="button"
+                    onClick={() => setControlsExpanded(false)}
+                    className="min-h-11 focus-visible:outline-sky-400 md:min-h-8 px-2.5 py-1.5 rounded-lg text-zinc-400 hover:text-zinc-200 flex items-center gap-1"
+                  >
+                    <ChevronUp className="w-3.5 h-3.5" /> Đóng
+                  </button>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  const next = !settings.agentAdminMode;
-                  if (
-                    next &&
-                    !window.confirm(
-                      'Bật Chế độ Admin toàn quyền máy tính? Agent sẽ được phép chạy PowerShell, sửa/xóa tệp và điều khiển toàn bộ máy tính ngoài thư mục dự án.',
-                    )
-                  ) {
-                    return;
-                  }
-                  void onUpdateSettings({ agentAdminMode: next });
-                }}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold shrink-0 transition ${
-                  settings.agentAdminMode
-                    ? 'bg-rose-600 hover:bg-rose-500 text-white'
-                    : 'bg-hub-card hover:bg-hub-border border border-hub-border text-slate-200'
-                }`}
-              >
-                {settings.agentAdminMode ? 'Đang BẬT (Tắt)' : 'Bật Admin'}
-              </button>
-            </div>
-
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <button
-                type="button"
-                disabled={reloadingSkills}
-                onClick={() => void handleReloadSkills()}
-                className="px-2.5 py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 text-blue-300 font-medium flex items-center gap-1 disabled:opacity-50"
-                title="Đồng bộ lại toàn bộ skills từ ~/.agents/skills cho tất cả agent"
-              >
-                <Sparkles className="w-3.5 h-3.5" /> {reloadingSkills ? 'Đang tải...' : 'Reload Skills'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setControlsExpanded(false)}
-                className="px-2.5 py-1.5 rounded-lg text-zinc-400 hover:text-zinc-200 flex items-center gap-1"
-              >
-                <ChevronUp className="w-3.5 h-3.5" /> Đóng
-              </button>
-            </div>
+            )}
           </div>
-          );
-        })()}
-              </div>
-            </>,
-            document.body,
-          )}
-      </div>
+        </dialog>,
+        document.body,
+      )}
 
       {/* Pending Approval Banner / Cards */}
       {pendingApprovals.length > 0 && (
@@ -2116,7 +1977,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                   setSlashPaletteOpen(false);
                   if (input === '/') setInput('');
                 }}
-                className="text-slate-400 hover:text-slate-200"
+                className="min-h-11 rounded px-2 text-slate-400 hover:text-slate-200 focus-visible:outline-sky-400 md:min-h-8"
               >
                 Đóng
               </button>
@@ -2134,7 +1995,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                     inputRef.current?.focus();
                   }
                 }}
-                className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-blue-600/20 border border-transparent hover:border-blue-500/30 flex items-center justify-between gap-2 text-xs transition"
+                className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-blue-600/20 max-md:min-h-11 focus-visible:outline-sky-400 border border-transparent hover:border-blue-500/30 flex items-center justify-between gap-2 text-xs transition"
               >
                 <span className="font-mono font-semibold text-blue-300 shrink-0 flex items-center gap-1.5">
                   {item.cmd}
@@ -2300,27 +2161,66 @@ export const CenterChat: React.FC<CenterChatProps> = ({
             }}
           />
           <div className="rounded-2xl bg-hub-card border border-hub-border focus-within:border-sky-500/60 px-2 py-1.5 flex items-center gap-1.5 transition">
-            <button
-              type="button"
-              onClick={() => setSlashPaletteOpen((v) => !v)}
-              className={`w-8 h-8 rounded-xl font-mono text-sm font-bold shrink-0 flex items-center justify-center transition ${
-                slashPaletteOpen
-                  ? 'bg-sky-600 text-white'
-                  : 'bg-hub-bg text-sky-300 hover:bg-hub-border/70'
-              }`}
-              title="Mở danh sách lệnh nhanh /"
+            <div
+              className="relative shrink-0"
+              onBlur={(event) => {
+                if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setComposerMenuOpen(false);
+              }}
+              onKeyDown={(event) => {
+                if (event.key !== 'Escape' || !composerMenuOpen) return;
+                event.preventDefault();
+                setComposerMenuOpen(false);
+                composerMenuButtonRef.current?.focus();
+              }}
             >
-              /
-            </button>
-            <button
-              type="button"
-              disabled={uploadingFiles}
-              onClick={() => fileInputRef.current?.click()}
-              className="w-8 h-8 rounded-xl text-zinc-400 hover:text-sky-300 hover:bg-hub-bg disabled:opacity-40 shrink-0 flex items-center justify-center transition"
-              title="Đính kèm ảnh, video, âm thanh hoặc tệp (tối đa 50 MB)"
-            >
-              <Paperclip className="w-4 h-4" />
-            </button>
+              <button
+                ref={composerMenuButtonRef}
+                type="button"
+                aria-label="Mở tùy chọn soạn tin"
+                aria-expanded={composerMenuOpen}
+                aria-controls={composerMenuOpen ? composerMenuId : undefined}
+                onClick={() => setComposerMenuOpen((open) => !open)}
+                className="grid size-11 place-items-center rounded-xl bg-hub-bg text-sky-300 hover:bg-hub-border focus-visible:outline-sky-400 md:size-8"
+              >
+                <Plus aria-hidden="true" className="size-5" />
+              </button>
+              {composerMenuOpen && (
+                <>
+                  <div className="fixed inset-0 z-30" aria-hidden="true" onClick={() => {
+                    setComposerMenuOpen(false);
+                    composerMenuButtonRef.current?.focus();
+                  }} />
+                  <div
+                    id={composerMenuId}
+                    ref={composerMenuRef}
+                    role="group"
+                    aria-label="Tùy chọn soạn tin"
+                    className="absolute bottom-full left-0 z-40 mb-2 w-48 rounded-xl border border-hub-border bg-hub-panel p-1.5 text-xs text-slate-200 shadow-xl"
+                  >
+                    {[
+                      { label: 'Đính kèm tệp', Icon: Paperclip, disabled: uploadingFiles, select: () => fileInputRef.current?.click() },
+                      { label: 'Lệnh nhanh /', Icon: Terminal, select: () => setSlashPaletteOpen(true) },
+                      { label: 'Ghi nhớ dự án', Icon: BookOpen, disabled: !settings.activeRepoId, select: () => setMemoryOpen(true) },
+                      { label: 'Tạo dự án mới', Icon: FolderPlus, select: () => setCreatingProject(true) },
+                    ].map(({ label, Icon, disabled, select }) => (
+                      <button
+                        key={label}
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => {
+                          setComposerMenuOpen(false);
+                          composerMenuButtonRef.current?.focus();
+                          select();
+                        }}
+                        className="flex min-h-11 w-full items-center gap-2 rounded-lg px-2 text-left hover:bg-hub-card focus-visible:outline-sky-400 disabled:opacity-40 md:min-h-8"
+                      >
+                        <Icon aria-hidden="true" className="size-4" /> {label}
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
             <textarea
               ref={inputRef}
               data-chat-composer
@@ -2363,42 +2263,32 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                 aria-pressed={listening}
                 aria-label={listening ? 'Dừng nhập bằng giọng nói' : 'Nhập bằng giọng nói'}
                 title={listening ? 'Dừng nhập bằng giọng nói' : 'Nhập bằng giọng nói'}
-                className={`w-8 h-8 rounded-xl shrink-0 flex items-center justify-center transition ${
+                className={`size-11 rounded-xl shrink-0 flex items-center justify-center transition focus-visible:outline-sky-400 md:size-8 ${
                   listening ? 'bg-rose-500/20 text-rose-300' : 'text-zinc-400 hover:text-sky-300 hover:bg-hub-bg'
                 }`}
               >
                 {listening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
               </button>
             )}
-            {!isLeadBusy && (
-              <button
-                type="button"
-                onClick={() => updateFollowUpMode(followUpMode === 'steer' ? 'queue' : 'steer')}
-                className={`h-8 px-2 rounded-xl border text-[11px] font-medium shrink-0 flex items-center gap-1 transition ${
-                  followUpMode === 'steer'
-                    ? 'bg-amber-500/10 border-amber-500/30 text-amber-300 hover:bg-amber-500/20'
-                    : 'bg-indigo-500/10 border-indigo-500/30 text-indigo-300 hover:bg-indigo-500/20'
-                }`}
-                title={
-                  followUpMode === 'steer'
-                    ? 'Chế độ khi Lead bận: Chuyển hướng ngay (bấm để đổi sang Hàng chờ)'
-                    : 'Chế độ khi Lead bận: Hàng chờ (bấm để đổi sang Chuyển hướng ngay)'
-                }
-              >
-                {followUpMode === 'steer' ? (
-                  <Zap className="w-3.5 h-3.5" />
-                ) : (
-                  <ListEnd className="w-3.5 h-3.5" />
-                )}
-                <span className="hidden md:inline">
-                  {followUpMode === 'steer' ? 'Chuyển hướng' : 'Hàng chờ'}
-                </span>
-              </button>
-            )}
+            <button
+              type="button"
+              aria-label={leadConfigLabel}
+              title={leadConfigLabel}
+              aria-haspopup="dialog"
+              onClick={() => setControlsExpanded(true)}
+              className="inline-flex min-h-11 min-w-11 max-w-24 shrink-0 items-center gap-1 rounded-lg border border-hub-border bg-hub-bg px-1.5 text-left text-[10px] text-slate-200 hover:bg-hub-border focus-visible:outline-sky-400 md:min-h-8 md:max-w-32"
+            >
+              <Brain aria-hidden="true" className="size-3.5 shrink-0 text-sky-400" />
+              <span className="min-w-0">
+                <span className="block truncate">{leadModelLabel}</span>
+                <span className="block truncate text-slate-400">{leadEffortLabel}</span>
+              </span>
+            </button>
             <button
               type="submit"
               disabled={uploadingFiles || (!input.trim() && pendingAttachments.length === 0)}
-              className={`px-3.5 py-1.5 rounded-xl disabled:opacity-40 text-white text-xs sm:text-sm font-medium flex items-center gap-1.5 shrink-0 transition ${
+              aria-label={isLeadBusy ? (followUpMode === 'steer' ? 'Chuyển hướng' : 'Xếp hàng') : 'Gửi tin nhắn'}
+              className={`min-h-11 min-w-11 justify-center px-2 py-1.5 rounded-xl disabled:opacity-40 text-white focus-visible:outline-sky-400 md:min-h-8 md:min-w-0 md:px-3.5 text-xs sm:text-sm font-medium flex items-center gap-1.5 shrink-0 transition ${
                 isLeadBusy
                   ? followUpMode === 'steer'
                     ? 'bg-amber-600 hover:bg-amber-500'
@@ -2418,7 +2308,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
               ) : (
                 <Send className="w-3.5 h-3.5" />
               )}
-              <span className="hidden sm:inline">
+              <span className="hidden lg:inline">
                 {isLeadBusy ? (followUpMode === 'steer' ? 'Chuyển hướng' : 'Xếp hàng') : 'Gửi'}
               </span>
             </button>

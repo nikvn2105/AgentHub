@@ -170,7 +170,8 @@ function detectLangLabel(filePath: string): string {
 
 interface RightInspectorProps {
   task: TaskRecord | null;
-  requestedDiff?: { taskId: string };
+  requestedTask?: { taskId: string; tab: 'stream' | 'diff' };
+  taskListRequest?: number;
   diffOnly?: boolean;
   tasks?: TaskRecord[];
   snapshots?: Record<string, QuotaSnapshot>;
@@ -205,7 +206,8 @@ type InspectorTab = 'stream' | 'diff' | 'quota' | 'critic';
 
 export const RightInspector: React.FC<RightInspectorProps> = ({
   task,
-  requestedDiff,
+  requestedTask,
+  taskListRequest = 0,
   diffOnly = false,
   tasks = [],
   snapshots,
@@ -215,9 +217,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onAskCritic,
   onCollapse,
 }) => {
-  const [selectedTab, setTab] = useState<InspectorTab>(() => requestedDiff && requestedDiff.taskId === task?.id ? 'diff' : 'stream');
+  const [selectedTab, setTab] = useState<InspectorTab>(() => requestedTask && requestedTask.taskId === task?.id ? requestedTask.tab : 'stream');
   const tab = diffOnly ? 'diff' : selectedTab;
-  const [tasksExpanded, setTasksExpanded] = useState(false);
+  const [tasksExpanded, setTasksExpanded] = useState(taskListRequest > 0);
   const [taskSearch, setTaskSearch] = useState('');
   const [streamMode, setStreamMode] = useState<'cards' | 'raw'>('cards');
   const [confirmKill, setConfirmKill] = useState(false);
@@ -358,8 +360,18 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   };
 
   useEffect(() => {
-    if (taskId && requestedDiff?.taskId === taskId) setTab('diff');
-  }, [requestedDiff, taskId]);
+    if (taskId && requestedTask?.taskId === taskId) {
+      setTab(requestedTask.tab);
+      setTasksExpanded(false);
+    }
+  }, [requestedTask, taskId]);
+
+  useEffect(() => {
+    if (!taskListRequest) return;
+    setTab('stream');
+    setTaskSearch('');
+    setTasksExpanded(true);
+  }, [taskListRequest]);
 
   useEffect(() => {
     setConfirmKill(false);
@@ -510,8 +522,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             <button
               type="button"
               onClick={onCollapse}
-              className="hidden md:inline-flex p-1 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-hub-card transition"
-              title="Thu gọn thanh bên phải"
+              className="hidden md:inline-flex p-1 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-hub-card transition focus-visible:outline-sky-400"
+              aria-label="Đóng bảng Terminal / Git Diff"
+              title="Đóng bảng Terminal / Git Diff"
             >
               <PanelRightClose className="w-3.5 h-3.5" />
             </button>
@@ -584,7 +597,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     setTasksExpanded((v) => !v);
                     if (tasksExpanded) setTaskSearch('');
                   }}
-                  className="flex items-center gap-2 min-w-0 flex-1 text-left rounded-lg hover:bg-hub-card/70 px-1 py-0.5 -mx-1 transition"
+                  className="flex items-center gap-2 min-w-0 flex-1 text-left rounded-lg max-md:min-h-11 focus-visible:outline-sky-400 hover:bg-hub-card/70 px-1 py-0.5 -mx-1 transition"
+                  aria-expanded={onSelectTask ? tasksExpanded : undefined}
                   title="Bấm để chuyển đổi hoặc tìm tác vụ khác"
                 >
                   <AgentAvatar
@@ -659,8 +673,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     <button
                       type="button"
                       onClick={onCollapse}
-                      className="hidden md:inline-flex p-1 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-hub-card transition"
-                      title="Thu gọn thanh bên phải"
+                      className="hidden md:inline-flex p-1 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-hub-card transition focus-visible:outline-sky-400"
+                      aria-label="Đóng bảng Terminal / Git Diff"
+                      title="Đóng bảng Terminal / Git Diff"
                     >
                       <PanelRightClose className="w-3.5 h-3.5" />
                     </button>
@@ -738,7 +753,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     onChange={(e) => setTaskSearch(e.target.value)}
                     placeholder={`Tìm trong ${sortedTasks.length} tác vụ theo tên, ID, agent...`}
                     className="w-full rounded-lg bg-hub-panel border border-hub-border pl-7 pr-2.5 py-1 text-[11px] text-zinc-100 placeholder:text-zinc-500"
-                    autoFocus
+                    aria-label="Tìm tác vụ"
+                    autoFocus={!taskListRequest || window.matchMedia('(min-width: 768px)').matches}
                   />
                 </div>
                 <div className="max-h-52 overflow-y-auto space-y-1 pr-0.5">
@@ -751,12 +767,13 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       <button
                         key={t.id}
                         type="button"
+                        aria-current={selected ? 'true' : undefined}
                         onClick={() => {
                           onSelectTask(t.id);
                           setTasksExpanded(false);
                           setTaskSearch('');
                         }}
-                        className={`w-full text-left px-2 py-1.5 rounded-lg border transition flex items-center justify-between gap-2 ${
+                        className={`w-full text-left px-2 py-1.5 rounded-lg border transition flex items-center justify-between gap-2 max-md:min-h-11 focus-visible:outline-sky-400 ${
                           selected
                             ? 'bg-hub-card border-sky-500/50'
                             : 'bg-hub-card/40 border-hub-border/60 hover:bg-hub-card'
@@ -807,7 +824,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             key={item.id}
             type="button"
             onClick={() => setTab(item.id as InspectorTab)}
-            className={`py-2 flex items-center justify-center gap-1 border-b-2 transition ${
+            className={`py-2 flex items-center justify-center gap-1 border-b-2 transition max-md:min-h-11 focus-visible:outline-sky-400 ${
               tab === item.id
                 ? 'border-blue-500 text-blue-300 bg-hub-card/40'
                 : 'border-transparent text-slate-400 hover:text-slate-200'

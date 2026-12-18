@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Activity, FlaskConical, Plus, RotateCcw, Save, ShieldCheck } from 'lucide-react';
+import { Activity, FlaskConical, Plus, RotateCcw, Save, ShieldAlert, ShieldCheck } from 'lucide-react';
 import {
   AgentProfile,
   AgentProvider,
@@ -126,6 +126,48 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <p className="text-xs text-slate-400">
           Quản lý 5 tài khoản Codex cô lập CODEX_HOME, AGY, Claude và thử nghiệm trực tiếp lệnh probe quota.
         </p>
+      </div>
+
+      <div
+        className={`rounded-xl border px-3 py-2 flex items-center justify-between gap-2 text-xs ${
+          settings.agentAdminMode
+            ? 'bg-rose-600/15 border-rose-500/60 text-rose-100'
+            : 'bg-hub-bg border-hub-border text-slate-300'
+        }`}
+      >
+        <div className="min-w-0">
+          <div className="font-semibold flex items-center gap-1.5">
+            <ShieldAlert className={`w-3.5 h-3.5 ${settings.agentAdminMode ? 'text-rose-400' : 'text-slate-400'}`} />
+            Chế độ Admin (Toàn quyền máy tính)
+          </div>
+          <div className="text-[10px] opacity-80">
+            {settings.agentAdminMode
+              ? 'Đang BẬT: Agent toàn quyền đọc/ghi/xóa/PowerShell/desktop trên toàn máy.'
+              : 'Đang TẮT: Agent chỉ thao tác trong thư mục dự án.'}
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            const next = !settings.agentAdminMode;
+            if (
+              next &&
+              !window.confirm(
+                'Bật Chế độ Admin toàn quyền máy tính? Agent sẽ được phép chạy PowerShell, sửa/xóa tệp và điều khiển toàn bộ máy tính ngoài thư mục dự án.',
+              )
+            ) {
+              return;
+            }
+            void onUpdateSettings({ agentAdminMode: next });
+          }}
+          className={`min-h-11 px-3 py-1.5 rounded-lg text-xs font-semibold shrink-0 transition focus-visible:outline-sky-400 ${
+            settings.agentAdminMode
+              ? 'bg-rose-600 hover:bg-rose-500 text-white'
+              : 'bg-hub-card hover:bg-hub-border border border-hub-border text-slate-200'
+          }`}
+        >
+          {settings.agentAdminMode ? 'Đang BẬT (Tắt)' : 'Bật Admin'}
+        </button>
       </div>
 
       {/* Guardrails & Quota Engine Settings */}

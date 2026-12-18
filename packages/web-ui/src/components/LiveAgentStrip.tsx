@@ -1,5 +1,5 @@
-import React from 'react';
-import { Brain, Clock, FilePenLine, Terminal } from 'lucide-react';
+import React, { useId, useState } from 'react';
+import { Brain, ChevronDown, Clock, FilePenLine, Terminal } from 'lucide-react';
 import { QuotaSnapshot, TaskRecord } from '@agenthub/shared';
 import {
   deriveTaskTelemetry,
@@ -34,88 +34,102 @@ export const LiveAgentStrip: React.FC<LiveAgentStripProps> = ({
   selectedTaskId,
   onSelectTask,
 }) => {
-  const activeTasks = tasks.filter((t) => isTaskActiveStatus(t.status));
-  const nowMs = useLiveClock(activeTasks.length > 0);
+  const [expanded, setExpanded] = useState(false);
+  const stripId = useId();
+  const activeTasks = tasks.filter((task) => isTaskActiveStatus(task.status));
+  const runningCount = activeTasks.filter((task) => task.status !== 'queued' && task.status !== 'pending_approval').length;
+  const nowMs = useLiveClock(expanded && runningCount > 0);
 
-  // Keep header uncluttered: only display the Live Agent Strip when agents are actively running
-  if (activeTasks.length === 0) return null;
+  if (runningCount === 0) return null;
   const visibleTasks = activeTasks.slice(0, 6);
 
   return (
-    <div className="hidden md:flex px-3 py-1 border-b border-hub-border bg-hub-panel/95 items-center gap-2 overflow-x-auto shrink-0">
-      <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 shrink-0 hidden sm:inline">
-        Đang chạy ({activeTasks.length})
-      </span>
-      <div className="flex items-center gap-2 min-w-0">
-        {visibleTasks.map((task) => {
-          const tel = deriveTaskTelemetry(task, nowMs, snapshots);
-          const ctxInfo = formatContextDisplay(tel.contextUsage);
-          const isLead = task.id.startsWith('lead_chat_');
-          const selected = task.id === selectedTaskId;
-          const moodCls = MOOD_PILL_STYLE[tel.mood] ?? MOOD_PILL_STYLE.idle;
+    <div className="flex min-w-0 shrink-0 flex-wrap items-center gap-x-2 border-b border-hub-border bg-hub-panel px-3">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        aria-controls={expanded ? stripId : undefined}
+        onClick={() => setExpanded((open) => !open)}
+        className="inline-flex min-h-11 shrink-0 items-center rounded-full focus-visible:outline-sky-400 md:min-h-8"
+      >
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-xs font-medium text-sky-200">
+          <span aria-hidden="true" className="size-1.5 rounded-full bg-sky-400" />
+          {runningCount} agent đang chạy
+          <ChevronDown aria-hidden="true" className={expanded ? 'size-3 rotate-180' : 'size-3'} />
+        </span>
+      </button>
+      {expanded && (
+        <div id={stripId} className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto py-1 max-md:basis-full">
+          {visibleTasks.map((task) => {
+            const tel = deriveTaskTelemetry(task, nowMs, snapshots);
+            const ctxInfo = formatContextDisplay(tel.contextUsage);
+            const isLead = task.id.startsWith('lead_chat_');
+            const selected = task.id === selectedTaskId;
+            const moodCls = MOOD_PILL_STYLE[tel.mood] ?? MOOD_PILL_STYLE.idle;
 
-          return (
-            <button
-              key={task.id}
-              type="button"
-              onClick={() => onSelectTask(task.id)}
-              className={`group flex items-center gap-2 px-2.5 py-1 rounded-xl border transition shrink-0 max-w-[260px] ${
-                selected
-                  ? 'bg-hub-card border-blue-500/60 shadow-sm shadow-blue-500/10'
-                  : 'bg-hub-bg/75 border-hub-border hover:border-blue-500/40 hover:bg-hub-card/70'
-              }`}
-              title={`${task.title} — ${tel.detail || tel.label}`}
-            >
-              <AgentAvatar
-                agentId={task.executorAgentId}
-                mood={tel.mood}
-                size="sm"
-                role={isLead ? 'lead' : 'exec'}
-              />
-              <div className="min-w-0 text-left">
-                <div className="flex items-center gap-1.5">
-                  <span className="text-[11px] font-semibold text-slate-100 truncate max-w-[92px]">
-                    {task.executorAgentId}
-                  </span>
-                  <span
-                    className={`px-1.5 py-0.2 rounded-full border text-[9px] font-semibold shrink-0 ${moodCls}`}
-                  >
-                    {tel.label}
-                  </span>
-                  <span className="inline-flex items-center gap-0.5 text-[10px] font-mono text-slate-400 shrink-0">
-                    <Clock className="w-2.5 h-2.5" />
-                    {formatDurationCompact(tel.elapsedMs, tel.isActive)}
-                  </span>
-                </div>
-                <div className="flex items-center gap-2 text-[10px] text-slate-400 truncate max-w-[190px]">
-                  <span className="truncate">{tel.detail || task.title}</span>
-                  {tel.commandCount > 0 && (
-                    <span className="inline-flex items-center gap-0.5 text-sky-300/90 shrink-0">
-                      <Terminal className="w-2.5 h-2.5" />
-                      {tel.commandCount}
+            return (
+              <button
+                key={task.id}
+                type="button"
+                onClick={() => onSelectTask(task.id)}
+                className={`group flex items-center gap-2 px-2.5 py-1 rounded-xl border transition shrink-0 max-w-[260px] max-md:min-h-11 focus-visible:outline-sky-400 ${
+                  selected
+                    ? 'bg-hub-card border-blue-500/60 shadow-sm shadow-blue-500/10'
+                    : 'bg-hub-bg/75 border-hub-border hover:border-blue-500/40 hover:bg-hub-card/70'
+                }`}
+                title={`${task.title} — ${tel.detail || tel.label}`}
+              >
+                <AgentAvatar
+                  agentId={task.executorAgentId}
+                  mood={tel.mood}
+                  size="sm"
+                  role={isLead ? 'lead' : 'exec'}
+                />
+                <div className="min-w-0 text-left">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] font-semibold text-slate-100 truncate max-w-[92px]">
+                      {task.executorAgentId}
                     </span>
-                  )}
-                  {tel.fileEditCount > 0 && (
-                    <span className="inline-flex items-center gap-0.5 text-emerald-300/90 shrink-0">
-                      <FilePenLine className="w-2.5 h-2.5" />
-                      {tel.fileEditCount}
-                    </span>
-                  )}
-                  {ctxInfo && (
                     <span
-                      className={`inline-flex items-center gap-0.5 font-mono shrink-0 ${ctxInfo.toneClass}`}
-                      title={`Ngữ cảnh: ${ctxInfo.full}`}
+                      className={`px-1.5 py-0.2 rounded-full border text-[9px] font-semibold shrink-0 ${moodCls}`}
                     >
-                      <Brain className="w-2.5 h-2.5" />
-                      {ctxInfo.short}
+                      {tel.label}
                     </span>
-                  )}
+                    <span className="inline-flex items-center gap-0.5 text-[10px] font-mono text-slate-400 shrink-0">
+                      <Clock className="w-2.5 h-2.5" />
+                      {formatDurationCompact(tel.elapsedMs, tel.isActive)}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 text-[10px] text-slate-400 truncate max-w-[190px]">
+                    <span className="truncate">{tel.detail || task.title}</span>
+                    {tel.commandCount > 0 && (
+                      <span className="inline-flex items-center gap-0.5 text-sky-300/90 shrink-0">
+                        <Terminal className="w-2.5 h-2.5" />
+                        {tel.commandCount}
+                      </span>
+                    )}
+                    {tel.fileEditCount > 0 && (
+                      <span className="inline-flex items-center gap-0.5 text-emerald-300/90 shrink-0">
+                        <FilePenLine className="w-2.5 h-2.5" />
+                        {tel.fileEditCount}
+                      </span>
+                    )}
+                    {ctxInfo && (
+                      <span
+                        className={`inline-flex items-center gap-0.5 font-mono shrink-0 ${ctxInfo.toneClass}`}
+                        title={`Ngữ cảnh: ${ctxInfo.full}`}
+                      >
+                        <Brain className="w-2.5 h-2.5" />
+                        {ctxInfo.short}
+                      </span>
+                    )}
+                  </div>
                 </div>
-              </div>
-            </button>
-          );
-        })}
-      </div>
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 };

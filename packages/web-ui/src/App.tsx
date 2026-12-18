@@ -1,18 +1,18 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { flushSync } from 'react-dom';
 import {
   ArrowLeft,
   ChevronRight,
+  ChevronDown,
   Cpu,
-  Menu,
+  Ellipsis,
+  FolderGit2,
+  ListTodo,
   Settings,
   Smartphone,
   OctagonAlert,
   BarChart3,
-  Bell,
   Keyboard,
-  PanelLeft,
-  PanelRight,
+  PanelLeftClose,
   PanelLeftOpen,
   PanelRightOpen,
   X,
@@ -27,10 +27,10 @@ import {
   setRefreshToken,
   setRemoteToken,
   setShellToken,
-  subscribeToWebPush,
   syncIosNativeAuth,
 } from './api/client';
-import { LeftSidebar } from './components/LeftSidebar';
+import { QuotaChip, QuotaPanel } from './components/QuotaPanel';
+import { ProjectSwitcher } from './components/ProjectSwitcher';
 import { ApprovalCard, CenterChat } from './components/CenterChat';
 import { ChatSearchDialog } from './components/ChatSearchDialog';
 import { ConversationList, formatRelativeTime } from './components/ConversationList';
@@ -45,6 +45,15 @@ import { deriveTaskTelemetry } from './utils/agent-activity';
 
 type TopView = 'command' | 'insights' | 'settings' | 'remote';
 type MobileView = MobileTab | 'task-diff' | 'all-tasks';
+type HeaderPanel = 'menu' | 'projects' | 'shortcuts';
+
+const desktopLayout = '(min-width: 768px)';
+const headerPanelTitles: Record<HeaderPanel, string> = {
+  menu: 'Tùy chọn',
+  projects: 'Repos / dự án',
+  shortcuts: 'Phím tắt',
+};
+const menuItemClass = 'flex min-h-11 w-full items-center gap-2 rounded-lg px-3 text-left text-sm text-slate-200 hover:bg-hub-card focus-visible:outline-sky-400 md:min-h-9';
 
 const CONVERSATION_STORAGE_KEY = 'agenthub:conversation-id';
 const CHAT_PAGE_SIZE = 100;
@@ -78,10 +87,13 @@ export const App: React.FC = () => {
   const chatRequest = useRef<{ id: string; controller: AbortController }>();
   const [chatReload, setChatReload] = useState(0);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [headerPanel, setHeaderPanel] = useState<HeaderPanel | null>(null);
+  const headerDialogRef = useRef<HTMLDialogElement>(null);
+  const headerDialogOpen = headerPanel !== null;
   const [searchTarget, setSearchTarget] = useState<ChatSearchMatch>();
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-  const [requestedDiff, setRequestedDiff] = useState<{ taskId: string }>();
+  const [requestedTask, setRequestedTask] = useState<{ taskId: string; tab: 'stream' | 'diff' }>();
+  const [taskListRequest, setTaskListRequest] = useState(0);
   const [view, setView] = useState<TopView>('command');
   const [mobileView, setMobileView] = useState<MobileView>('chat');
   const [conversationsOpen, setConversationsOpen] = useState(false);
@@ -90,10 +102,6 @@ export const App: React.FC = () => {
   const [wsConnected, setWsConnected] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [infoToast, setInfoToast] = useState<string | null>(null);
-  const [pushSubscribed, setPushSubscribed] = useState<boolean>(
-    () => typeof Notification !== 'undefined' && Notification.permission === 'granted',
-  );
   const [leftPanelOpen, setLeftPanelOpen] = useState<boolean>(() => {
     try {
       return localStorage.getItem('agenthub_left_open') !== '0';
@@ -103,13 +111,13 @@ export const App: React.FC = () => {
   });
   const [rightPanelOpen, setRightPanelOpen] = useState<boolean>(() => {
     try {
-      return localStorage.getItem('agenthub_right_open') !== '0';
+      return localStorage.getItem('agenthub_right_open') === '1';
     } catch {
-      return true;
+      return false;
     }
   });
 
-  const quotaHeadingRef = useRef<HTMLHeadingElement>(null);
+  const [quotaExpanded, setQuotaExpanded] = useState(false);
   const toggleLeftPanel = () => {
     setLeftPanelOpen((prev) => {
       const next = !prev;
@@ -122,23 +130,24 @@ export const App: React.FC = () => {
     });
   };
 
-  const openDesktopQuota = () => {
-    if (!leftPanelOpen) flushSync(toggleLeftPanel);
-    quotaHeadingRef.current?.scrollIntoView({ block: 'start', inline: 'nearest' });
-    quotaHeadingRef.current?.focus({ preventScroll: true });
+  useEffect(() => {
+    try {
+      localStorage.setItem('agenthub_right_open', rightPanelOpen ? '1' : '0');
+    } catch {
+      // ignore storage error
+    }
+  }, [rightPanelOpen]);
+
+  const openQuota = () => {
+    setView('command');
+    if (window.matchMedia(desktopLayout).matches) {
+      if (!leftPanelOpen) toggleLeftPanel();
+      setQuotaExpanded(true);
+    } else {
+      setMobileView('quota');
+    }
   };
 
-  const toggleRightPanel = () => {
-    setRightPanelOpen((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem('agenthub_right_open', next ? '1' : '0');
-      } catch {
-        // ignore storage error
-      }
-      return next;
-    });
-  };
   const [manualPairCode, setManualPairCode] = useState('');
   const [killSwitchArmed, setKillSwitchArmed] = useState(false);
   const [killHoldProgress, setKillHoldProgress] = useState(0);
@@ -148,10 +157,24 @@ export const App: React.FC = () => {
   const taskStatusMapRef = useRef<Map<string, string>>(new Map());
 
   useLayoutEffect(() => {
+    if (!headerDialogOpen) return;
+    const dialog = headerDialogRef.current!;
+    dialog.showModal();
+    return () => dialog.close();
+  }, [headerDialogOpen]);
+
+  useLayoutEffect(() => {
+    const dialog = headerDialogRef.current;
+    if (dialog?.open && !dialog.contains(document.activeElement)) {
+      dialog.querySelector('button')?.focus();
+    }
+  }, [headerPanel]);
+
+  useLayoutEffect(() => {
     if (!conversationsOpen) return;
     const drawer = conversationsDrawerRef.current!;
     const previousFocus = document.activeElement;
-    const desktop = window.matchMedia('(min-width: 768px)');
+    const desktop = window.matchMedia(desktopLayout);
     const closeOnDesktop = () => {
       if (desktop.matches) setConversationsOpen(false);
     };
@@ -164,8 +187,7 @@ export const App: React.FC = () => {
     };
   }, [conversationsOpen]);
 
-  const requestedTaskId = mobileDiffOpen ? requestedDiff?.taskId :
-    requestedDiff?.taskId === selectedTaskId ? selectedTaskId : null;
+  const requestedTaskId = requestedTask?.tab === 'diff' ? requestedTask.taskId : undefined;
   const hasRequestedTask = state?.tasks.some((task) => task.id === requestedTaskId);
   useEffect(() => {
     if (!requestedTaskId || hasRequestedTask) return;
@@ -183,7 +205,7 @@ export const App: React.FC = () => {
       }
     });
     return () => controller.abort();
-  }, [hasRequestedTask, requestedDiff, requestedTaskId]);
+  }, [hasRequestedTask, requestedTask, requestedTaskId]);
 
   const loadState = useCallback(async () => {
     try {
@@ -455,19 +477,6 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleQuickPushToggle = async () => {
-    try {
-      const msg = await subscribeToWebPush();
-      setPushSubscribed(true);
-      setInfoToast(msg);
-      window.setTimeout(() => setInfoToast((cur) => (cur === msg ? null : cur)), 5000);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Bật thông báo đẩy thất bại.';
-      setActionError(msg);
-      window.setTimeout(() => setActionError((cur) => (cur === msg ? null : cur)), 5000);
-    }
-  };
-
   const handleRefreshQuota = async () => {
     await apiRequest('/api/quota/refresh', { method: 'POST' });
     await loadState();
@@ -500,17 +509,36 @@ export const App: React.FC = () => {
     setActionError(null);
   }, []);
 
+  const selectTask = (id: string, tab: 'stream' | 'diff' = 'stream') => {
+    setSelectedTaskId(id);
+    setRequestedTask({ taskId: id, tab });
+  };
+
   const openMobileDiff = (id: string) => {
     setActionError(null);
-    setSelectedTaskId(id);
-    setRequestedDiff({ taskId: id });
+    selectTask(id, 'diff');
     setMobileView('task-diff');
   };
 
-  const openMobileTasks = (id?: string) => {
-    if (id) setSelectedTaskId(id);
-    setRequestedDiff(undefined);
+  const openMobileTasks = (id: string) => {
+    selectTask(id);
     setMobileView('all-tasks');
+  };
+
+  const openDesktopTask = (id: string, tab?: 'stream' | 'diff') => {
+    selectTask(id, tab);
+    setRightPanelOpen(true);
+  };
+
+  const openAllTasks = () => {
+    setView('command');
+    setRequestedTask(undefined);
+    setTaskListRequest((request) => request + 1);
+    if (window.matchMedia(desktopLayout).matches) {
+      setRightPanelOpen(true);
+    } else {
+      setMobileView('all-tasks');
+    }
   };
 
   const selectSearchMatch = (match: ChatSearchMatch) => {
@@ -682,10 +710,20 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const handleKillSwitch = async () => {
+  const closeHeaderPanel = () => {
+    if (killArmTimerRef.current !== null) window.clearTimeout(killArmTimerRef.current);
     setKillSwitchArmed(false);
-    setKillHoldProgress(0);
-    await apiRequest('/api/kill-switch', { method: 'POST' });
+    handleKillHoldCancel();
+    setHeaderPanel(null);
+  };
+
+  const handleKillSwitch = async () => {
+    closeHeaderPanel();
+    try {
+      await apiRequest('/api/kill-switch', { method: 'POST' });
+    } catch (error: unknown) {
+      setActionError(error instanceof Error ? error.message : 'Không thể dừng tất cả tác vụ.');
+    }
   };
 
   const handleKillSwitchClick = () => {
@@ -699,7 +737,8 @@ export const App: React.FC = () => {
     killArmTimerRef.current = window.setTimeout(() => setKillSwitchArmed(false), 5000);
   };
 
-  const handleKillHoldStart = () => {
+  const handleKillHoldStart = (event: React.PointerEvent<HTMLButtonElement>) => {
+    if (event.button !== 0 || !event.isPrimary) return;
     const start = Date.now();
     if (killHoldTimerRef.current !== null) window.clearInterval(killHoldTimerRef.current);
     killHoldTimerRef.current = window.setInterval(() => {
@@ -750,14 +789,17 @@ export const App: React.FC = () => {
       const target = event.target;
       if (target instanceof HTMLElement && !target.matches('[data-chat-composer]') &&
           (target.matches('input, textarea, select') || target.isContentEditable)) return;
+      const key = event.key.toLowerCase();
+      if (key === '/' && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey &&
+          headerPanel === 'shortcuts') {
+        event.preventDefault();
+        setHeaderPanel(null);
+        return;
+      }
       if (document.querySelector('dialog[open], [aria-modal="true"]')) return;
 
-      const key = event.key.toLowerCase();
       if (key === 'escape' && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
-        if (shortcutsOpen) {
-          event.preventDefault();
-          setShortcutsOpen(false);
-        } else if (runningLeadId) {
+        if (runningLeadId) {
           event.preventDefault();
           void handleKillTask(runningLeadId).catch(() => {});
         }
@@ -767,20 +809,18 @@ export const App: React.FC = () => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
       if (key === 'o' && event.shiftKey) {
         event.preventDefault();
-        setShortcutsOpen(false);
         void handleCreateConversation();
       } else if (key === 'k' && !event.shiftKey) {
         event.preventDefault();
-        setShortcutsOpen(false);
         setSearchOpen(true);
-      } else if (key === '/' && !event.shiftKey) {
+      } else if (key === '/' && !event.shiftKey && window.matchMedia(desktopLayout).matches) {
         event.preventDefault();
-        setShortcutsOpen((open) => !open);
+        setHeaderPanel('shortcuts');
       }
     };
     window.addEventListener('keydown', handleShortcut);
     return () => window.removeEventListener('keydown', handleShortcut);
-  }, [ready, handleCreateConversation, handleKillTask, runningLeadId, shortcutsOpen]);
+  }, [ready, handleCreateConversation, handleKillTask, runningLeadId, headerPanel]);
 
   if (!state) {
     return (
@@ -814,16 +854,16 @@ export const App: React.FC = () => {
     );
   }
 
-  const selectedTask = state.tasks.find((t) => t.id === selectedTaskId) ??
-    (requestedDiff?.taskId === selectedTaskId ? null : state.tasks[0] ?? null);
+  const selectedTask = state.tasks.find((task) => task.id === (requestedTask?.taskId ?? selectedTaskId)) ??
+    (requestedTask?.tab === 'diff' ? null : state.tasks[0] ?? null);
   const pendingApprovals = state.approvals.filter((a) => a.status === 'pending');
-  const mobileDiffTask = mobileDiffOpen ? state.tasks.find((task) => task.id === requestedDiff?.taskId) : undefined;
+  const mobileDiffTask = mobileDiffOpen && requestedTask?.tab === 'diff'
+    ? state.tasks.find((task) => task.id === requestedTask.taskId)
+    : undefined;
+  const activeProjectName = state.settings.repos.find((repo) => repo.id === state.settings.activeRepoId)?.name ?? 'Chọn dự án';
   const diffTasks = mobileView === 'diff' ? state.tasks
     .filter((task) => !task.id.startsWith('lead_chat_') && (task.worktreePath || task.branchName || task.diffText.trim()))
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)) : [];
-  const activeTaskCount = state.tasks.filter(
-    (t) => t.status === 'running' || t.status === 'fixing' || t.status === 'reviewing' || t.status === 'queued',
-  ).length;
   const activeChat = chat?.id === conversationId ? chat : undefined;
   const chatSearchTarget = searchTarget?.conversationId === conversationId ? searchTarget : undefined;
   const chatTasks = state.tasks.filter((task) => (task.conversationId ?? DEFAULT_CONVERSATION_ID) === conversationId);
@@ -874,213 +914,158 @@ export const App: React.FC = () => {
         </dialog>
       )}
       {/* Slim Linear Top Bar with iOS Standalone Safe-Area Top Inset */}
-      <header className={`pwa-safe-top pt-[env(safe-area-inset-top)] border-b border-hub-border bg-hub-panel shrink-0 ${mobileDiffOpen ? 'max-md:border-0' : ''}`}>
-        <div className={`h-11 px-2.5 sm:px-3.5 items-center justify-between gap-1.5 ${mobileDiffOpen ? 'hidden md:flex' : 'flex'}`}>
-        <div className="flex items-center gap-2 min-w-0">
-          {view === 'command' && mobileView === 'chat' && (
+      <header className="pwa-safe-top shrink-0 border-b border-hub-border bg-hub-panel pt-[env(safe-area-inset-top)]">
+        <div className="flex min-h-11 items-center gap-1.5 px-2.5 sm:px-3.5">
+          <button
+            type="button"
+            aria-label={`Chuyển dự án · ${activeProjectName}`}
+            aria-haspopup="dialog"
+            onClick={() => setHeaderPanel('projects')}
+            className="mr-auto flex min-h-11 min-w-0 items-center gap-1.5 rounded-lg px-1.5 text-sm font-semibold hover:bg-hub-card focus-visible:outline-sky-400"
+          >
+            <span className="truncate">{activeProjectName}</span>
+            <ChevronDown aria-hidden="true" className="size-4 shrink-0 text-slate-400" />
+          </button>
+          {state.settings.agentAdminMode && (
             <button
               type="button"
-              aria-label="Mở danh sách cuộc trò chuyện"
-              aria-haspopup="dialog"
-              aria-expanded={conversationsOpen}
-              aria-controls={conversationsOpen ? 'mobile-conversations' : undefined}
-              onClick={() => setConversationsOpen(true)}
-              className="-ml-1.5 grid size-11 shrink-0 place-items-center rounded-lg text-slate-300 hover:bg-hub-card focus-visible:outline-sky-400 md:hidden"
+              aria-label="Mở cài đặt chế độ Admin"
+              onClick={() => setView('settings')}
+              className="inline-flex min-h-11 shrink-0 items-center rounded-lg focus-visible:outline-sky-400"
             >
-              <Menu aria-hidden="true" className="size-5" />
-            </button>
-          )}
-          {view === 'command' && (
-            <button
-              type="button"
-              onClick={toggleLeftPanel}
-              className={`hidden md:inline-flex p-1.5 rounded-lg transition ${
-                leftPanelOpen
-                  ? 'text-zinc-200 bg-hub-card hover:bg-zinc-800'
-                  : 'text-zinc-400 hover:text-zinc-100 hover:bg-hub-card'
-              }`}
-              title={leftPanelOpen ? 'Thu gọn bảng Quota bên trái' : 'Mở bảng Quota bên trái'}
-            >
-              <PanelLeft className="w-3.5 h-3.5" />
-            </button>
-          )}
-          <div className={`w-6 h-6 rounded-lg bg-gradient-to-br from-sky-500 to-emerald-500 items-center justify-center shrink-0 ${view === 'command' && mobileView === 'chat' ? 'hidden md:flex' : 'flex'}`}>
-            <Cpu className="w-3.5 h-3.5 text-white" />
-          </div>
-          <span className="hidden sm:inline font-semibold text-sm tracking-tight truncate">AgentHub</span>
-          <span
-            className={`w-2 h-2 rounded-full shrink-0 ${
-              wsConnected ? 'bg-emerald-400' : 'bg-rose-500 animate-pulse'
-            }`}
-            title={wsConnected ? 'Trực tuyến (WebSocket đã kết nối)' : 'Mất kết nối daemon'}
-          />
-          {view === 'command' && activeTaskCount > 0 && (
-            <button
-              type="button"
-              onClick={() => openMobileTasks()}
-              className="md:hidden inline-flex min-h-11 items-center text-sky-300 text-[11px] font-medium shrink-0 rounded focus-visible:outline-sky-400"
-              title="Xem tác vụ đang chạy"
-            >
-              <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/35 bg-sky-500/15 px-2 py-0.5">
-                <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-pulse" />
-                {activeTaskCount} chạy
+              <span className="rounded-full border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-xs font-semibold text-rose-300">
+                Admin
               </span>
             </button>
           )}
-          <span className="hidden lg:inline text-[11px] text-zinc-400">
-            {wsConnected ? 'Trực tuyến' : 'Mất kết nối'}
-          </span>
-        </div>
-
-        <div className="flex items-center gap-1">
-          <div className="inline-flex items-center rounded-lg bg-hub-bg/80 border border-hub-border p-0.5">
-            <button
-              type="button"
-              onClick={() => setView('command')}
-              className={`px-2 sm:px-2.5 py-1 rounded-md text-xs font-medium transition ${
-                view === 'command'
-                  ? 'bg-hub-card text-white shadow-sm'
-                  : 'text-zinc-400 hover:text-zinc-100'
-              }`}
-            >
-              Điều phối
-            </button>
-            <button
-              type="button"
-              onClick={() => setView('insights')}
-              className={`px-2 sm:px-2.5 py-1 rounded-md text-xs font-medium flex items-center gap-1 transition ${
-                view === 'insights'
-                  ? 'bg-hub-card text-white shadow-sm'
-                  : 'text-zinc-400 hover:text-zinc-100'
-              }`}
-              title="Lịch hẹn tự động & Thống kê hiệu suất"
-            >
-              <BarChart3 className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Lịch & TK</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setView('settings')}
-              className={`px-2 sm:px-2.5 py-1 rounded-md text-xs font-medium flex items-center gap-1 transition ${
-                view === 'settings'
-                  ? 'bg-hub-card text-white shadow-sm'
-                  : 'text-zinc-400 hover:text-zinc-100'
-              }`}
-              title="Cài đặt Agent & Hệ thống"
-            >
-              <Settings className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Cài đặt</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setView('remote')}
-              className={`px-2 sm:px-2.5 py-1 rounded-md text-xs font-medium flex items-center gap-1 transition ${
-                view === 'remote'
-                  ? 'bg-hub-card text-white shadow-sm'
-                  : 'text-zinc-400 hover:text-zinc-100'
-              }`}
-              title="Ghép nối iPhone QR & Shell PIN"
-            >
-              <Smartphone className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">iPhone</span>
-            </button>
-          </div>
-
+          <QuotaChip profiles={state.profiles} snapshots={state.snapshots} onOpenQuota={openQuota} />
           <button
             type="button"
-            onClick={() => void handleQuickPushToggle()}
-            className={`p-1.5 rounded-lg border transition ${
-              pushSubscribed
-                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20'
-                : 'bg-hub-bg/80 border-hub-border text-zinc-400 hover:text-sky-300 hover:border-sky-500/40'
-            }`}
-            title={
-              pushSubscribed
-                ? 'Thông báo đẩy đang bật (bấm để đăng ký lại trên thiết bị này)'
-                : 'Bật thông báo đẩy về iPhone / trình duyệt'
-            }
+            aria-label="Mở menu tùy chọn"
+            aria-haspopup="dialog"
+            aria-expanded={headerPanel === 'menu'}
+            onClick={() => setHeaderPanel('menu')}
+            className="grid size-11 shrink-0 place-items-center rounded-lg text-slate-200 hover:bg-hub-card focus-visible:outline-sky-400"
           >
-            <Bell className="w-3.5 h-3.5" />
+            <Ellipsis aria-hidden="true" className="size-5" />
           </button>
-
-          <div className={`relative ${shortcutsOpen ? '' : 'hidden md:block'}`}>
-            <button
-              type="button"
-              onClick={() => setShortcutsOpen((open) => !open)}
-              aria-expanded={shortcutsOpen}
-              aria-controls={shortcutsOpen ? 'keyboard-shortcuts' : undefined}
-              aria-label="Phím tắt"
-              title={`Phím tắt (${shortcutModifier}+/)`}
-              className="p-1.5 rounded-lg border border-hub-border bg-hub-bg/80 text-zinc-400 hover:text-sky-300"
-            >
-              <Keyboard aria-hidden="true" className="w-3.5 h-3.5" />
-            </button>
-            {shortcutsOpen && (
-              <div id="keyboard-shortcuts" className="absolute right-0 top-full z-40 mt-2 w-max rounded-xl border border-hub-border bg-hub-panel p-3 text-xs text-zinc-300 shadow-xl">
-                <p className="mb-2 font-semibold text-zinc-100">Phím tắt</p>
-                <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5">
-                  <dt><kbd>{shortcutModifier}+Shift+O</kbd></dt><dd>Chat mới</dd>
-                  <dt><kbd>{shortcutModifier}+K</kbd></dt><dd>Tìm tin nhắn</dd>
-                  <dt><kbd>{shortcutModifier}+/</kbd></dt><dd>Mở hoặc đóng phím tắt</dd>
-                  <dt><kbd>Esc</kbd></dt><dd>Đóng bảng này hoặc dừng lượt Lead</dd>
-                  <dt><kbd>↑</kbd></dt><dd>Sửa tin nhắn gần nhất khi ô soạn trống</dd>
-                  <dt><kbd>Enter</kbd></dt><dd>Gửi tin nhắn</dd>
-                  <dt><kbd>Shift + Enter</kbd></dt><dd>Xuống dòng</dd>
-                </dl>
-              </div>
-            )}
-          </div>
-
-          {/* Contextual Safe Kill Switch: hidden on mobile when idle; prominent when tasks are running */}
-          <button
-            type="button"
-            onClick={handleKillSwitchClick}
-            onPointerDown={handleKillHoldStart}
-            onPointerUp={handleKillHoldCancel}
-            onPointerLeave={handleKillHoldCancel}
-            onPointerCancel={handleKillHoldCancel}
-            className={`${
-              activeTaskCount === 0 && !killSwitchArmed && killHoldProgress === 0
-                ? 'hidden md:flex'
-                : 'flex'
-            } px-2 py-1 rounded-lg text-xs font-semibold items-center gap-1 select-none transition border ${
-              killSwitchArmed
-                ? 'bg-rose-600 border-amber-300 text-white ring-2 ring-amber-300/60 animate-pulse'
-                : activeTaskCount > 0
-                  ? 'bg-rose-500/15 border-rose-500/40 text-rose-300 hover:bg-rose-600 hover:text-white'
-                  : 'bg-hub-bg/80 border-hub-border text-zinc-400 hover:text-rose-300 hover:border-rose-500/40'
-            }`}
-            title="Kill Switch: Giữ 1 giây hoặc bấm 2 lần để ngắt khẩn cấp toàn bộ tiến trình"
-          >
-            <OctagonAlert className="w-3.5 h-3.5 shrink-0" />
-            {killHoldProgress > 0 ? (
-              <span>Giữ {killHoldProgress}%</span>
-            ) : killSwitchArmed ? (
-              <span>Bấm lại DỪNG</span>
-            ) : activeTaskCount > 0 ? (
-              <span>{activeTaskCount} · Dừng</span>
-            ) : (
-              <span className="hidden lg:inline">Dừng tất cả</span>
-            )}
-          </button>
-
-          {view === 'command' && (
-            <button
-              type="button"
-              onClick={toggleRightPanel}
-              className={`hidden md:inline-flex p-1.5 rounded-lg transition ${
-                rightPanelOpen
-                  ? 'text-zinc-200 bg-hub-card hover:bg-zinc-800'
-                  : 'text-zinc-400 hover:text-zinc-100 hover:bg-hub-card'
-              }`}
-              title={rightPanelOpen ? 'Thu gọn bảng Inspector bên phải' : 'Mở bảng Inspector bên phải'}
-            >
-              <PanelRight className="w-3.5 h-3.5" />
-            </button>
-          )}
-        </div>
         </div>
       </header>
+
+      {headerPanel && (
+        <dialog
+          ref={headerDialogRef}
+          aria-labelledby="header-panel-title"
+          onCancel={(event) => {
+            event.preventDefault();
+            closeHeaderPanel();
+          }}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) closeHeaderPanel();
+          }}
+          className={`fixed inset-x-0 bottom-0 top-auto m-0 max-h-[calc(var(--kb-h,var(--app-h,100dvh))-env(safe-area-inset-top)-0.5rem)] w-full max-w-none overflow-y-auto rounded-t-2xl border border-hub-border bg-hub-panel p-0 text-slate-100 shadow-xl backdrop:bg-black/60 md:inset-x-auto md:bottom-auto md:right-3 md:top-12 md:max-w-sm md:rounded-xl md:backdrop:bg-transparent ${headerPanel === 'menu' ? 'md:w-64' : ''}`}
+        >
+          <div className="p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
+            <div className="flex items-center justify-between gap-2 pl-3">
+              <h2 id="header-panel-title" className="text-sm font-semibold">{headerPanelTitles[headerPanel]}</h2>
+              <button
+                type="button"
+                aria-label="Đóng"
+                onClick={closeHeaderPanel}
+                className="grid size-11 shrink-0 place-items-center rounded-lg text-slate-400 hover:bg-hub-card hover:text-white focus-visible:outline-sky-400 md:size-8"
+              >
+                <X aria-hidden="true" className="size-4" />
+              </button>
+            </div>
+            {headerPanel === 'menu' && (
+              <>
+                <button type="button" className={menuItemClass} onClick={() => {
+                  closeHeaderPanel();
+                  openAllTasks();
+                }}>
+                  <ListTodo aria-hidden="true" className="size-4" /> Tất cả tác vụ
+                </button>
+                <button type="button" className={menuItemClass} onClick={() => setHeaderPanel('projects')}>
+                  <FolderGit2 aria-hidden="true" className="size-4" /> Repos / dự án
+                </button>
+                <button type="button" className={menuItemClass} onClick={() => {
+                  closeHeaderPanel();
+                  setView('settings');
+                }}>
+                  <Settings aria-hidden="true" className="size-4" /> Cài đặt
+                </button>
+                <button type="button" className={menuItemClass} onClick={() => {
+                  closeHeaderPanel();
+                  setView('remote');
+                }}>
+                  <Smartphone aria-hidden="true" className="size-4" /> Ghép nối iPhone &amp; PIN
+                </button>
+                <button type="button" className={menuItemClass} onClick={() => {
+                  closeHeaderPanel();
+                  setView('insights');
+                }}>
+                  <BarChart3 aria-hidden="true" className="size-4" /> Lịch hẹn &amp; Thống kê
+                </button>
+                <button type="button" className={`${menuItemClass} max-md:hidden`} onClick={() => setHeaderPanel('shortcuts')}>
+                  <Keyboard aria-hidden="true" className="size-4" /> Phím tắt
+                </button>
+                <button type="button" className={`${menuItemClass} md:hidden`} onClick={() => {
+                  closeHeaderPanel();
+                  setView('command');
+                  setMobileView('chat');
+                  setConversationsOpen(true);
+                }}>
+                  Cuộc trò chuyện
+                </button>
+                <div className="mt-1 border-t border-hub-border pt-1">
+                  <button
+                    type="button"
+                    onClick={handleKillSwitchClick}
+                    onPointerDown={handleKillHoldStart}
+                    onPointerUp={handleKillHoldCancel}
+                    onPointerLeave={handleKillHoldCancel}
+                    onPointerCancel={handleKillHoldCancel}
+                    onContextMenu={(event) => event.preventDefault()}
+                    className={`flex min-h-11 w-full select-none items-center gap-2 rounded-lg px-3 text-left text-sm font-semibold text-rose-300 hover:bg-rose-500/15 focus-visible:outline-rose-400 md:min-h-9 ${killSwitchArmed ? 'bg-rose-500/20 ring-1 ring-rose-400' : ''}`}
+                    title="Giữ 1 giây hoặc bấm 2 lần để dừng tất cả tác vụ"
+                  >
+                    <OctagonAlert aria-hidden="true" className="size-4 shrink-0" />
+                    Kill Switch
+                    {killHoldProgress > 0 ? ` · Giữ ${killHoldProgress}%` : killSwitchArmed ? ' · Bấm lại để dừng' : ''}
+                  </button>
+                </div>
+              </>
+            )}
+            {headerPanel === 'projects' && (
+              <ProjectSwitcher
+                settings={state.settings}
+                onSelectProject={(id) => {
+                  closeHeaderPanel();
+                  if (id !== state.settings.activeRepoId) void handleSelectProject(id);
+                }}
+                onUpdateSettings={handleUpdateSettings}
+              />
+            )}
+            {headerPanel === 'shortcuts' && (
+              <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 px-3 pb-3 text-xs text-slate-300">
+                <dt><kbd>{shortcutModifier}+Shift+O</kbd></dt><dd>Chat mới</dd>
+                <dt><kbd>{shortcutModifier}+K</kbd></dt><dd>Tìm tin nhắn</dd>
+                <dt><kbd>{shortcutModifier}+/</kbd></dt><dd>Mở hoặc đóng phím tắt</dd>
+                <dt><kbd>Esc</kbd></dt><dd>Đóng bảng này hoặc dừng lượt Lead</dd>
+                <dt><kbd>↑</kbd></dt><dd>Sửa tin nhắn gần nhất khi ô soạn trống</dd>
+                <dt><kbd>Enter</kbd></dt><dd>Gửi tin nhắn</dd>
+                <dt><kbd>Shift + Enter</kbd></dt><dd>Xuống dòng</dd>
+              </dl>
+            )}
+          </div>
+        </dialog>
+      )}
+
+      {!wsConnected && (
+        <p role="status" className="shrink-0 border-b border-rose-500/25 bg-rose-500/10 px-3 py-1 text-xs text-rose-300">
+          Mất kết nối daemon
+        </p>
+      )}
 
       {/* Action Error / Info Toast */}
       {actionError && (
@@ -1095,37 +1080,32 @@ export const App: React.FC = () => {
           </button>
         </div>
       )}
-      {infoToast && (
-        <div className="px-4 py-2 bg-emerald-600/20 border-b border-emerald-500/40 text-xs text-emerald-200 flex items-center justify-between gap-2 shrink-0">
-          <span>{infoToast}</span>
-          <button
-            type="button"
-            onClick={() => setInfoToast(null)}
-            className="text-emerald-300 hover:text-white text-[11px] font-semibold"
-          >
-            Đóng
-          </button>
-        </div>
-      )}
 
-      {/* Live Running Agents Strip (Spot #1) */}
       {view === 'command' && (
         <LiveAgentStrip
           tasks={state.tasks}
           snapshots={state.snapshots}
           selectedTaskId={selectedTask?.id ?? null}
           onSelectTask={(id) => {
-            if (window.innerWidth < 768) {
-              openMobileTasks(id);
-            } else {
-              setSelectedTaskId(id);
-            }
+            if (window.matchMedia(desktopLayout).matches) openDesktopTask(id);
+            else openMobileTasks(id);
           }}
         />
       )}
 
       {/* Main Content */}
-      <div className="flex-1 overflow-hidden">
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        {view !== 'command' && (
+          <div className="shrink-0 border-b border-hub-border px-2">
+            <button
+              type="button"
+              onClick={() => setView('command')}
+              className="inline-flex min-h-11 items-center gap-1.5 rounded-lg px-2 text-sm text-sky-400 hover:bg-hub-card focus-visible:outline-sky-400"
+            >
+              <ArrowLeft aria-hidden="true" className="size-4" /> Điều phối
+            </button>
+          </div>
+        )}
         {view === 'insights' && <InsightsView settings={state.settings} />}
 
         {view === 'settings' && (
@@ -1151,44 +1131,53 @@ export const App: React.FC = () => {
           <>
             {/* Desktop Collapsible 3-column Command Center */}
             <div
-              className="hidden md:grid h-full overflow-hidden"
+              className="hidden min-h-0 flex-1 overflow-hidden md:grid"
               style={{
-                gridTemplateColumns: `${leftPanelOpen ? '265px' : '40px'} minmax(0, 1fr) ${rightPanelOpen ? '350px' : '40px'}`,
+                gridTemplateColumns: `${leftPanelOpen ? 'min(265px, 26vw)' : '40px'} minmax(0, 1fr) ${rightPanelOpen ? 'min(350px, 39vw)' : '40px'}`,
               }}
             >
               {leftPanelOpen ? (
-                <LeftSidebar
-                  settings={state.settings}
-                  profiles={state.profiles}
-                  snapshots={state.snapshots}
-                  tasks={state.tasks}
-                  selectedTaskId={selectedTask?.id ?? null}
-                  onSelectTask={setSelectedTaskId}
-                  onRefreshQuota={handleRefreshQuota}
-                  onUpdateSettings={handleUpdateSettings}
-                  onCollapse={toggleLeftPanel}
-                  quotaHeadingRef={quotaHeadingRef}
-                >
-                  {conversationList}
-                </LeftSidebar>
+                <aside className="flex min-h-0 flex-col border-r border-hub-border bg-hub-panel">
+                  <div className="flex shrink-0 justify-end px-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={toggleLeftPanel}
+                      aria-label="Thu gọn thanh bên trái"
+                      className="rounded-lg p-1.5 text-slate-400 hover:bg-hub-card hover:text-white focus-visible:outline-sky-400"
+                    >
+                      <PanelLeftClose aria-hidden="true" className="size-4" />
+                    </button>
+                  </div>
+                  <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">{conversationList}</div>
+                  {quotaExpanded && (
+                    <div className="max-h-[55%] overflow-y-auto border-t border-hub-border p-3">
+                      <QuotaPanel
+                        settings={state.settings}
+                        profiles={state.profiles}
+                        snapshots={state.snapshots}
+                        onRefreshQuota={handleRefreshQuota}
+                        onUpdateSettings={handleUpdateSettings}
+                      />
+                    </div>
+                  )}
+                  <div className="shrink-0 border-t border-hub-border p-2">
+                    <QuotaChip
+                      profiles={state.profiles}
+                      snapshots={state.snapshots}
+                      expanded={quotaExpanded}
+                      onOpenQuota={() => setQuotaExpanded((open) => !open)}
+                    />
+                  </div>
+                </aside>
               ) : (
-                <aside className="h-full bg-hub-panel border-r border-hub-border flex flex-col items-center py-2.5 gap-3 select-none">
+                <aside className="flex flex-col items-center border-r border-hub-border bg-hub-panel py-2">
                   <button
                     type="button"
                     onClick={toggleLeftPanel}
-                    className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-hub-card transition"
-                    title="Mở bảng Repos & Quota bên trái"
+                    aria-label="Mở thanh bên trái"
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-hub-card hover:text-white focus-visible:outline-sky-400"
                   >
-                    <PanelLeftOpen className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={toggleLeftPanel}
-                    className="text-[10px] font-semibold uppercase tracking-widest text-zinc-500 hover:text-zinc-200 transition"
-                    style={{ writingMode: 'vertical-rl' }}
-                    title="Mở bảng Repos & Quota"
-                  >
-                    Quota · Repo
+                    <PanelLeftOpen aria-hidden="true" className="size-4" />
                   </button>
                 </aside>
               )}
@@ -1210,59 +1199,44 @@ export const App: React.FC = () => {
                 onFindOlderUserMessage={handleFindOlderUserMessage}
                 onSendChat={handleSendChat}
                 onCreateProject={handleCreateProject}
-                onSelectProject={handleSelectProject}
                 onUpdateSettings={handleUpdateSettings}
                 onResolveApproval={handleResolveApproval}
-                onOpenQuota={openDesktopQuota}
-                onSelectTask={(id, tab) => {
-                  setSelectedTaskId(id);
-                  setRequestedDiff(tab === 'diff' ? { taskId: id } : undefined);
-                  if (!rightPanelOpen) setRightPanelOpen(true);
-                }}
+                onSelectTask={openDesktopTask}
               />}
 
               {rightPanelOpen ? (
                 <RightInspector
                   task={selectedTask}
-                  requestedDiff={requestedDiff}
+                  requestedTask={requestedTask}
+                  taskListRequest={requestedTask ? 0 : taskListRequest}
                   tasks={state.tasks}
                   snapshots={state.snapshots}
-                  onSelectTask={setSelectedTaskId}
+                  onSelectTask={selectTask}
                   onKillTask={handleKillTask}
                   onRefreshDiff={handleRefreshDiff}
                   onAskCritic={handleAskCritic}
-                  onCollapse={toggleRightPanel}
+                  onCollapse={() => {
+                    setRightPanelOpen(false);
+                    setTaskListRequest(0);
+                  }}
                 />
               ) : (
-                <aside className="h-full bg-hub-panel border-l border-hub-border flex flex-col items-center py-2.5 gap-3 select-none">
+                <aside className="flex flex-col items-center border-l border-hub-border bg-hub-panel py-2">
                   <button
                     type="button"
-                    onClick={toggleRightPanel}
-                    className="relative p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-hub-card transition"
-                    title="Mở bảng Terminal / Git Diff bên phải"
-                  >
-                    <PanelRightOpen className="w-4 h-4" />
-                    {activeTaskCount > 0 && (
-                      <span className="absolute -top-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-sky-500 text-white text-[9px] font-bold flex items-center justify-center">
-                        {activeTaskCount}
-                      </span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={toggleRightPanel}
-                    className="text-[10px] font-semibold uppercase tracking-widest text-zinc-500 hover:text-zinc-200 transition"
-                    style={{ writingMode: 'vertical-rl' }}
+                    onClick={() => setRightPanelOpen(true)}
+                    aria-label="Mở bảng Terminal / Git Diff"
                     title="Mở bảng Terminal / Git Diff"
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-hub-card hover:text-white focus-visible:outline-sky-400"
                   >
-                    Tác vụ · Diff
+                    <PanelRightOpen aria-hidden="true" className="size-4" />
                   </button>
                 </aside>
               )}
             </div>
 
             {/* Mobile-first PWA Layout */}
-            <div className="md:hidden h-full overflow-hidden">
+            <div className="min-h-0 flex-1 overflow-hidden md:hidden">
               {mobileView === 'chat' && conversationId && (
                 <CenterChat
                   key={conversationId}
@@ -1281,10 +1255,8 @@ export const App: React.FC = () => {
                   onFindOlderUserMessage={handleFindOlderUserMessage}
                   onSendChat={handleSendChat}
                   onCreateProject={handleCreateProject}
-                  onSelectProject={handleSelectProject}
                   onUpdateSettings={handleUpdateSettings}
                   onResolveApproval={handleResolveApproval}
-                  onOpenQuota={() => setMobileView('quota')}
                   onSelectTask={(id, tab) => {
                     if (tab === 'diff') openMobileDiff(id);
                     else openMobileTasks(id);
@@ -1293,17 +1265,15 @@ export const App: React.FC = () => {
               )}
 
               {mobileView === 'quota' && (
-                <LeftSidebar
-                  settings={state.settings}
-                  profiles={state.profiles}
-                  snapshots={state.snapshots}
-                  tasks={state.tasks}
-                  selectedTaskId={selectedTask?.id ?? null}
-                  onSelectTask={openMobileTasks}
-                  onRefreshQuota={handleRefreshQuota}
-                  onUpdateSettings={handleUpdateSettings}
-                  hideTasks
-                />
+                <div className="h-full overflow-y-auto bg-hub-panel p-3">
+                  <QuotaPanel
+                    settings={state.settings}
+                    profiles={state.profiles}
+                    snapshots={state.snapshots}
+                    onRefreshQuota={handleRefreshQuota}
+                    onUpdateSettings={handleUpdateSettings}
+                  />
+                </div>
               )}
 
               {mobileView === 'diff' && (
@@ -1357,9 +1327,6 @@ export const App: React.FC = () => {
                       </ul>
                     )}
                   </section>
-                  <button type="button" onClick={() => openMobileTasks()} className="inline-flex min-h-11 items-center rounded px-2 text-sm text-sky-400 hover:bg-hub-card focus-visible:outline-sky-400">
-                    Tất cả tác vụ
-                  </button>
                 </div>
               )}
 
@@ -1370,7 +1337,7 @@ export const App: React.FC = () => {
                       type="button"
                       aria-label="Quay lại danh sách Diff"
                       onClick={() => {
-                        setRequestedDiff(undefined);
+                        setRequestedTask(undefined);
                         setMobileView('diff');
                       }}
                       className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded px-2 text-sm text-sky-400 hover:bg-hub-card focus-visible:outline-sky-400"
@@ -1386,11 +1353,12 @@ export const App: React.FC = () => {
                       <RightInspector
                         key={mobileView}
                         task={mobileDiffOpen ? mobileDiffTask ?? null : selectedTask}
-                        requestedDiff={mobileDiffOpen ? requestedDiff : undefined}
+                        requestedTask={requestedTask}
+                        taskListRequest={requestedTask ? 0 : taskListRequest}
                         diffOnly={mobileDiffOpen}
                         tasks={state.tasks}
                         snapshots={state.snapshots}
-                        onSelectTask={mobileDiffOpen ? undefined : setSelectedTaskId}
+                        onSelectTask={mobileDiffOpen ? undefined : selectTask}
                         onKillTask={handleKillTask}
                         onRefreshDiff={handleRefreshDiff}
                         onAskCritic={handleAskCritic}
@@ -1404,11 +1372,14 @@ export const App: React.FC = () => {
         )}
       </div>
 
-      {view === 'command' && !mobileDiffOpen && (
+      {!mobileDiffOpen && (
         <MobileNav
           activeTab={mobileView === 'all-tasks' || mobileView === 'task-diff' ? 'diff' : mobileView}
           pendingApprovalCount={pendingApprovals.length}
-          onSelect={setMobileView}
+          onSelect={(tab) => {
+            setView('command');
+            setMobileView(tab);
+          }}
         />
       )}
     </div>
