@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Check, ChevronDown, ChevronUp, Copy } from 'lucide-react';
 
 async function copyTextFallback(text: string): Promise<boolean> {
@@ -28,7 +28,7 @@ async function copyTextFallback(text: string): Promise<boolean> {
 }
 
 type Block =
-  | { type: 'code'; lang: string; code: string }
+  | { type: 'code'; lang: string; code: string; closed: boolean }
   | { type: 'heading'; level: number; text: string }
   | { type: 'table'; headers: string[]; rows: string[][] }
   | { type: 'list'; ordered: boolean; items: string[] }
@@ -62,7 +62,7 @@ function parseBlocks(src: string): Block[] {
     }
 
     // Fenced code block ```lang
-    const fenceMatch = trimmed.match(/^```([a-zA-Z0-9_+-]*)/);
+    const fenceMatch = trimmed.match(/^```\s*([^\s`]*)/);
     if (fenceMatch) {
       const lang = fenceMatch[1] || '';
       const codeLines: string[] = [];
@@ -71,8 +71,9 @@ function parseBlocks(src: string): Block[] {
         codeLines.push(lines[i]);
         i += 1;
       }
-      if (i < lines.length) i += 1; // skip closing ```
-      blocks.push({ type: 'code', lang, code: codeLines.join('\n') });
+      const closed = i < lines.length;
+      if (closed) i += 1; // skip closing ```
+      blocks.push({ type: 'code', lang, code: codeLines.join('\n'), closed });
       continue;
     }
 
@@ -225,12 +226,32 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
   return nodes;
 }
 
-const CodeBlockView: React.FC<{ lang: string; code: string }> = ({ lang, code }) => {
+type CodeHighlighter = typeof import('./codeHighlight');
+let highlighterPromise: Promise<CodeHighlighter> | undefined;
+const MAX_HIGHLIGHT_LENGTH = 20_000;
+
+const CodeBlockView: React.FC<{ lang: string; code: string; isStreaming: boolean }> = ({
+  lang,
+  code,
+  isStreaming,
+}) => {
   const [copied, setCopied] = useState(false);
+  const [highlighter, setHighlighter] = useState<CodeHighlighter>();
+
+  useEffect(() => {
+    highlighterPromise ??= import('./codeHighlight');
+    void highlighterPromise.then(setHighlighter, () => undefined);
+  }, []);
+
+  const highlighted = useMemo(() => {
+    if (isStreaming || code.length > MAX_HIGHLIGHT_LENGTH) return undefined;
+    return highlighter?.highlightCode(code, lang);
+  }, [code, lang, highlighter, isStreaming]);
+
   return (
     <div className="rounded-xl border border-hub-border bg-black/55 overflow-hidden my-1.5">
       <div className="flex items-center justify-between px-2.5 py-1 bg-slate-900/80 border-b border-hub-border/70 text-[10px]">
-        <span className="font-mono text-slate-400 uppercase">{lang || 'code'}</span>
+        <span className="font-mono text-slate-400 uppercase">{lang || highlighted?.language || 'code'}</span>
         <button
           type="button"
           onClick={() => {
@@ -255,7 +276,11 @@ const CodeBlockView: React.FC<{ lang: string; code: string }> = ({ lang, code })
         </button>
       </div>
       <pre className="p-2.5 overflow-x-auto font-mono text-[11px] leading-relaxed text-slate-200">
-        <code>{code}</code>
+        {highlighted ? (
+          <code className="chat-code-highlight" dangerouslySetInnerHTML={{ __html: highlighted.value }} />
+        ) : (
+          <code>{code}</code>
+        )}
       </pre>
     </div>
   );
@@ -300,7 +325,9 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
         const bk = `b-${bIdx}`;
         switch (block.type) {
           case 'code':
-            return <CodeBlockView key={bk} lang={block.lang} code={block.code} />;
+            return (
+              <CodeBlockView key={bk} lang={block.lang} code={block.code} isStreaming={isStreaming && !block.closed} />
+            );
           case 'hr':
             return <hr key={bk} className="border-hub-border/70 my-2" />;
           case 'heading': {
