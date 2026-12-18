@@ -103,6 +103,9 @@ const AttachmentItem: React.FC<{ attachment: ChatAttachment; isUser: boolean }> 
 
         {lightboxOpen && blobUrl && (
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={attachment.name}
             className="fixed inset-0 z-50 bg-black/90 flex flex-col items-center justify-center p-4"
             onClick={() => setLightboxOpen(false)}
           >

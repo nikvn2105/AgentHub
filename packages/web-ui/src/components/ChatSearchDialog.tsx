@@ -58,7 +58,7 @@ export function ChatSearchDialog({ onClose, onSelect }: ChatSearchDialogProps) {
       onKeyDown={(event) => {
         if (event.key === 'Escape') {
           event.preventDefault();
-          onClose();
+          if (!event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) onClose();
         }
       }}
       onCancel={(event) => {

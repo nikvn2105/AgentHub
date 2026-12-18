@@ -6,6 +6,7 @@ import {
   OctagonAlert,
   BarChart3,
   Bell,
+  Keyboard,
   PanelLeft,
   PanelRight,
   PanelLeftOpen,
@@ -39,12 +40,19 @@ type TopView = 'command' | 'insights' | 'settings' | 'remote';
 
 const CONVERSATION_STORAGE_KEY = 'agenthub:conversation-id';
 const CHAT_PAGE_SIZE = 100;
+const shortcutModifier = navigator.userAgent.includes('Macintosh') ? 'Cmd' : 'Ctrl';
 
 function upsertConversation(conversations: Conversation[], conversation: Conversation): Conversation[] {
   const previous = conversations.find((item) => item.id === conversation.id);
   if (previous && previous.updatedAt > conversation.updatedAt) return conversations;
   return [conversation, ...conversations.filter((item) => item.id !== conversation.id)]
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+function loadChatPage(conversationId: string, signal: AbortSignal, before?: string) {
+  const params = new URLSearchParams({ conversationId, limit: String(CHAT_PAGE_SIZE) });
+  if (before) params.set('before', before);
+  return apiRequest<{ messages: ChatMessage[] }>(`/api/chat?${params}`, { signal });
 }
 
 export const App: React.FC = () => {
@@ -62,6 +70,7 @@ export const App: React.FC = () => {
   const chatRequest = useRef<{ id: string; controller: AbortController }>();
   const [chatReload, setChatReload] = useState(0);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [searchTarget, setSearchTarget] = useState<ChatSearchMatch>();
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [requestedDiff, setRequestedDiff] = useState<{ taskId: string }>();
@@ -119,19 +128,6 @@ export const App: React.FC = () => {
   const killArmTimerRef = useRef<number | null>(null);
   const knownTaskIdsRef = useRef<Set<string>>(new Set());
   const taskStatusMapRef = useRef<Map<string, string>>(new Map());
-
-  const canSearch = Boolean(state);
-  useEffect(() => {
-    if (!canSearch) return;
-    const handleShortcut = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
-        event.preventDefault();
-        setSearchOpen(true);
-      }
-    };
-    window.addEventListener('keydown', handleShortcut);
-    return () => window.removeEventListener('keydown', handleShortcut);
-  }, [canSearch]);
 
   const requestedTaskId = requestedDiff?.taskId === selectedTaskId ? selectedTaskId : null;
   const hasRequestedTask = state?.tasks.some((task) => task.id === requestedTaskId);
@@ -192,10 +188,7 @@ export const App: React.FC = () => {
     const controller = new AbortController();
     chatRequest.current = { id: conversationId, controller };
     setChat({ id: conversationId, messages: [], hasOlder: false, loadingOlder: false });
-    void apiRequest<{ messages: ChatMessage[] }>(
-      `/api/chat?conversationId=${encodeURIComponent(conversationId)}&limit=${CHAT_PAGE_SIZE}`,
-      { signal: controller.signal },
-    ).then(({ messages }) => {
+    void loadChatPage(conversationId, controller.signal).then(({ messages }) => {
       if (controller.signal.aborted) return;
       setChat((previous) => {
         if (previous?.id !== conversationId) return previous;
@@ -463,12 +456,12 @@ export const App: React.FC = () => {
     }
   };
 
-  const selectConversation = (id: string) => {
+  const selectConversation = useCallback((id: string) => {
     setSavedConversationId(id);
     setSearchTarget(undefined);
     setMobileTab('chat');
     setActionError(null);
-  };
+  }, []);
 
   const selectSearchMatch = (match: ChatSearchMatch) => {
     selectConversation(match.conversationId);
@@ -477,15 +470,16 @@ export const App: React.FC = () => {
     setSearchOpen(false);
   };
 
-  const handleCreateConversation = async () => {
+  const handleCreateConversation = useCallback(async () => {
     try {
       const { conversation } = await apiRequest<{ conversation: Conversation }>('/api/conversations', { method: 'POST' });
       setState((previous) => previous && { ...previous, conversations: upsertConversation(previous.conversations, conversation) });
       selectConversation(conversation.id);
+      setView('command');
     } catch (error: unknown) {
       setActionError(error instanceof Error ? error.message : 'Không thể tạo cuộc trò chuyện.');
     }
-  };
+  }, [selectConversation]);
 
   const handleRenameConversation = async (item: Conversation) => {
     const title = window.prompt('Tên cuộc trò chuyện', item.title)?.trim();
@@ -550,10 +544,7 @@ export const App: React.FC = () => {
     setChat((previous) => previous && { ...previous, loadingOlder: true });
     try {
       const oldestId = chat.messages[0].id;
-      const res = await apiRequest<{ messages: ChatMessage[] }>(
-        `/api/chat?conversationId=${encodeURIComponent(conversationId)}&before=${encodeURIComponent(oldestId)}&limit=${CHAT_PAGE_SIZE}`,
-        { signal },
-      );
+      const res = await loadChatPage(conversationId, signal, oldestId);
       if (signal.aborted) return;
       setChat((previous) => {
         if (previous?.id !== conversationId) return previous;
@@ -569,6 +560,23 @@ export const App: React.FC = () => {
       if (!signal.aborted) setChat((previous) => previous?.id === conversationId ? { ...previous, loadingOlder: false } : previous);
     }
   }, [chat, conversationId]);
+
+  const handleFindOlderUserMessage = async (before: string) => {
+    const request = chatRequest.current;
+    if (!conversationId || request?.id !== conversationId) return;
+    const { signal } = request.controller;
+    try {
+      while (!signal.aborted) {
+        const { messages } = await loadChatPage(conversationId, signal, before);
+        if (signal.aborted) return;
+        const latestUser = messages.reverse().find((message) => message.role === 'user');
+        if (latestUser || messages.length < CHAT_PAGE_SIZE) return latestUser;
+        before = messages[messages.length - 1].id;
+      }
+    } catch (error: unknown) {
+      if (!signal.aborted) setActionError(error instanceof Error ? error.message : 'Không thể tải tin nhắn cũ.');
+    }
+  };
 
   useEffect(() => {
     if (!searchTarget || searchTarget.conversationId !== conversationId || chat?.id !== conversationId ||
@@ -612,7 +620,7 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleKillTask = async (taskId: string) => {
+  const handleKillTask = useCallback(async (taskId: string) => {
     try {
       setActionError(null);
       await apiRequest(`/api/tasks/${taskId}/kill`, { method: 'POST' });
@@ -622,7 +630,7 @@ export const App: React.FC = () => {
       window.setTimeout(() => setActionError((cur) => (cur === msg ? null : cur)), 5000);
       throw err;
     }
-  };
+  }, []);
 
   const handleKillSwitch = async () => {
     setKillSwitchArmed(false);
@@ -678,6 +686,51 @@ export const App: React.FC = () => {
   const handleAskCritic = async (taskId: string) => {
     await apiRequest(`/api/tasks/${taskId}/critic`, { method: 'POST', body: '{}' });
   };
+
+  const ready = Boolean(state);
+  const runningLeadId = state?.tasks.find((task) =>
+    task.id.startsWith('lead_chat_') && task.status === 'running' &&
+    (task.conversationId ?? DEFAULT_CONVERSATION_ID) === conversationId,
+  )?.id;
+
+  useEffect(() => {
+    if (!ready) return;
+    const handleShortcut = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229) return;
+      const target = event.target;
+      if (target instanceof HTMLElement && !target.matches('[data-chat-composer]') &&
+          (target.matches('input, textarea, select') || target.isContentEditable)) return;
+      if (document.querySelector('dialog[open], [aria-modal="true"]')) return;
+
+      const key = event.key.toLowerCase();
+      if (key === 'escape' && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+        if (shortcutsOpen) {
+          event.preventDefault();
+          setShortcutsOpen(false);
+        } else if (runningLeadId) {
+          event.preventDefault();
+          void handleKillTask(runningLeadId).catch(() => {});
+        }
+        return;
+      }
+
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+      if (key === 'o' && event.shiftKey) {
+        event.preventDefault();
+        setShortcutsOpen(false);
+        void handleCreateConversation();
+      } else if (key === 'k' && !event.shiftKey) {
+        event.preventDefault();
+        setShortcutsOpen(false);
+        setSearchOpen(true);
+      } else if (key === '/' && !event.shiftKey) {
+        event.preventDefault();
+        setShortcutsOpen((open) => !open);
+      }
+    };
+    window.addEventListener('keydown', handleShortcut);
+    return () => window.removeEventListener('keydown', handleShortcut);
+  }, [ready, handleCreateConversation, handleKillTask, runningLeadId, shortcutsOpen]);
 
   if (!state) {
     return (
@@ -849,6 +902,34 @@ export const App: React.FC = () => {
           >
             <Bell className="w-3.5 h-3.5" />
           </button>
+
+          <div className={`relative ${shortcutsOpen ? '' : 'hidden md:block'}`}>
+            <button
+              type="button"
+              onClick={() => setShortcutsOpen((open) => !open)}
+              aria-expanded={shortcutsOpen}
+              aria-controls={shortcutsOpen ? 'keyboard-shortcuts' : undefined}
+              aria-label="Phím tắt"
+              title={`Phím tắt (${shortcutModifier}+/)`}
+              className="p-1.5 rounded-lg border border-hub-border bg-hub-bg/80 text-zinc-400 hover:text-sky-300"
+            >
+              <Keyboard aria-hidden="true" className="w-3.5 h-3.5" />
+            </button>
+            {shortcutsOpen && (
+              <div id="keyboard-shortcuts" className="absolute right-0 top-full z-40 mt-2 w-max rounded-xl border border-hub-border bg-hub-panel p-3 text-xs text-zinc-300 shadow-xl">
+                <p className="mb-2 font-semibold text-zinc-100">Phím tắt</p>
+                <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5">
+                  <dt><kbd>{shortcutModifier}+Shift+O</kbd></dt><dd>Chat mới</dd>
+                  <dt><kbd>{shortcutModifier}+K</kbd></dt><dd>Tìm tin nhắn</dd>
+                  <dt><kbd>{shortcutModifier}+/</kbd></dt><dd>Mở hoặc đóng phím tắt</dd>
+                  <dt><kbd>Esc</kbd></dt><dd>Đóng bảng này hoặc dừng lượt Lead</dd>
+                  <dt><kbd>↑</kbd></dt><dd>Sửa tin nhắn gần nhất khi ô soạn trống</dd>
+                  <dt><kbd>Enter</kbd></dt><dd>Gửi tin nhắn</dd>
+                  <dt><kbd>Shift + Enter</kbd></dt><dd>Xuống dòng</dd>
+                </dl>
+              </div>
+            )}
+          </div>
 
           {/* Contextual Safe Kill Switch: hidden on mobile when idle; prominent when tasks are running */}
           <button
@@ -1024,6 +1105,7 @@ export const App: React.FC = () => {
                 hasOlderChat={activeChat?.hasOlder}
                 loadingOlderChat={activeChat?.loadingOlder}
                 onLoadOlderChat={handleLoadOlderChat}
+                onFindOlderUserMessage={handleFindOlderUserMessage}
                 onSendChat={handleSendChat}
                 onCreateProject={handleCreateProject}
                 onSelectProject={handleSelectProject}
@@ -1093,6 +1175,7 @@ export const App: React.FC = () => {
                   hasOlderChat={activeChat?.hasOlder}
                   loadingOlderChat={activeChat?.loadingOlder}
                   onLoadOlderChat={handleLoadOlderChat}
+                  onFindOlderUserMessage={handleFindOlderUserMessage}
                   onSendChat={handleSendChat}
                   onCreateProject={handleCreateProject}
                   onSelectProject={handleSelectProject}

@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import {
   Send,
   ShieldCheck,
@@ -23,6 +23,8 @@ import {
   FilePenLine,
   Brain,
   Paperclip,
+  Mic,
+  MicOff,
   Image as ImageIcon,
   FileText,
   ArrowDown,
@@ -278,6 +280,7 @@ interface CenterChatProps {
   hasOlderChat?: boolean;
   loadingOlderChat?: boolean;
   onLoadOlderChat?: () => Promise<void>;
+  onFindOlderUserMessage: (before: string) => Promise<ChatMessage | undefined>;
   onSendChat: (
     content: string,
     attachments?: ChatAttachment[],
@@ -288,6 +291,21 @@ interface CenterChatProps {
   onUpdateSettings: (patch: Partial<HubSettings>) => Promise<void>;
   onResolveApproval: (id: string, decision: 'approved' | 'rejected') => Promise<void>;
   onSelectTask: (taskId: string, tab?: 'diff') => void;
+}
+
+interface ChatSpeechRecognition {
+  lang: string;
+  interimResults: boolean;
+  continuous: boolean;
+  onresult: ((event: {
+    resultIndex: number;
+    results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
+  }) => void) | null;
+  onerror: ((event: { error: string }) => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+  abort(): void;
 }
 
 const SLASH_COMMAND_SUGGESTIONS: Array<{
@@ -354,6 +372,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   hasOlderChat,
   loadingOlderChat,
   onLoadOlderChat,
+  onFindOlderUserMessage,
   onSendChat,
   onCreateProject,
   onSelectProject,
@@ -408,6 +427,85 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   const inFlightCountRef = useRef(0);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const recallingMessageRef = useRef(false);
+  const recognitionRef = useRef<ChatSpeechRecognition | null>(null);
+  const [listening, setListening] = useState(false);
+  const [interimSpeech, setInterimSpeech] = useState('');
+  const [speechError, setSpeechError] = useState<string | null>(null);
+  const speechWindow = window as Window & {
+    SpeechRecognition?: new () => ChatSpeechRecognition;
+    webkitSpeechRecognition?: new () => ChatSpeechRecognition;
+  };
+  const SpeechRecognition = speechWindow.SpeechRecognition || speechWindow.webkitSpeechRecognition;
+
+  useEffect(() => () => {
+    const recognition = recognitionRef.current;
+    recognitionRef.current = null;
+    recognition?.abort();
+  }, []);
+
+  const toggleSpeech = () => {
+    if (recognitionRef.current) {
+      inputRef.current?.focus();
+      recognitionRef.current.stop();
+      return;
+    }
+    if (!SpeechRecognition) return;
+    const recognition = new SpeechRecognition();
+    const finish = () => {
+      if (recognitionRef.current !== recognition) return;
+      recognitionRef.current = null;
+      setListening(false);
+      setInterimSpeech('');
+    };
+
+    recognition.lang = 'vi-VN';
+    recognition.interimResults = true;
+    recognition.continuous = true;
+    recognition.onend = finish;
+    recognition.onerror = ({ error }) => {
+      if (recognitionRef.current !== recognition) return;
+      setSpeechError(error === 'not-allowed' || error === 'service-not-allowed'
+        ? 'Micro chưa được cấp quyền.'
+        : error === 'no-speech' ? 'Không nghe thấy giọng nói.' : 'Không thể nhận giọng nói.');
+      finish();
+    };
+    recognition.onresult = ({ resultIndex, results }) => {
+      const composer = inputRef.current;
+      if (recognitionRef.current !== recognition || !composer) return;
+      const final: string[] = [];
+      const interim: string[] = [];
+      for (let index = 0; index < results.length; index += 1) {
+        const result = results[index];
+        const transcript = result[0].transcript.trim();
+        if (!transcript) continue;
+        if (!result.isFinal) interim.push(transcript);
+        else if (index >= resultIndex) final.push(transcript);
+      }
+      setInterimSpeech(interim.join(' '));
+      if (!final.length) return;
+
+      const draft = composer.value;
+      const cursor = document.activeElement === composer ? composer.selectionEnd : draft.length;
+      const before = draft.slice(0, cursor);
+      const after = draft.slice(cursor);
+      const spoken = (before && !/\s$/.test(before) ? ' ' : '') + final.join(' ');
+      const separator = after && !/^[\s.,!?;:…)]/.test(after) ? ' ' : '';
+      flushSync(() => setInput(before + spoken + separator + after));
+      composer.setSelectionRange(cursor + spoken.length, cursor + spoken.length);
+    };
+
+    recognitionRef.current = recognition;
+    setSpeechError(null);
+    setListening(true);
+    inputRef.current?.focus();
+    try {
+      recognition.start();
+    } catch {
+      setSpeechError('Không thể bật micro.');
+      finish();
+    }
+  };
 
   useEffect(() => {
     // Submit queued messages to the daemon if their chat panel closes before it can drain them.
@@ -684,6 +782,28 @@ export const CenterChat: React.FC<CenterChatProps> = ({
     });
   };
 
+  const editMessage = (content: string) => {
+    setInput(content);
+    setSlashPaletteOpen(false);
+    inputRef.current?.focus();
+  };
+
+  const recallLastUserMessage = async (composer: HTMLTextAreaElement) => {
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      if (messages[index].role !== 'user') continue;
+      editMessage(messages[index].content);
+      return;
+    }
+    if (!hasOlderChat || !messages.length || recallingMessageRef.current) return;
+    recallingMessageRef.current = true;
+    try {
+      const message = await onFindOlderUserMessage(messages[0].id);
+      if (message && document.activeElement === composer && !composer.value) editMessage(message.content);
+    } finally {
+      recallingMessageRef.current = false;
+    }
+  };
+
   const sendTextNow = async (
     text: string,
     overrideAttachments?: Array<{ attachment: ChatAttachment; previewUrl?: string }>,
@@ -691,6 +811,13 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   ) => {
     const currentAttachments = overrideAttachments ?? pendingAttachments;
     if ((!text && currentAttachments.length === 0) || uploadingFiles) return;
+    if (!overrideAttachments && recognitionRef.current) {
+      const recognition = recognitionRef.current;
+      recognitionRef.current = null;
+      recognition.abort();
+      setListening(false);
+      setInterimSpeech('');
+    }
     const effectiveMode = overrideMode ?? followUpMode;
     const isReadOnlySlash = /^\/(?:help|quota|status|pc|diff|skills)\b/i.test(text.trim());
     if (isLeadBusy && effectiveMode === 'queue' && !isReadOnlySlash) {
@@ -981,7 +1108,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                   setControlsExpanded(false);
                 }}
               />
-              <div className="fixed inset-x-2.5 top-[calc(env(safe-area-inset-top)+3.25rem)] z-[80] sm:left-1/2 sm:right-auto sm:-translate-x-1/2 sm:w-[min(640px,calc(100vw-2rem))] rounded-2xl border border-hub-border bg-hub-panel shadow-2xl shadow-black/80 px-4 py-3 max-h-[72dvh] overflow-y-auto space-y-2.5 text-zinc-100">
+              <div role="dialog" aria-modal="true" aria-label="Điều khiển cuộc trò chuyện" className="fixed inset-x-2.5 top-[calc(env(safe-area-inset-top)+3.25rem)] z-[80] sm:left-1/2 sm:right-auto sm:-translate-x-1/2 sm:w-[min(640px,calc(100vw-2rem))] rounded-2xl border border-hub-border bg-hub-panel shadow-2xl shadow-black/80 px-4 py-3 max-h-[72dvh] overflow-y-auto space-y-2.5 text-zinc-100">
                 {creatingProject && (
                   <form onSubmit={handleCreateProjectSubmit} className="space-y-2.5 text-xs">
                     <div className="flex items-center justify-between gap-2">
@@ -1557,11 +1684,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                   {isUser && (
                     <button
                       type="button"
-                      onClick={() => {
-                        setInput(msg.content);
-                        setSlashPaletteOpen(false);
-                        inputRef.current?.focus();
-                      }}
+                      onClick={() => editMessage(msg.content)}
                       className={actionClass}
                       title="Sửa tin nhắn"
                       aria-label="Sửa tin nhắn"
@@ -2106,6 +2229,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
             </button>
             <textarea
               ref={inputRef}
+              data-chat-composer
               rows={1}
               value={input}
               onChange={(e) => {
@@ -2113,9 +2237,13 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                 if (e.target.value.startsWith('/')) setSlashPaletteOpen(true);
               }}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                if (e.defaultPrevented || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+                if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
                   e.currentTarget.form?.requestSubmit();
+                } else if (e.key === 'ArrowUp' && !input && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                  e.preventDefault();
+                  if (!e.repeat) void recallLastUserMessage(e.currentTarget);
                 }
               }}
               onPaste={(e) => {
@@ -2134,6 +2262,20 @@ export const CenterChat: React.FC<CenterChatProps> = ({
               }
               className="flex-1 min-w-0 resize-none bg-transparent px-1.5 py-1.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
             />
+            {SpeechRecognition && (
+              <button
+                type="button"
+                onClick={toggleSpeech}
+                aria-pressed={listening}
+                aria-label={listening ? 'Dừng nhập bằng giọng nói' : 'Nhập bằng giọng nói'}
+                title={listening ? 'Dừng nhập bằng giọng nói' : 'Nhập bằng giọng nói'}
+                className={`w-8 h-8 rounded-xl shrink-0 flex items-center justify-center transition ${
+                  listening ? 'bg-rose-500/20 text-rose-300' : 'text-zinc-400 hover:text-sky-300 hover:bg-hub-bg'
+                }`}
+              >
+                {listening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+              </button>
+            )}
             {!isLeadBusy && (
               <button
                 type="button"
@@ -2187,6 +2329,8 @@ export const CenterChat: React.FC<CenterChatProps> = ({
               </span>
             </button>
           </div>
+          {interimSpeech && <p className="px-2 pt-1 text-xs italic text-zinc-400">{interimSpeech}</p>}
+          {speechError && <p role="alert" className="px-2 pt-1 text-xs text-rose-300">{speechError}</p>}
         </form>
       </div>
     </main>
