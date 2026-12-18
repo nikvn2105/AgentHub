@@ -368,7 +368,7 @@ describe('MCP SDK Streamable HTTP, Lead/Critic CLI, Permissions & Hard Limits', 
     // 3. Autonomous task with malformed Critic JSON -> retries once (2 attempts), returns comment, does NOT loop executor!
     const execCountBefore = runner.spawned.filter((s) => s.taskId.startsWith('task_')).length;
     // Set critic to claude (has valid cliArgs)
-    ctx.db.saveSettings({ ...ctx.db.getSettings(), criticAgentId: 'claude' });
+    ctx.db.saveSettings({ ...ctx.db.getSettings(), criticAgentId: 'claude', criticSkipTrivial: false });
     const dispatched = await ctx.orchestrator.dispatchTask({
       title: 'Test bad critic json',
       prompt: 'Write helper',
@@ -434,6 +434,7 @@ describe('MCP SDK Streamable HTTP, Lead/Critic CLI, Permissions & Hard Limits', 
       autonomyMode: 'autonomous',
       maxHandoffLoops: 5,
       criticAgentId: 'claude',
+      criticSkipTrivial: false,
       allowedWorkspaceRoots: [tmpDir],
     });
     const pool = new CodexPoolManager(db);

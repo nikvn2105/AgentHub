@@ -189,6 +189,8 @@ function taskStatusBadge(status: TaskRecord['status']) {
       return { text: 'Đang chạy', cls: 'bg-blue-500/20 text-blue-300 border-blue-500/40' };
     case 'reviewing':
       return { text: 'Critic duyệt', cls: 'bg-purple-500/20 text-purple-300 border-purple-500/40' };
+    case 'review_needed':
+      return { text: 'Cần xem lại', cls: 'bg-amber-500/20 text-amber-300 border-amber-500/40' };
     case 'pending_approval':
       return { text: 'Chờ duyệt', cls: 'bg-amber-500/20 text-amber-300 border-amber-500/40' };
     case 'completed':

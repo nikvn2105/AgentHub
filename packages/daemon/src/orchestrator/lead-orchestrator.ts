@@ -50,7 +50,7 @@ import {
 } from '../quota/parsers.js';
 import { clampHandoffLoops } from '../security/validation.js';
 import { validateWorkspaceRepoPath } from '../security/workspace-guard.js';
-import { runCriticViaCli, runLeadChatViaCli } from './lead-critic-cli.js';
+import { runCriticViaCli, runLeadChatViaCli, trivialDiffLineCount } from './lead-critic-cli.js';
 import { handleSlashCommand, SlashChatAuthContext } from './slash-commands.js';
 import { parseStructuredStreamCard } from './stream-cards.js';
 import { TaskSemaphore } from './task-semaphore.js';
@@ -992,6 +992,32 @@ export class LeadOrchestrator {
     });
   }
 
+  private async selectCritic(task: TaskRecord, executor: AgentProfile, configuredId: string): Promise<AgentProfile | null> {
+    const eligible = this.db.listProfiles().filter((profile) => profile.enabled && profile.id !== executor.id);
+    const configured = eligible.find((profile) => profile.id === configuredId);
+    // Only the built-in providers have a guaranteed Critic CLI output format.
+    const alternatives = eligible.filter((profile) => profile.id !== configuredId && profile.provider !== 'custom');
+    const otherProvider = alternatives.filter((profile) => profile.provider !== executor.provider);
+    const sameProvider = alternatives.filter((profile) => profile.provider === executor.provider);
+    const preferred = configured ? [configured] : [];
+    const candidates = configured?.provider === executor.provider
+      ? [...otherProvider, ...preferred, ...sameProvider]
+      : [...preferred, ...otherProvider, ...sameProvider];
+
+    for (const candidate of candidates) {
+      if (this.pool.isInCooldown(candidate)) continue;
+      const observed = await this.quota.preCheck(candidate.id).catch(() => null);
+      if (this.killedTaskIds.has(task.id)) return null;
+      const snapshot = observed && withoutExpiredQuotaWindows(observed, new Date());
+      if (snapshot?.status === 'cooldown' || detectRateLimitOnExit(candidate.provider, null, [], snapshot).rateLimited) {
+        continue;
+      }
+      // The configured Critic can run even when its provider cannot report quota.
+      if (candidate.id === configuredId || snapshot?.status === 'ok') return candidate;
+    }
+    return null;
+  }
+
   private async runExecutorAndCriticLoop(
     task: TaskRecord,
     executorProfile: AgentProfile,
@@ -1189,8 +1215,22 @@ export class LeadOrchestrator {
 
         // Autonomous mode runs Critic -> Fix loop up to maxHandoffLoops
         if (task.autonomyMode === 'autonomous' && task.criticAgentId) {
-          const critic = this.db.getProfile(task.criticAgentId);
+          const trivialLines = settings.criticSkipTrivial && exitCode === 0 && task.worktreePath
+            ? trivialDiffLineCount(task.diffText)
+            : null;
+          const critic = trivialLines === null
+            ? await this.selectCritic(task, currentProfile, task.criticAgentId)
+            : null;
+          if (this.killedTaskIds.has(task.id)) {
+            finalStatus = 'killed';
+            break;
+          }
+
+          let review: CriticReview;
           if (critic) {
+            if (critic.id !== task.criticAgentId) {
+              this.appendLog(task, 'system', `Chọn Critic ${critic.id} (${critic.provider}) thay cho ${task.criticAgentId} để duyệt diff của ${currentProfile.id}.`);
+            }
             task.status = 'reviewing';
             task.updatedAt = new Date().toISOString();
             this.db.upsertTask(task);
@@ -1201,64 +1241,77 @@ export class LeadOrchestrator {
               ...task,
               logs: this.db.getRecentTaskLogs(task.id, 200),
             };
-            const review = await this.criticEvaluator(critic, taskForCritic, task.diffText);
-            task.criticReviews.push(review);
+            review = await this.criticEvaluator(critic, taskForCritic, task.diffText);
+          } else {
+            review = {
+              criticAgentId: 'agenthub',
+              verdict: trivialLines === null ? 'comment' : 'approve',
+              summary: trivialLines === null
+                ? 'Bỏ qua Critic: hết quota'
+                : `Bỏ qua Critic: thay đổi nhỏ/chỉ tài liệu (${trivialLines} dòng)`,
+              issues: [],
+              loopNumber: loop,
+              reviewedAt: new Date().toISOString(),
+            };
+          }
+          task.criticReviews.push(review);
+          this.appendLog(
+            task,
+            'system',
+            `Critic (${review.criticAgentId}) vòng ${loop}/${maxLoops}: [${review.verdict}] ${review.summary}`,
+          );
+
+          if (!critic && trivialLines === null) {
+            finalStatus = exitCode === 0 ? 'review_needed' : 'failed';
+            break;
+          }
+
+          if (review.verdict === 'approve' || review.verdict === 'comment') {
+            finalStatus = exitCode === 0 ? 'completed' : 'failed';
+            break;
+          }
+
+          const sig = issueSignature(review.issues);
+          if (sig && sig === lastIssueSig) {
             this.appendLog(
               task,
               'system',
-              `Critic (${critic.id}) vòng ${loop}/${maxLoops}: [${review.verdict}] ${review.summary}`,
+              'Critic báo cùng một lỗi 2 vòng liên tiếp — dừng vòng sửa tự động để tránh đốt quota.',
             );
-
-            if (review.verdict === 'approve' || review.verdict === 'comment') {
-              finalStatus = exitCode === 0 ? 'completed' : 'failed';
-              break;
-            }
-
-            const sig = issueSignature(review.issues);
-            if (sig && sig === lastIssueSig) {
-              this.appendLog(
-                task,
-                'system',
-                'Critic báo cùng một lỗi 2 vòng liên tiếp — dừng vòng sửa tự động để tránh đốt quota.',
-              );
-              finalStatus = exitCode === 0 ? 'completed' : 'failed';
-              break;
-            }
-            lastIssueSig = sig;
-
-            if (loop < maxLoops) {
-              const cappedDiff =
-                task.diffText.length > 16_000
-                  ? `${task.diffText.slice(0, 16_000)}\n... [diff đã cắt bớt]`
-                  : task.diffText;
-              const formattedIssues = review.issues.map(formatIssueLine).join('\n- ');
-              currentPrompt = [
-                '## Mục tiêu gốc của task',
-                task.prompt,
-                '',
-                `## Phản hồi Critic (${critic.id}) vòng ${loop}`,
-                review.summary,
-                formattedIssues ? `- ${formattedIssues}` : '',
-                '',
-                '## Git Diff hiện tại',
-                cappedDiff || '(Chưa có diff)',
-                '',
-                'Hãy sửa triệt để các lỗi trên trong khi vẫn giữ đúng mục tiêu gốc.',
-              ]
-                .filter((s) => s !== '')
-                .join('\n');
-              loop += 1;
-              continue;
-            } else {
-              this.appendLog(
-                task,
-                'system',
-                `Đã đạt giới hạn vòng lặp tối đa (${maxLoops}). Dừng tự động để người dùng kiểm tra.`,
-              );
-              finalStatus = exitCode === 0 ? 'completed' : 'failed';
-              break;
-            }
+            finalStatus = exitCode === 0 ? 'completed' : 'failed';
+            break;
           }
+          lastIssueSig = sig;
+
+          if (loop < maxLoops) {
+            const cappedDiff =
+              task.diffText.length > 16_000
+                ? `${task.diffText.slice(0, 16_000)}\n... [diff đã cắt bớt]`
+                : task.diffText;
+            const formattedIssues = review.issues.map(formatIssueLine).join('\n- ');
+            currentPrompt = [
+              '## Mục tiêu gốc của task',
+              task.prompt,
+              '',
+              `## Phản hồi Critic (${review.criticAgentId}) vòng ${loop}`,
+              review.summary,
+              formattedIssues ? `- ${formattedIssues}` : '',
+              '',
+              '## Git Diff hiện tại',
+              cappedDiff || '(Chưa có diff)',
+              '',
+              'Hãy sửa triệt để các lỗi trên trong khi vẫn giữ đúng mục tiêu gốc.',
+            ]
+              .filter((s) => s !== '')
+              .join('\n');
+            loop += 1;
+            continue;
+          }
+          this.appendLog(
+            task,
+            'system',
+            `Đã đạt giới hạn vòng lặp tối đa (${maxLoops}). Dừng tự động để người dùng kiểm tra.`,
+          );
         }
 
         finalStatus = exitCode === 0 ? 'completed' : 'failed';
@@ -1901,6 +1954,9 @@ export class LeadOrchestrator {
     if (!task) throw new Error(`Task not found: ${taskId}`);
     const settings = this.db.getSettings();
     const targetCriticId = criticAgentId || task.criticAgentId || settings.criticAgentId;
+    if (targetCriticId === task.executorAgentId) {
+      throw new Error('Tài khoản Executor không thể tự làm Critic cho task này.');
+    }
     const critic = this.db.getProfile(targetCriticId);
     if (!critic) throw new Error(`Critic agent not found: ${targetCriticId}`);
 

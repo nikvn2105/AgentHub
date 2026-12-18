@@ -222,6 +222,7 @@ export function createDefaultSettings(): HubSettings {
     leadAgentId: 'claude',
     allowCrossProviderFallback: true,
     criticAgentId: 'agy',
+    criticSkipTrivial: true,
     executorTarget: 'codex-pool',
     leadModel: 'auto',
     leadReasoningEffort: 'auto',

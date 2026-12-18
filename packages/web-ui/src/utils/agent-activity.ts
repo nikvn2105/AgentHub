@@ -340,6 +340,9 @@ export function deriveTaskTelemetry(
   } else if (task.status === 'reviewing') {
     mood = 'thinking';
     label = 'Critic đang duyệt';
+  } else if (task.status === 'review_needed') {
+    mood = 'waiting';
+    label = 'Cần xem lại';
   } else if (task.status === 'running' || task.status === 'fixing') {
     mood = latestMood ?? 'thinking';
     const moodLabels: Record<AgentMood, string> = {

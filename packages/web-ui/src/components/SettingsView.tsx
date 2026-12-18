@@ -263,6 +263,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <label className="flex min-h-11 cursor-pointer items-center gap-2 sm:col-span-2">
           <input
             type="checkbox"
+            aria-label="Bỏ qua Critic khi thay đổi nhỏ hoặc chỉ sửa tài liệu"
+            checked={settings.criticSkipTrivial}
+            onChange={(e) => void onUpdateSettings({ criticSkipTrivial: e.target.checked })}
+          />
+          <span className="text-slate-300">Bỏ qua Critic khi thay đổi nhỏ hoặc chỉ sửa tài liệu</span>
+        </label>
+        <label className="flex min-h-11 cursor-pointer items-center gap-2 sm:col-span-2">
+          <input
+            type="checkbox"
             aria-label="Cho phép chuyển sang Claude/AGY khi Codex Pool cạn"
             checked={settings.allowCrossProviderFallback}
             onChange={(e) => void onUpdateSettings({ allowCrossProviderFallback: e.target.checked })}

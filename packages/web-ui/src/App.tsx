@@ -318,9 +318,9 @@ export const App: React.FC = () => {
             isIosNativeBridgeAvailable() &&
             !ev.task.id.startsWith('lead_chat_') &&
             prevStatus !== ev.task.status &&
-            (ev.task.status === 'completed' || ev.task.status === 'failed')
+            (ev.task.status === 'completed' || ev.task.status === 'failed' || ev.task.status === 'review_needed')
           ) {
-            const label = ev.task.status === 'completed' ? 'Hoàn tất' : 'Gặp lỗi';
+            const label = ev.task.status === 'review_needed' ? 'Cần xem lại' : ev.task.status === 'completed' ? 'Hoàn tất' : 'Gặp lỗi';
             sendIosNativeNotification(
               `AgentHub — ${label} (${ev.task.executorAgentId})`,
               ev.task.title,
@@ -430,6 +430,7 @@ export const App: React.FC = () => {
       'leadAgentId',
       'executorTarget',
       'criticAgentId',
+      'criticSkipTrivial',
       'leadModel',
       'leadReasoningEffort',
       'executorModel',

@@ -174,7 +174,7 @@ export async function createAgentHubServer(
     } else if (
       event.type === 'task_updated' &&
       !event.task.id.startsWith('lead_chat_') &&
-      (event.task.status === 'completed' || event.task.status === 'failed')
+      (event.task.status === 'completed' || event.task.status === 'failed' || event.task.status === 'review_needed')
     ) {
       const key = `${event.task.id}:${event.task.status}`;
       if (!notifiedFinishedTasks.has(key)) {
@@ -531,6 +531,7 @@ export async function createAgentHubServer(
     'leadAgentId',
     'executorTarget',
     'criticAgentId',
+    'criticSkipTrivial',
     'leadModel',
     'leadReasoningEffort',
     'executorModel',
@@ -586,6 +587,13 @@ export async function createAgentHubServer(
         return;
       }
       patch.criticAgentId = body.criticAgentId;
+    }
+    if (body.criticSkipTrivial !== undefined) {
+      if (typeof body.criticSkipTrivial !== 'boolean') {
+        res.status(400).json({ error: 'criticSkipTrivial phải là boolean.' });
+        return;
+      }
+      patch.criticSkipTrivial = body.criticSkipTrivial;
     }
     for (const mk of ['leadModel', 'executorModel'] as const) {
       if (body[mk] !== undefined) {

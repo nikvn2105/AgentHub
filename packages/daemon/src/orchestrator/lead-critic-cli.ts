@@ -280,6 +280,32 @@ export function buildCriticPrompt(
     .join('\n');
 }
 
+export function trivialDiffLineCount(diff: string): number | null {
+  const [preamble, ...files] = diff.split(/^diff --git /m);
+  if (preamble.trim() || /^\.\.\. \[Diff quá lớn/m.test(diff)) return null;
+
+  let changedLines = 0;
+  let docsOnly = true;
+  for (const file of files) {
+    const [header, ...hunks] = file.split(/^@@ /m);
+    if (/^(?:Binary files |GIT binary patch|new file \()/m.test(header)) return null;
+
+    const [fileNames, ...metadata] = header.split(/\r?\n/);
+    const movedPaths = metadata.flatMap((line) => {
+      const match = /^(?:rename|copy) (?:from|to) (.+)$/.exec(line);
+      return match ? [match[1].replace(/^"|"$/g, '')] : [];
+    });
+    const sharedPath = /^"?a\/(.+?)"? "?b\/\1"?$/.exec(fileNames)?.[1];
+    const paths = movedPaths.length === 2 ? movedPaths : [sharedPath ?? ''];
+    docsOnly &&= paths.every((filePath) => /^(?:docs\/)|\.(?:md|txt)$/i.test(filePath));
+    for (const hunk of hunks) {
+      changedLines += hunk.match(/\n[+-]/g)?.length ?? 0;
+    }
+  }
+
+  return changedLines <= 10 || docsOnly ? changedLines : null;
+}
+
 export async function runCriticViaCli(params: {
   criticProfile: AgentProfile;
   task: TaskRecord;

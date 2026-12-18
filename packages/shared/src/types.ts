@@ -115,6 +115,7 @@ export type TaskStatus =
   | 'queued'
   | 'running'
   | 'reviewing'
+  | 'review_needed'
   | 'fixing'
   | 'completed'
   | 'failed'
@@ -396,6 +397,7 @@ export interface RepoEntry {
 export interface HubSettings {
   leadAgentId: string;
   criticAgentId: string;
+  criticSkipTrivial: boolean;
   executorTarget: string; // 'codex-pool' or specific agent id
   allowCrossProviderFallback: boolean;
   leadModel?: string; // 'auto' or explicit model slug

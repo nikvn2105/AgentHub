@@ -106,7 +106,7 @@ export class WebPushService {
 
   async notifyTaskFinished(task: TaskRecord): Promise<{ sent: number; failed: number }> {
     const label =
-      task.status === 'completed'
+      task.status === 'review_needed' ? 'Cần xem lại' : task.status === 'completed'
         ? 'Hoàn tất'
         : task.status === 'failed'
           ? 'Thất bại'

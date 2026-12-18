@@ -43,6 +43,7 @@ const ALLOWED_POOL_STRATEGIES = new Set<PoolStrategy>([
 const ALLOWED_SETTINGS_KEYS = new Set([
   'leadAgentId',
   'criticAgentId',
+  'criticSkipTrivial',
   'executorTarget',
   'leadModel',
   'leadReasoningEffort',
@@ -154,6 +155,13 @@ export function validateSettingsPatch(
       return { ok: false, error: 'criticAgentId phải là chuỗi.' };
     }
     patch.criticAgentId = rawBody.criticAgentId.trim();
+  }
+
+  if ('criticSkipTrivial' in rawBody) {
+    if (typeof rawBody.criticSkipTrivial !== 'boolean') {
+      return { ok: false, error: 'criticSkipTrivial phải là boolean.' };
+    }
+    patch.criticSkipTrivial = rawBody.criticSkipTrivial;
   }
 
   if ('executorTarget' in rawBody) {

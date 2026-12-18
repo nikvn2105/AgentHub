@@ -420,8 +420,12 @@ export class GitWorktreeManager {
             );
             continue;
           }
-          const content = fs.readFileSync(abs, 'utf8');
-          const lines = content.split(/\r?\n/);
+          const contents = fs.readFileSync(abs);
+          if (contents.includes(0)) {
+            parts.push(`diff --git a/${rel} b/${rel}\nnew file (binary or unreadable)`);
+            continue;
+          }
+          const lines = contents.length === 0 ? [] : contents.toString('utf8').replace(/\r?\n$/, '').split(/\r?\n/);
           const chunk = `diff --git a/${rel} b/${rel}\nnew file mode 100644\n--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join('\n')}`;
           const chunkBytes = Buffer.byteLength(chunk, 'utf8');
           if (totalBytes + chunkBytes > MAX_TOTAL_DIFF_BYTES) {

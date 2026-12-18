@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { GitWorktreeManager, resolveWorktreesBaseDir } from '../src/git/worktree-manager.js';
+import { trivialDiffLineCount } from '../src/orchestrator/lead-critic-cli.js';
 
 describe('GitWorktreeManager', () => {
   let repoDir: string;
@@ -45,6 +46,10 @@ describe('GitWorktreeManager', () => {
     expect(diff).toContain('+line 2 from executor');
     expect(diff).toContain('new-feature.ts');
     expect(diff).toContain('+export const x = 42;');
+    expect(trivialDiffLineCount(diff)).toBe(2);
+
+    fs.writeFileSync(path.join(wt.worktreePath, 'icon.png'), Buffer.from([0, 1, 2]));
+    expect(trivialDiffLineCount(await manager.getDiff(wt.worktreePath, wt.baseCommit))).toBeNull();
 
     // Cleanup removes directory and branch
     await manager.cleanupWorktree(repoDir, 'task-wt-01');
