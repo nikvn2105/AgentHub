@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import express from 'express';
 import type { Request, Response } from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
+import { z } from 'zod';
 import {
   AgentProfile,
   ApplyResultMode,
@@ -39,6 +40,10 @@ import { RemoteAuthManager } from '../security/remote-auth.js';
 import { MAX_MEDIA_BYTES, MediaStore } from './media.js';
 
 const execFileAsync = promisify(execFile);
+const questionAnswerSchema = z.strictObject({
+  answers: z.record(z.string().regex(/^[0-3]$/), z.array(z.string()).max(4)),
+  note: z.string().trim().max(2000).optional(),
+});
 
 async function probeCliVersion(cmd: string): Promise<{ installed: boolean; version: string | null; path: string | null }> {
   try {
@@ -1365,6 +1370,65 @@ export async function createAgentHubServer(
     }
   });
 
+  const chatAuthContext = (req: AuthenticatedRequest) => ({
+    actor: req.auth?.actor ?? 'local-admin',
+    scope: req.auth?.scope ?? 'admin',
+    deviceId: req.auth?.deviceId ?? null,
+    hasShellPin: auth.hasShellPin(),
+    hasShellUnlock: auth.verifyShellAccess(
+      typeof req.headers['x-shell-token'] === 'string' ? req.headers['x-shell-token'] : undefined,
+    ),
+  });
+
+  app.post('/api/chat/questions/:messageId/answer', (req: AuthenticatedRequest, res) => {
+    const message = db.getChatMessage(req.params.messageId);
+    const conversationId = message?.conversationId;
+    if (!message || !conversationId || !db.getConversation(conversationId)) {
+      res.status(404).json({ error: 'Không tìm thấy tin nhắn trong cuộc trò chuyện.' });
+      return;
+    }
+    const { questions } = message;
+    if (!questions?.length) {
+      res.status(400).json({ error: 'Tin nhắn này không có câu hỏi.' });
+      return;
+    }
+    if (message.answeredAt) {
+      res.status(409).json({ error: 'Câu hỏi này đã được trả lời.' });
+      return;
+    }
+    const parsed = questionAnswerSchema.safeParse(req.body);
+    if (!parsed.success || Object.keys(parsed.data.answers).some((key) => Number(key) >= questions.length)) {
+      res.status(400).json({ error: 'Câu trả lời không hợp lệ.' });
+      return;
+    }
+    const { answers, note } = parsed.data;
+    const lines: string[] = [];
+    for (const [index, question] of questions.entries()) {
+      const labels = answers[String(index)] ?? [];
+      if ((!labels.length && !note) || (!question.multiSelect && labels.length > 1) ||
+          new Set(labels).size !== labels.length ||
+          labels.some((label) => !question.options.some((option) => option.label === label))) {
+        res.status(400).json({ error: `Câu trả lời cho câu hỏi ${index + 1} không hợp lệ.` });
+        return;
+      }
+      const prompt = question.header?.trim() || question.question;
+      const answer = labels.length ? labels.join(', ') : 'Khác';
+      lines.push(`Trả lời câu hỏi: ${prompt} → ${answer}`.replace(/[\r\n]+/g, ' '));
+    }
+    if (note) lines.push(`Khác: ${note}`);
+
+    const authContext = chatAuthContext(req);
+    const answered = orchestrator.postChatMessage({
+      ...message,
+      answers,
+      ...(note ? { answerNote: note } : {}),
+      answeredAt: new Date().toISOString(),
+    });
+    void orchestrator.handleLeadChat(lines.join('\n'), authContext, [], { mode: 'queue', conversationId })
+      .catch((err: unknown) => logger.error({ err, conversationId, messageId: message.id }, 'Lead question reply failed'));
+    res.json({ message: answered });
+  });
+
   app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
     const conversationId = readConversationId(req, res);
     if (!conversationId) return;
@@ -1381,19 +1445,11 @@ export async function createAgentHubServer(
       res.status(400).json({ error: 'Nội dung tin nhắn hoặc tệp đính kèm không được để trống.' });
       return;
     }
-    const shellToken =
-      typeof req.headers['x-shell-token'] === 'string' ? req.headers['x-shell-token'] : undefined;
     const mode = req.body?.mode === 'steer' ? 'steer' : 'queue';
     try {
       const result = await orchestrator.handleLeadChat(
         content,
-        {
-          actor: req.auth?.actor ?? 'local-admin',
-          scope: req.auth?.scope ?? 'admin',
-          deviceId: req.auth?.deviceId ?? null,
-          hasShellPin: auth.hasShellPin(),
-          hasShellUnlock: auth.verifyShellAccess(shellToken),
-        },
+        chatAuthContext(req),
         verifiedAttachments,
         { mode, conversationId },
       );

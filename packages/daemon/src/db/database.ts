@@ -892,6 +892,12 @@ export class AgentHubDatabase {
     }
   }
 
+  getChatMessage(id: string): ChatMessage | undefined {
+    const [row] = this.queryAll('SELECT data_json, conversation_id FROM chat_messages WHERE id = ?', [id]);
+    if (!row || typeof row.conversation_id !== 'string') return undefined;
+    return { ...(JSON.parse(String(row.data_json)) as ChatMessage), conversationId: row.conversation_id };
+  }
+
   listChatMessages(limit = 200, beforeId?: string, conversationId = this.defaultConversationId()): ChatMessage[] {
     const safeLimit = Math.max(1, Math.min(500, Math.trunc(limit)));
     let rows: RowRecord[];

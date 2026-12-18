@@ -345,6 +345,13 @@ export interface Conversation {
   updatedAt: string;
 }
 
+export interface ChatQuestion {
+  question: string;
+  header?: string;
+  options: { label: string; description?: string }[];
+  multiSelect?: boolean;
+}
+
 export interface ChatMessage {
   conversationId?: string;
   id: string;
@@ -352,6 +359,10 @@ export interface ChatMessage {
   agentId: string | null;
   content: string;
   attachments?: ChatAttachment[];
+  questions?: ChatQuestion[];
+  answers?: Record<number, string[]>;
+  answerNote?: string;
+  answeredAt?: string;
   taskId?: string | null;
   approvalId?: string | null;
   createdAt: string;

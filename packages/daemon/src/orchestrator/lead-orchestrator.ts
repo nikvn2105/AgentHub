@@ -10,6 +10,7 @@ import {
   BatchApplyTaskPreview,
   ChatAttachment,
   ChatMessage,
+  ChatQuestion,
   CriticReview,
   DiffFileSummary,
   ProjectMemoryRecord,
@@ -177,6 +178,19 @@ export class LeadOrchestrator {
     const conversation = this.db.getConversation(conversationId);
     if (conversation) this.broadcast({ type: 'chat_message', conversationId, message: saved, conversation });
     return saved;
+  }
+
+  askUser(questions: ChatQuestion[], conversationId = this.db.defaultConversationId()): ChatMessage {
+    if (!this.db.getConversation(conversationId)) throw new Error('Không tìm thấy cuộc trò chuyện.');
+    return this.postChatMessage({
+      id: `msg_${crypto.randomBytes(6).toString('hex')}`,
+      conversationId,
+      role: 'lead',
+      agentId: this.db.getSettings().leadAgentId,
+      content: questions.map(({ question }) => question).join('\n'),
+      questions,
+      createdAt: new Date().toISOString(),
+    });
   }
 
   private streamChatMessage(conversationId: string, message: ChatMessage): void {

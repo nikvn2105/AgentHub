@@ -259,6 +259,7 @@ describe('MCP SDK Streamable HTTP, Lead/Critic CLI, Permissions & Hard Limits', 
     expect(tools.map((t) => t.name)).toEqual([
       'list_agents_and_quota',
       'dispatch_task',
+      'ask_user',
       'get_task_status',
       'read_task_diff',
       'send_followup',
@@ -514,6 +515,8 @@ describe('MCP SDK Streamable HTTP, Lead/Critic CLI, Permissions & Hard Limits', 
   it('coalesces Lead broadcasts, flushes the final reply with the same ID, and skips Codex reasoning', async () => {
     expect(LEAD_SYSTEM_PROMPT_VI).toContain('dispatch_task');
     expect(LEAD_ADMIN_SYSTEM_PROMPT_VI).toContain('dispatch_task');
+    expect(LEAD_SYSTEM_PROMPT_VI).toContain('`ask_user`');
+    expect(LEAD_ADMIN_SYSTEM_PROMPT_VI).toContain('`ask_user`');
     expect(
       extractTextAndSessionFromCliLine(
         JSON.stringify({ type: 'item.completed', item: { type: 'reasoning', text: 'internal thought' } }),

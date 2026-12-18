@@ -329,6 +329,127 @@ describe('Conversations', () => {
     }
   });
 
+  it('validates ask_user input and posts one Lead card in the MCP conversation', async () => {
+    const { agentToken, db } = await startServer();
+    const other = await createConversation();
+    const transport = new StreamableHTTPClientTransport(new URL(`${base}/mcp?conversationId=${other.id}`), {
+      requestInit: { headers: { Authorization: `Bearer ${agentToken}` } },
+    });
+    const client = new Client({ name: 'ask-user-test', version: '1.0.0' });
+    const question = {
+      question: 'Dùng phương án nào?', header: 'Phương án',
+      options: [{ label: 'A (Khuyên dùng)', description: 'Ít thay đổi' }, { label: 'B' }],
+    };
+    const ask = (args: Record<string, unknown>) => client.callTool({ name: 'ask_user', arguments: args });
+    try {
+      await client.connect(transport);
+      for (const args of [
+        { questions: [] },
+        { questions: Array(5).fill(question) },
+        { questions: [question], conversationId: 'default' },
+        { questions: [{ ...question, question: ' '.repeat(4) }] },
+        { questions: [{ ...question, question: 'x'.repeat(301) }] },
+        { questions: [{ ...question, header: 'x'.repeat(21) }] },
+        { questions: [{ ...question, multiSelect: 'true' }] },
+        { questions: [{ ...question, options: [{ label: 'A' }] }] },
+        { questions: [{ ...question, options: Array.from({ length: 5 }, (_, i) => ({ label: `Option ${i}` })) }] },
+        { questions: [{ ...question, options: [{ label: 'A' }, { label: 'A' }] }] },
+        { questions: [{ ...question, options: [{ label: 'A' }, { label: 'x'.repeat(61) }] }] },
+        { questions: [{ ...question, options: [{ label: 'A' }, { label: 'B', description: 'x'.repeat(201) }] }] },
+        { questions: [{ ...question, options: [{ label: 'A', value: 1 }, { label: 'B' }] }] },
+      ]) {
+        expect((await ask(args)).isError).toBe(true);
+      }
+      expect(await chat(`?conversationId=${other.id}`)).toEqual([]);
+
+      const result = await ask({ questions: [question] });
+      const [card] = await chat(`?conversationId=${other.id}`);
+      expect(result).toMatchObject({
+        content: [{ type: 'text', text: JSON.stringify({ ok: true, messageId: card.id }, null, 2) }],
+      });
+      expect(card).toMatchObject({
+        conversationId: other.id, role: 'lead', agentId: db.getSettings().leadAgentId, questions: [question],
+      });
+      expect(await chat(`?conversationId=${other.id}`)).toHaveLength(1);
+      expect(await chat()).toEqual([]);
+      expect(runLead).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('validates and broadcasts one answer, then sends it to the busy Lead through the conversation queue', async () => {
+    const { auth, agentToken, orchestrator } = await startServer();
+    const other = await createConversation();
+    const card = orchestrator.askUser([
+      { question: 'Chọn phương án?', header: 'Phương án', options: [{ label: 'A' }, { label: 'B' }] },
+      { question: 'Ưu tiên\nphần nào?', multiSelect: true, options: [{ label: 'UI' }, { label: 'API' }] },
+      { question: 'Khi nào?', options: [{ label: 'Hôm nay' }, { label: 'Tuần sau' }] },
+    ], other.id);
+    const answer = (body: object, token?: string, id = card.id) =>
+      request(`/chat/questions/${id}/answer`, 'POST', body, token);
+    const valid = { answers: { 0: ['A'], 1: ['UI', 'API'], 2: [] }, note: '  Ngày mai  ' };
+    expect((await answer(valid, agentToken)).status).toBe(403);
+    expect((await answer(valid, undefined, 'missing')).status).toBe(404);
+    for (const body of [
+      { answers: { 0: ['C'], 1: ['UI'], 2: ['Hôm nay'] } },
+      { answers: { 0: ['A', 'B'], 1: ['UI'], 2: ['Hôm nay'] } },
+      { answers: { 0: ['A'], 1: ['UI', 'UI'], 2: ['Hôm nay'] } },
+      { answers: { 0: ['A'], 1: ['UI'] }, note: '  ' },
+      { answers: { 0: ['A'], 1: ['UI'], 2: ['Hôm nay'], 3: ['A'] } },
+      { answers: { 0: ['C'], 1: ['UI'], 2: [] }, note: 'Ngày mai' },
+      { answers: { 0: 'A', 1: ['UI'], 2: ['Hôm nay'] } },
+    ]) {
+      expect((await answer(body)).status).toBe(400);
+    }
+    expect(await chat(`?conversationId=${other.id}`)).toEqual([card]);
+
+    const ticket = (await (await request('/ws-ticket', 'POST')).json()).ticket;
+    socket = new WebSocket(`${base.replace('http', 'ws')}/ws?ticket=${ticket}`, 'agenthub-v1');
+    const events: WsEvent[] = [];
+    socket.on('message', (data) => events.push(JSON.parse(data.toString()) as WsEvent));
+    await once(socket, 'open');
+    vi.spyOn(auth, 'verifyJwtDetailed').mockReturnValue({
+      ok: true,
+      payload: { sub: 'fake-device', name: 'Test', scope: 'remote', iat: 0, exp: 1 },
+    });
+
+    let finish!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      runLead.mockImplementationOnce(() => new Promise((done) => {
+        finish = () => done({ reply: 'Xong', sessionId: 'same-session' });
+        resolve();
+      }));
+    });
+    const busy = request('/chat', 'POST', { content: 'Đang xử lý', conversationId: other.id });
+    await ready;
+    const handleChat = vi.spyOn(orchestrator, 'handleLeadChat');
+    const text = 'Trả lời câu hỏi: Phương án → A\nTrả lời câu hỏi: Ưu tiên phần nào? → UI, API\nTrả lời câu hỏi: Khi nào? → Khác\nKhác: Ngày mai';
+    try {
+      const responses = await Promise.all([answer(valid, 'fake-remote-bearer'), answer(valid, 'fake-remote-bearer')]);
+      expect(responses.map(({ status }) => status).sort()).toEqual([200, 409]);
+      const { message } = await responses.find(({ ok }) => ok)!.json();
+      expect(message).toEqual({ ...card, answers: valid.answers, answerNote: 'Ngày mai', answeredAt: expect.any(String) });
+      expect(await chat(`?conversationId=${other.id}`)).toContainEqual(message);
+      await vi.waitFor(() => {
+        expect(events).toContainEqual(expect.objectContaining({ type: 'chat_message', conversationId: other.id, message }));
+      });
+      expect(handleChat).toHaveBeenCalledTimes(1);
+      expect(handleChat).toHaveBeenCalledWith(
+        text, expect.objectContaining({ scope: 'remote', deviceId: 'fake-device' }), [],
+        { mode: 'queue', conversationId: other.id },
+      );
+      expect(runLead).toHaveBeenCalledTimes(1);
+    } finally {
+      finish();
+      await busy;
+      await handleChat.mock.results[0]?.value;
+    }
+    expect(runLead).toHaveBeenLastCalledWith(expect.objectContaining({ userMessage: text, sessionId: 'same-session' }));
+    expect(await chat(`?conversationId=${other.id}`)).toContainEqual(expect.objectContaining({ role: 'user', content: text }));
+    expect(await chat()).toEqual([]);
+  });
+
   it('does not restore a deleted conversation when an in-flight Lead turn finishes', async () => {
     const { db } = await startServer();
     const other = await createConversation();

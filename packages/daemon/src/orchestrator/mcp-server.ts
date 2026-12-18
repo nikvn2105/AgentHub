@@ -84,6 +84,31 @@ export class LocalMcpServer {
     );
 
     server.registerTool(
+      'ask_user',
+      {
+        description: 'Hiển thị thẻ câu hỏi để người dùng chọn trong chat. Kết thúc lượt sau khi gọi công cụ này.',
+        inputSchema: z.strictObject({
+          questions: z.array(z.strictObject({
+            question: z.string().min(1).max(300).refine((value) => Boolean(value.trim())),
+            header: z.string().max(20).optional(),
+            options: z.array(z.strictObject({
+              label: z.string().min(1).max(60).refine((value) => Boolean(value.trim())),
+              description: z.string().max(200).optional(),
+            })).min(2).max(4).refine(
+              (options) => new Set(options.map(({ label }) => label.trim())).size === options.length,
+              'Các nhãn lựa chọn phải khác nhau.',
+            ),
+            multiSelect: z.boolean().optional(),
+          })).min(1).max(4),
+        }),
+      },
+      ({ questions }) => {
+        const message = this.orchestrator.askUser(questions, conversationId);
+        return textResult({ ok: true, messageId: message.id });
+      },
+    );
+
+    server.registerTool(
       'get_task_status',
       {
         description: 'Xem trạng thái hiện tại, review Critic và quota delta của một task.',

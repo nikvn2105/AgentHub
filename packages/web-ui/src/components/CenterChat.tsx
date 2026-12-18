@@ -62,6 +62,142 @@ import {
   useLiveClock,
 } from '../utils/agent-activity';
 
+function QuestionCard({ message }: { message: ChatMessage }) {
+  const groupId = useId();
+  const [selections, setSelections] = useState<Partial<Record<number, string[]>>>({});
+  const [note, setNote] = useState('');
+  const [sending, setSending] = useState(false);
+  const [saved, setSaved] = useState<ChatMessage>();
+  const [error, setError] = useState('');
+  const questions = message.questions ?? [];
+  const answered = message.answeredAt ? message : saved;
+  const usesNote = questions.some((_, index) => selections[index]?.length === 0);
+  const canSend = questions.every((_, index) => selections[index] !== undefined) &&
+    (!usesNote || Boolean(note.trim()));
+
+  async function submit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!canSend || sending || answered) return;
+    setSending(true);
+    setError('');
+    try {
+      const result = await apiRequest<{ message: ChatMessage }>(
+        `/api/chat/questions/${encodeURIComponent(message.id)}/answer`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ answers: selections, note: usesNote ? note.trim() : undefined }),
+        },
+      );
+      setSaved(result.message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Không gửi được câu trả lời.');
+    } finally {
+      setSending(false);
+    }
+  }
+
+  const optionClass = 'flex min-h-11 items-center gap-3 rounded-lg border border-hub-border px-3 py-2 cursor-pointer has-[:checked]:border-sky-500/70 has-[:checked]:bg-sky-500/10';
+  const inputClass = 'h-4 w-4 shrink-0 accent-sky-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-400';
+
+  return (
+    <form onSubmit={submit} className="space-y-4 break-words">
+      {questions.map(({ question, header, options, multiSelect }, index) => {
+        const selected = selections[index];
+        const answers = answered?.answers?.[index] ?? [];
+        const type = multiSelect ? 'checkbox' : 'radio';
+        const groupName = `${groupId}-${index}`;
+        return (
+          <fieldset key={index} disabled={sending} className="min-w-0 space-y-2">
+            <legend className="w-full pb-2 font-medium">
+              {header?.trim() && (
+                <span className="mb-1 inline-block max-w-full rounded-md bg-sky-500/15 px-2 py-0.5 text-xs text-sky-200">
+                  {header}
+                </span>
+              )}
+              <span className="block">{question}</span>
+            </legend>
+            {answered ? (
+              <ul className="space-y-1 text-sky-200">
+                {(answers.length ? answers : ['Khác']).map((label) => (
+                  <li key={label} className="flex items-start gap-2">
+                    <Check aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span className="min-w-0">{label}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <>
+                {options.map(({ label, description }) => (
+                  <label key={label} className={optionClass}>
+                    <input
+                      type={type}
+                      name={groupName}
+                      className={inputClass}
+                      checked={selected?.includes(label) ?? false}
+                      onChange={(event) => {
+                        let next = [label];
+                        if (multiSelect) {
+                          const current = selected ?? [];
+                          next = event.target.checked ? [...current, label] : current.filter((item) => item !== label);
+                        }
+                        setSelections({ ...selections, [index]: next.length ? next : undefined });
+                      }}
+                    />
+                    <span className="min-w-0">
+                      <span className="block">{label}</span>
+                      {description && <span className="block text-xs text-slate-300">{description}</span>}
+                    </span>
+                  </label>
+                ))}
+                <label className={optionClass}>
+                  <input
+                    type={type}
+                    name={groupName}
+                    className={inputClass}
+                    checked={selected?.length === 0}
+                    onChange={(event) => setSelections({ ...selections, [index]: event.target.checked ? [] : undefined })}
+                  />
+                  <span>Khác…</span>
+                </label>
+              </>
+            )}
+          </fieldset>
+        );
+      })}
+      {answered ? (
+        <div className="space-y-1">
+          {answered.answerNote && <p className="whitespace-pre-wrap text-slate-200">Khác: {answered.answerNote}</p>}
+          <p className="text-xs text-slate-400">Đã trả lời</p>
+        </div>
+      ) : (
+        <>
+          {usesNote && (
+            <label className="block text-sm text-slate-200">
+              Câu trả lời khác
+              <input
+                className="mt-1 min-h-11 w-full rounded-lg border border-hub-border bg-hub-bg px-3 text-base text-white"
+                value={note}
+                onChange={(event) => setNote(event.target.value)}
+                disabled={sending}
+                required
+              />
+            </label>
+          )}
+          {error && <p role="alert" className="text-sm text-rose-300">{error}</p>}
+          <button
+            type="submit"
+            aria-label="Gửi câu trả lời"
+            disabled={!canSend || sending}
+            className="min-h-11 w-full rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-500 disabled:opacity-50 sm:w-auto"
+          >
+            {sending ? 'Đang gửi…' : 'Gửi'}
+          </button>
+        </>
+      )}
+    </form>
+  );
+}
+
 export interface ApprovalCardProps {
   approval: ApprovalRequest;
   onResolve: (id: string, decision: 'approved' | 'rejected') => Promise<void>;
@@ -1517,7 +1653,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
               return { text, attachments: attachments.map((attachment) => ({ attachment })) };
             }
           })();
-          const actionClass = `inline-flex min-h-8 sm:min-h-6 items-center gap-1 px-1.5 rounded text-[10px] transition ${
+          const actionClass = `inline-flex ${msg.questions?.length ? 'min-h-11' : 'min-h-8 sm:min-h-6'} items-center gap-1 px-1.5 rounded text-[10px] transition ${
             isUser
               ? 'text-blue-100/80 hover:text-white hover:bg-blue-500/40'
               : 'text-slate-400 hover:text-slate-100 hover:bg-hub-bg/60'
@@ -1545,6 +1681,8 @@ export const CenterChat: React.FC<CenterChatProps> = ({
               )}
               <div
                 className={`group/message max-w-[88%] sm:max-w-[82%] rounded-2xl px-3.5 py-2.5 text-sm space-y-2 ${
+                  msg.questions?.length ? 'w-[32rem] min-w-0' : ''
+                } ${
                   isUser
                     ? 'bg-sky-600 text-white'
                     : tel?.isActive
@@ -1607,7 +1745,9 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                   </div>
                 )}
 
-                {isUser ? (
+                {msg.questions?.length ? (
+                  <QuestionCard message={msg} />
+                ) : isUser ? (
                   msg.content ? (
                     <div className="whitespace-pre-wrap text-xs sm:text-sm leading-relaxed">
                       {msg.content}
