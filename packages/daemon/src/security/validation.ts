@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { z } from 'zod';
 import {
   AgentProfile,
   AutonomyMode,
@@ -7,6 +8,13 @@ import {
   PoolStrategy,
   ReasoningEffort,
 } from '@agenthub/shared';
+
+export const assistantAskSchema = z.object({
+  text: z.string().trim().min(1).max(2000),
+  conversationId: z.string().trim().min(1).optional(),
+  voice: z.boolean().default(true),
+  waitMs: z.number().min(1000).max(300000).default(120000),
+});
 
 export const ALLOWED_CLI_BASENAMES = new Set([
   'codex',

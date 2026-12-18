@@ -487,12 +487,13 @@ export const App: React.FC = () => {
     content: string,
     attachments?: ChatAttachment[],
     mode?: 'queue' | 'steer',
+    voice?: boolean,
   ) => {
     if (!conversationId) return;
     try {
-      await apiRequest('/api/chat', {
+      return await apiRequest<{ leadMsg: ChatMessage; question?: ChatMessage }>('/api/chat', {
         method: 'POST',
-        body: JSON.stringify({ content, conversationId, attachments, mode }),
+        body: JSON.stringify({ content, conversationId, attachments, mode, voice }),
       });
     } catch (error: unknown) {
       if ((error as { status?: number })?.status !== 404) {

@@ -259,6 +259,7 @@ export const ROUTE_POLICIES: ReadonlyArray<RoutePolicy> = [
   { method: 'GET', pattern: '/api/chat', allowedScopes: ['admin', 'remote'], description: 'Read chat history' },
   { method: 'GET', pattern: '/api/chat/search', allowedScopes: ['admin', 'remote'], description: 'Search chat history' },
   { method: 'POST', pattern: '/api/chat', allowedScopes: ['admin', 'remote'], description: 'Send chat message to Lead' },
+  { method: 'POST', pattern: '/api/assistant/ask', allowedScopes: ['admin', 'remote'], description: 'Ask Lead for a spoken reply' },
   { method: 'POST', pattern: '/api/chat/questions/:messageId/answer', allowedScopes: ['admin', 'remote'], description: 'Answer Lead chat questions' },
   {
     method: 'POST',

@@ -7,6 +7,7 @@ import path from 'node:path';
 import type { DatabaseSync as NodeDatabaseSync } from 'node:sqlite';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { toSpokenText, type AssistantAskResult } from '@agenthub/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentHubDatabase, CURRENT_SCHEMA_VERSION } from '../src/db/database.js';
 import { CodexPoolManager } from '../src/agents/codex-pool.js';
@@ -181,6 +182,123 @@ describe('MCP SDK Streamable HTTP, Lead/Critic CLI, Permissions & Hard Limits', 
       runner,
     };
   }
+
+  function askAssistant(baseUrl: string, token: string, body: Record<string, unknown>) {
+    return fetch(`${baseUrl}/api/assistant/ask`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  }
+
+  function finishLead(callbacks: ProcessCallbacks, text: string) {
+    callbacks.onStdout(JSON.stringify({
+      type: 'item.completed', item: { type: 'agent_message', text },
+    }));
+    callbacks.onExit(0, null);
+  }
+
+  it('creates the assistant conversation and returns each queued caller its own Lead reply', async () => {
+    const { ctx, baseUrl, runner } = await startTestServer();
+    const queued: ProcessCallbacks[] = [];
+    runner.responder = (_req, callbacks) => { queued.push(callbacks); };
+    ctx.db.saveSettings({ ...ctx.db.getSettings(), leadAgentId: 'codex-1' });
+    vi.spyOn(ctx.quota, 'preCheck').mockRejectedValue(new Error('No quota probe in this test'));
+    const handleChat = vi.spyOn(ctx.orchestrator, 'handleLeadChat');
+    const first = askAssistant(baseUrl, ctx.localAdminToken, { text: '  Lượt một  ' });
+    await vi.waitFor(() => expect(queued).toHaveLength(1));
+    const second = askAssistant(baseUrl, ctx.localAdminToken, { text: 'Lượt hai', voice: false });
+    try {
+      await vi.waitFor(() => expect(handleChat).toHaveBeenCalledTimes(2));
+      expect(queued).toHaveLength(1);
+      expect(ctx.db.getConversation('assistant')?.title).toBe('Trợ lý giọng nói');
+      expect(ctx.db.listChatMessages(10, undefined, 'assistant')[0]).toMatchObject({ content: 'Lượt một', source: 'voice' });
+      // An uncorrelated question in this conversation must not settle either HTTP request.
+      ctx.orchestrator.askUser([{ question: 'Câu hỏi cũ?', options: [{ label: 'Có' }, { label: 'Không' }] }], 'assistant');
+      finishLead(queued[0], '**Đã xong lượt một.**');
+      await vi.waitFor(() => expect(queued).toHaveLength(2));
+      finishLead(queued[1], 'Đã xong lượt hai.');
+      const responses = await Promise.all([first, second]);
+      expect(responses.map((response) => response.status)).toEqual([200, 200]);
+      const replies = await Promise.all(responses.map((response) => response.json() as Promise<AssistantAskResult>));
+      expect(replies.map(({ reply, spokenReply, pending }) => ({ reply, spokenReply, pending }))).toEqual([
+        { reply: '**Đã xong lượt một.**', spokenReply: 'Đã xong lượt một.', pending: false },
+        { reply: 'Đã xong lượt hai.', spokenReply: 'Đã xong lượt hai.', pending: false },
+      ]);
+      for (const reply of replies) expect(ctx.db.getChatMessage(reply.messageId!)?.content).toBe(reply.reply);
+      expect(runner.spawned[0].stdin).toContain('Chế độ trả lời bằng giọng nói');
+      expect(runner.spawned[1].stdin).not.toContain('Chế độ trả lời bằng giọng nói');
+    } finally {
+      for (const callbacks of queued) callbacks.onExit(0, null);
+    }
+  });
+
+  it('returns pending after the wait expires and saves the reply when Lead finishes', async () => {
+    const { ctx, baseUrl, runner } = await startTestServer();
+    ctx.db.saveSettings({ ...ctx.db.getSettings(), leadAgentId: 'codex-1' });
+    vi.spyOn(ctx.quota, 'preCheck').mockRejectedValue(new Error('No quota probe in this test'));
+    let complete: ProcessCallbacks | undefined;
+    runner.responder = (_req, callbacks) => { complete = callbacks; };
+    const response = await askAssistant(baseUrl, ctx.localAdminToken, { text: 'Chờ xử lý', waitMs: 1000 });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      reply: '', spokenReply: 'Em vẫn đang xử lý, xong sẽ báo trong AgentHub.', messageId: null, pending: true,
+    });
+    await vi.waitFor(() => expect(complete).toBeDefined());
+    finishLead(complete!, 'Đã xử lý xong.');
+    await vi.waitFor(() => expect(ctx.db.listChatMessages(10, undefined, 'assistant')).toContainEqual(
+      expect.objectContaining({ role: 'lead', content: 'Đã xử lý xong.' }),
+    ));
+  });
+
+  it('returns the MCP question and options while its own Lead turn is still running', async () => {
+    const { ctx, baseUrl, runner } = await startTestServer();
+    ctx.db.saveSettings({ ...ctx.db.getSettings(), leadAgentId: 'codex-1' });
+    vi.spyOn(ctx.quota, 'preCheck').mockRejectedValue(new Error('No quota probe in this test'));
+    let complete: ProcessCallbacks | undefined;
+    runner.responder = (_req, callbacks) => { complete = callbacks; };
+    const response = askAssistant(baseUrl, ctx.localAdminToken, { text: 'Hỏi lại nếu cần', waitMs: 3000 });
+    const client = new Client({ name: 'assistant-test', version: '1.0.0' });
+    try {
+      await vi.waitFor(() => expect(complete).toBeDefined());
+      const urlArg = runner.spawned[0].args.find((arg) => arg.startsWith('mcp_servers.agenthub.url='))!;
+      const url = new URL(JSON.parse(urlArg.slice(urlArg.indexOf('=') + 1)));
+      await client.connect(new StreamableHTTPClientTransport(url, {
+        requestInit: { headers: { Authorization: `Bearer ${ctx.agentToken}` } },
+      }));
+      await client.callTool({ name: 'ask_user', arguments: {
+        questions: [{ question: 'Anh muốn mở tệp nào?', options: [{ label: 'A' }, { label: 'B' }, { label: 'C' }] }],
+      } });
+      const result = await (await response).json() as AssistantAskResult;
+      expect(result).toMatchObject({
+        reply: 'Anh muốn mở tệp nào?', spokenReply: 'Anh muốn mở tệp nào? Anh chọn: A, B hay C?', pending: true,
+      });
+      expect(ctx.db.getChatMessage(result.messageId!)?.questions).toHaveLength(1);
+      expect(ctx.orchestrator.getTaskStatus(runner.spawned[0].taskId)?.status).toBe('running');
+    } finally {
+      if (complete) finishLead(complete, 'Đang đợi câu trả lời.');
+      await response;
+      await client.close();
+    }
+  });
+
+  it('applies chat RBAC and validates assistant input before creating a conversation', async () => {
+    const { ctx, baseUrl } = await startTestServer();
+    expect((await askAssistant(baseUrl, ctx.agentToken, { text: '/help' })).status).toBe(403);
+    expect((await askAssistant(baseUrl, 'viewer', { text: '/help' })).status).toBe(401);
+    for (const body of [{ text: '  ' }, { text: 'a'.repeat(2001) }, { text: '/help', waitMs: 999 }]) {
+      expect((await askAssistant(baseUrl, ctx.localAdminToken, body)).status).toBe(400);
+    }
+    expect(ctx.db.getConversation('assistant')).toBeUndefined();
+    const pairing = await ctx.auth.createPairingSession(baseUrl);
+    const paired = ctx.auth.exchangePairingCode(pairing.code, 'Siri test', 'Shortcuts', '127.0.0.1');
+    if (!paired.ok) throw new Error('Test pairing failed');
+    const conversationId = ctx.db.defaultConversationId();
+    const response = await askAssistant(baseUrl, paired.token, { text: '/help', conversationId });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ pending: false, spokenReply: expect.stringContaining('/help') });
+    expect(ctx.db.listChatMessages(10, undefined, conversationId)).toContainEqual(expect.objectContaining({ content: '/help', source: 'voice' }));
+  });
 
   it('completes standard MCP SDK handshake (initialize -> 202 initialized -> ping -> tools/list -> tools/call) and enforces auth + Origin', async () => {
     const { ctx, mcpUrl, baseUrl } = await startTestServer();
@@ -933,5 +1051,33 @@ describe('MCP SDK Streamable HTTP, Lead/Critic CLI, Permissions & Hard Limits', 
     releaseExec();
     await waitForTaskDone(ctx.orchestrator, execTaskId);
     expect(ctx.orchestrator.getTaskStatus(execTaskId)?.status).toBe('completed');
+  });
+});
+
+describe('Vietnamese spoken replies', () => {
+  it('strips Markdown, links, emoji and tables and announces code blocks', () => {
+    const markdown = [
+      '## Xin chào 👋',
+      '',
+      '- Mở [tài liệu](https://example.com/t%C3%A0i-li%E1%BB%87u) và chạy `npm test`.',
+      '',
+      '```powershell',
+      'Get-ChildItem',
+      '```',
+      '',
+      '| Tên | Số |',
+      '| --- | ---: |',
+      '| RAM | 16 GB |',
+      '',
+      '> **Đã xong!** 🇻🇳',
+    ].join('\n');
+    expect(toSpokenText(markdown)).toBe('Xin chào Mở tài liệu và chạy npm test. Em đã gửi đoạn mã trong AgentHub. Đã xong!');
+  });
+
+  it('limits long replies at a sentence boundary', () => {
+    const sentence = 'ZiK đã mở tài liệu anh yêu cầu. ';
+    const spoken = toSpokenText(sentence.repeat(30));
+    expect(spoken.length).toBeLessThanOrEqual(600);
+    expect(spoken).toBe(`${sentence.repeat(17).trimEnd()}… Chi tiết trong AgentHub.`);
   });
 });

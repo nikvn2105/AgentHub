@@ -367,6 +367,7 @@ export interface ChatMessage {
   role: 'user' | 'lead' | 'system';
   agentId: string | null;
   content: string;
+  source?: 'voice';
   attachments?: ChatAttachment[];
   questions?: ChatQuestion[];
   answers?: Record<number, string[]>;
@@ -375,6 +376,13 @@ export interface ChatMessage {
   taskId?: string | null;
   approvalId?: string | null;
   createdAt: string;
+}
+
+export interface AssistantAskResult {
+  reply: string;
+  spokenReply: string;
+  messageId: string | null;
+  pending: boolean;
 }
 
 export interface ChatSearchMatch {

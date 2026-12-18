@@ -12,9 +12,12 @@ import { z } from 'zod';
 import {
   AgentProfile,
   ApplyResultMode,
+  AssistantAskResult,
   ChatAttachment,
+  ChatMessage,
   HubSettings,
   TaskUrgency,
+  toSpokenReply,
   WorktreeBaseStrategy,
   WsEvent,
 } from '@agenthub/shared';
@@ -82,6 +85,7 @@ import {
   createAuthorizationMiddleware,
 } from '../security/rbac.js';
 import {
+  assistantAskSchema,
   clampHandoffLoops,
   validateProfilePayload,
   validateSettingsPatch,
@@ -1508,17 +1512,72 @@ export async function createAgentHubServer(
       return;
     }
     const mode = req.body?.mode === 'steer' ? 'steer' : 'queue';
+    const voice = req.body?.voice === true;
+    let question: ChatMessage | undefined;
     try {
       const result = await orchestrator.handleLeadChat(
         content,
         chatAuthContext(req),
         verifiedAttachments,
-        { mode, conversationId },
+        {
+          mode,
+          conversationId,
+          ...(voice ? {
+            source: 'voice',
+            spoken: true,
+            onQuestion: (message: ChatMessage) => { question ??= message; },
+          } : {}),
+        },
       );
-      res.json(result);
+      res.json(question ? { ...result, question } : result);
     } catch (err: unknown) {
       res.status(db.getConversation(conversationId) ? 500 : 404)
         .json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/assistant/ask', async (req: AuthenticatedRequest, res: Response<AssistantAskResult | { error: string }>) => {
+    const parsed = assistantAskSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Yêu cầu giọng nói không hợp lệ.' });
+      return;
+    }
+    const { text, voice, waitMs, conversationId = 'assistant' } = parsed.data;
+    if (!db.getConversation(conversationId)) {
+      if (conversationId !== 'assistant') {
+        res.status(404).json({ error: 'Không tìm thấy cuộc trò chuyện.' });
+        return;
+      }
+      const conversation = db.createConversation('Trợ lý giọng nói', conversationId);
+      broadcast({ type: 'conversation_updated', conversation });
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const message = await new Promise<ChatMessage | null>((resolve, reject) => {
+        timer = setTimeout(() => resolve(null), waitMs);
+        void orchestrator.handleLeadChat(text, chatAuthContext(req), [], {
+          mode: 'queue',
+          conversationId,
+          source: 'voice',
+          spoken: voice,
+          onQuestion: resolve,
+        }).then(({ leadMsg }) => resolve(leadMsg), (err: unknown) => {
+          if (res.headersSent) logger.error({ err, conversationId }, 'Lead assistant reply failed');
+          reject(err);
+        });
+      });
+      res.json({
+        reply: message?.content ?? '',
+        spokenReply: message ? toSpokenReply(message) : 'Em vẫn đang xử lý, xong sẽ báo trong AgentHub.',
+        messageId: message?.id ?? null,
+        pending: !message || Boolean(message.questions?.length),
+      });
+    } catch (err: unknown) {
+      res.status(db.getConversation(conversationId) ? 500 : 404)
+        .json({ error: err instanceof Error ? err.message : String(err) });
+    } finally {
+      clearTimeout(timer);
     }
   });
 

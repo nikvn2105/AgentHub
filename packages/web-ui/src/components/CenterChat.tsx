@@ -49,6 +49,7 @@ import {
   REASONING_EFFORT_OPTIONS,
   ReasoningEffort,
   TaskRecord,
+  toSpokenReply,
 } from '@agenthub/shared';
 import { apiRequest, loadTaskDiffFiles, uploadMediaFile } from '../api/client';
 import { AgentAvatar } from './AgentAvatar';
@@ -420,7 +421,8 @@ interface CenterChatProps {
     content: string,
     attachments?: ChatAttachment[],
     mode?: 'queue' | 'steer',
-  ) => Promise<void>;
+    voice?: boolean,
+  ) => Promise<{ leadMsg: ChatMessage; question?: ChatMessage } | undefined>;
   onCreateProject: (name: string) => Promise<void>;
   onUpdateSettings: (patch: Partial<HubSettings>) => Promise<void>;
   onResolveApproval: (id: string, decision: 'approved' | 'rejected') => Promise<void>;
@@ -504,6 +506,20 @@ interface ChatSpeechRecognition {
   start(): void;
   stop(): void;
   abort(): void;
+}
+
+const HANDS_FREE_LABELS = {
+  idle: 'Đang nghỉ',
+  listening: 'Đang nghe',
+  waiting: 'Đang chờ ZiK',
+  speaking: 'Đang đọc',
+};
+
+interface HandsFreeSession {
+  timer?: number;
+  utterance?: SpeechSynthesisUtterance;
+  interrupt?: () => void;
+  errors: number;
 }
 
 const SLASH_COMMAND_SUGGESTIONS: Array<{
@@ -634,19 +650,185 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   const [listening, setListening] = useState(false);
   const [interimSpeech, setInterimSpeech] = useState('');
   const [speechError, setSpeechError] = useState<string | null>(null);
+  const [speechHint, setSpeechHint] = useState<string | null>(null);
+  const [handsFreeState, setHandsFreeState] = useState<keyof typeof HANDS_FREE_LABELS>('idle');
+  const [handsFreePreferred, setHandsFreePreferred] = useState(() => {
+    try {
+      return localStorage.getItem('agenthub:handsfree') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const handsFreeRef = useRef<HandsFreeSession | null>(null);
   const speechWindow = window as Window & {
     SpeechRecognition?: new () => ChatSpeechRecognition;
     webkitSpeechRecognition?: new () => ChatSpeechRecognition;
   };
   const SpeechRecognition = speechWindow.SpeechRecognition || speechWindow.webkitSpeechRecognition;
 
-  useEffect(() => () => {
+  const releaseSpeech = () => {
+    const session = handsFreeRef.current;
+    handsFreeRef.current = null;
+    window.clearTimeout(session?.timer);
     const recognition = recognitionRef.current;
     recognitionRef.current = null;
     recognition?.abort();
-  }, []);
+    if (session?.utterance) window.speechSynthesis.cancel();
+  };
+
+  useEffect(() => releaseSpeech, []);
+
+  const saveHandsFreePreference = (enabled: boolean) => {
+    setHandsFreePreferred(enabled);
+    try {
+      localStorage.setItem('agenthub:handsfree', String(enabled));
+    } catch {
+      // The current session still works when storage is unavailable.
+    }
+  };
+
+  const stopHandsFree = () => {
+    releaseSpeech();
+    saveHandsFreePreference(false);
+    setHandsFreeState('idle');
+    setInterimSpeech('');
+  };
+
+  const toggleHandsFree = () => {
+    if (handsFreeRef.current) {
+      stopHandsFree();
+      return;
+    }
+    if (!SpeechRecognition) return;
+    releaseSpeech();
+    setListening(false);
+    setInterimSpeech('');
+    setSpeechError(null);
+    saveHandsFreePreference(true);
+
+    const recognition = new SpeechRecognition();
+    recognition.lang = 'vi-VN';
+    recognition.interimResults = true;
+    recognition.continuous = false;
+    const session: HandsFreeSession = { errors: 0 };
+    handsFreeRef.current = session;
+    const isActive = () => handsFreeRef.current === session;
+    const synth = window.speechSynthesis;
+    if (synth && typeof SpeechSynthesisUtterance !== 'undefined') {
+      // Safari requires a gesture to start speech. Prime it here and retain this utterance.
+      session.utterance = new SpeechSynthesisUtterance('ZiK');
+      session.utterance.lang = 'vi-VN';
+      session.utterance.volume = 0;
+      synth.speak(session.utterance);
+    }
+
+    let transcript = '';
+    const listen = () => {
+      if (!isActive()) return;
+      transcript = '';
+      recognitionRef.current = recognition;
+      setHandsFreeState('listening');
+      try {
+        recognition.start();
+      } catch {
+        retry('Không thể bật micro.');
+      }
+    };
+    const listenAgain = (delay = 500) => {
+      window.clearTimeout(session.timer);
+      session.timer = window.setTimeout(listen, delay);
+    };
+    const retry = (message: string) => {
+      if (!isActive()) return;
+      recognitionRef.current = null;
+      setInterimSpeech('');
+      session.errors += 1;
+      setSpeechError(session.errors >= 3 ? `${message} Đã dừng chế độ rảnh tay.` : message);
+      if (session.errors >= 3) stopHandsFree();
+      else listenAgain(session.errors * 1000);
+    };
+    const speak = (text: string) => {
+      const voice = synth?.getVoices().find((item) => /^vi(?:[-_]|$)/i.test(item.lang));
+      const utterance = session.utterance;
+      if (!text || !voice || !utterance) session.errors = 0;
+      if (!text) return listenAgain();
+      if (!voice || !utterance) {
+        try {
+          if (localStorage.getItem('agenthub:handsfree-no-vietnamese-voice')) return listenAgain();
+          localStorage.setItem('agenthub:handsfree-no-vietnamese-voice', 'true');
+        } catch {
+          // Still show the hint when storage is unavailable.
+        }
+        setSpeechHint('Máy này chưa có giọng đọc tiếng Việt — vẫn nghe được, chỉ không đọc to.');
+        return listenAgain();
+      }
+      const finish = (error?: string) => {
+        if (!isActive() || !session.interrupt) return;
+        session.interrupt = undefined;
+        utterance.onend = utterance.onerror = null;
+        if (error) retry(error);
+        else {
+          session.errors = 0;
+          setSpeechError(null);
+          listenAgain();
+        }
+      };
+      synth.cancel();
+      utterance.text = text;
+      utterance.voice = voice;
+      utterance.volume = 1;
+      utterance.onend = () => finish();
+      utterance.onerror = () => finish('Không thể đọc lời đáp.');
+      session.interrupt = () => {
+        finish();
+        synth.cancel();
+      };
+      setHandsFreeState('speaking');
+      session.timer = window.setTimeout(() => {
+        finish('Không thể đọc lời đáp.');
+        synth.cancel();
+      }, 60_000);
+      synth.speak(utterance);
+    };
+
+    recognition.onresult = ({ results }) => {
+      if (!isActive() || recognitionRef.current !== recognition) return;
+      const parts = Array.from(results);
+      transcript = parts.filter((part) => part.isFinal).map((part) => part[0].transcript).join(' ').trim();
+      setInterimSpeech(parts.map((part) => part[0].transcript).join(' '));
+    };
+    recognition.onerror = ({ error }) => {
+      if (recognitionRef.current !== recognition) return;
+      retry(error === 'not-allowed' || error === 'service-not-allowed'
+        ? 'Micro chưa được cấp quyền.'
+        : error === 'no-speech' ? 'Không nghe thấy giọng nói.' : 'Không thể nhận giọng nói.');
+    };
+    recognition.onend = () => {
+      if (!isActive() || recognitionRef.current !== recognition) return;
+      recognitionRef.current = null;
+      setInterimSpeech('');
+      if (!transcript) return listenAgain(1000);
+      if (/^(?:dừng|thôi|tắt)$/i.test(transcript.normalize('NFC').replace(/[\p{P}\s]+$/u, ''))) {
+        stopHandsFree();
+        return;
+      }
+      setHandsFreeState('waiting');
+      void sendTextNow(transcript, [], 'queue', true).then((message) => {
+        if (!isActive()) return;
+        if (!message) return retry('Không nhận được lời đáp từ ZiK.');
+        setSpeechError(null);
+        speak(toSpokenReply(message));
+      }).catch(() => retry('Không thể gửi câu hỏi cho ZiK.'));
+    };
+    listen();
+  };
 
   const toggleSpeech = () => {
+    if (handsFreeRef.current) {
+      if (handsFreeRef.current.interrupt) handsFreeRef.current.interrupt();
+      else stopHandsFree();
+      return;
+    }
     if (recognitionRef.current) {
       inputRef.current?.focus();
       recognitionRef.current.stop();
@@ -1010,10 +1192,11 @@ export const CenterChat: React.FC<CenterChatProps> = ({
     text: string,
     overrideAttachments?: Array<{ attachment: ChatAttachment; previewUrl?: string }>,
     overrideMode?: 'steer' | 'queue',
+    voice = false,
   ) => {
     const currentAttachments = overrideAttachments ?? pendingAttachments;
-    if ((!text && currentAttachments.length === 0) || uploadingFiles) return;
-    if (!overrideAttachments && recognitionRef.current) {
+    if ((!text && currentAttachments.length === 0) || (!voice && uploadingFiles)) return;
+    if (!overrideAttachments && recognitionRef.current && !handsFreeRef.current) {
       const recognition = recognitionRef.current;
       recognitionRef.current = null;
       recognition.abort();
@@ -1022,7 +1205,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
     }
     const effectiveMode = overrideMode ?? followUpMode;
     const isReadOnlySlash = /^\/(?:help|quota|status|pc|diff|skills)\b/i.test(text.trim());
-    if (isLeadBusy && effectiveMode === 'queue' && !isReadOnlySlash) {
+    if (!voice && isLeadBusy && effectiveMode === 'queue' && !isReadOnlySlash) {
       // Queue message instead of interrupting when user prefers Queue mode
       const queueId = `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       setQueuedMessages((prev) => [...prev, { id: queueId, text, attachments: currentAttachments }]);
@@ -1044,15 +1227,18 @@ export const CenterChat: React.FC<CenterChatProps> = ({
     inFlightCountRef.current += 1;
     setSending(true);
     try {
-      await onSendChat(
+      const result = await onSendChat(
         text,
         currentAttachments.map((item) => item.attachment),
         sendMode,
+        voice || undefined,
       );
       for (const item of currentAttachments) {
         if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
       }
-    } catch {
+      return result?.question ?? result?.leadMsg;
+    } catch (error) {
+      if (voice) throw error;
       if (!overrideAttachments) {
         setInput((cur) => (cur ? cur : text));
         setPendingAttachments(currentAttachments);
@@ -1750,6 +1936,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                 ) : isUser ? (
                   msg.content ? (
                     <div className="whitespace-pre-wrap text-xs sm:text-sm leading-relaxed">
+                      {msg.source === 'voice' && <Mic role="img" aria-label="Gửi bằng giọng nói" className="mr-1 inline size-3 align-[-1px]" />}
                       {msg.content}
                     </div>
                   ) : null
@@ -2400,14 +2587,13 @@ export const CenterChat: React.FC<CenterChatProps> = ({
               <button
                 type="button"
                 onClick={toggleSpeech}
-                aria-pressed={listening}
-                aria-label={listening ? 'Dừng nhập bằng giọng nói' : 'Nhập bằng giọng nói'}
-                title={listening ? 'Dừng nhập bằng giọng nói' : 'Nhập bằng giọng nói'}
-                className={`size-11 rounded-xl shrink-0 flex items-center justify-center transition focus-visible:outline-sky-400 md:size-8 ${
-                  listening ? 'bg-rose-500/20 text-rose-300' : 'text-zinc-400 hover:text-sky-300 hover:bg-hub-bg'
+                aria-pressed={listening || handsFreeState === 'listening'}
+                aria-label={handsFreeState === 'speaking' ? 'Ngắt lời ZiK' : handsFreeState !== 'idle' ? 'Dừng rảnh tay' : listening ? 'Dừng nhập bằng giọng nói' : 'Nhập bằng giọng nói'}
+                className={`size-11 rounded-xl shrink-0 flex items-center justify-center transition focus-visible:outline-sky-400 ${
+                  listening || handsFreeState === 'listening' ? 'bg-rose-500/20 text-rose-300' : 'text-zinc-400 hover:text-sky-300 hover:bg-hub-bg'
                 }`}
               >
-                {listening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                {listening || handsFreeState === 'listening' ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
               </button>
             )}
             <button
@@ -2453,7 +2639,22 @@ export const CenterChat: React.FC<CenterChatProps> = ({
               </span>
             </button>
           </div>
+          {SpeechRecognition && (
+            <div className="flex items-center gap-2 px-2 text-xs">
+              <button
+                type="button"
+                onClick={toggleHandsFree}
+                aria-label="Chế độ rảnh tay"
+                aria-pressed={handsFreeState !== 'idle'}
+                className={`min-h-11 rounded-lg px-2 focus-visible:outline-sky-400 ${handsFreeState !== 'idle' ? 'bg-sky-500/15 text-sky-300' : 'text-zinc-400 hover:text-sky-300'}`}
+              >
+                {handsFreePreferred && handsFreeState === 'idle' ? 'Tiếp tục rảnh tay' : 'Rảnh tay'}
+              </button>
+              <span role="status" aria-live="polite" className="text-zinc-400">{HANDS_FREE_LABELS[handsFreeState]}</span>
+            </div>
+          )}
           {interimSpeech && <p className="px-2 pt-1 text-xs italic text-zinc-400">{interimSpeech}</p>}
+          {speechHint && <p role="status" className="px-2 pt-1 text-xs text-zinc-400">{speechHint}</p>}
           {speechError && <p role="alert" className="px-2 pt-1 text-xs text-rose-300">{speechError}</p>}
         </form>
       </div>

@@ -58,6 +58,14 @@ import { TaskSemaphore } from './task-semaphore.js';
 
 export type WsBroadcaster = (event: WsEvent) => void;
 
+interface LeadChatOptions {
+  mode?: 'queue' | 'steer';
+  conversationId?: string;
+  source?: 'voice';
+  spoken?: boolean;
+  onQuestion?: (message: ChatMessage) => void;
+}
+
 export interface DispatchTaskInput {
   title: string;
   prompt: string;
@@ -133,6 +141,7 @@ export class LeadOrchestrator {
   private leadWakeTimer: NodeJS.Timeout | null = null;
   private consecutiveAutoWakeups = new Map<string, number>();
   private chatTurns = new Map<string, Promise<unknown>>();
+  private leadQuestionListeners = new Map<string, (message: ChatMessage) => void>();
   private chatQueue = new AbortController();
   private readonly maxConsecutiveAutoWakeups = 4;
   private readonly logBuffer: TaskLogBuffer;
@@ -191,9 +200,9 @@ export class LeadOrchestrator {
     return saved;
   }
 
-  askUser(questions: ChatQuestion[], conversationId = this.db.defaultConversationId()): ChatMessage {
+  askUser(questions: ChatQuestion[], conversationId = this.db.defaultConversationId(), leadTaskId?: string): ChatMessage {
     if (!this.db.getConversation(conversationId)) throw new Error('Không tìm thấy cuộc trò chuyện.');
-    return this.postChatMessage({
+    const message = this.postChatMessage({
       id: `msg_${crypto.randomBytes(6).toString('hex')}`,
       conversationId,
       role: 'lead',
@@ -202,6 +211,10 @@ export class LeadOrchestrator {
       questions,
       createdAt: new Date().toISOString(),
     });
+    if (leadTaskId && this.activeTaskRecords.get(leadTaskId)?.conversationId === conversationId) {
+      this.leadQuestionListeners.get(leadTaskId)?.(message);
+    }
+    return message;
   }
 
   private streamChatMessage(conversationId: string, message: ChatMessage): void {
@@ -1863,9 +1876,10 @@ export class LeadOrchestrator {
     return this.enqueueChatTurn(conversationId, () => this.compactConversation(conversationId));
   }
 
-  private conversationMcpUrl(conversationId: string): string {
+  private conversationMcpUrl(conversationId: string, leadTaskId?: string): string {
     const url = new URL(this.getMcpUrl());
     url.searchParams.set('conversationId', conversationId);
+    if (leadTaskId) url.searchParams.set('leadTaskId', leadTaskId);
     return url.href;
   }
 
@@ -2299,6 +2313,7 @@ export class LeadOrchestrator {
     taskTitle: string;
     imagePaths: string[];
     userMsgId?: string;
+    onQuestion?: (message: ChatMessage) => void;
   }): Promise<{
     leadMsgId: string;
     leadMsgCreatedAt: string;
@@ -2355,6 +2370,7 @@ export class LeadOrchestrator {
       completedAt: null,
     };
     this.activeTaskRecords.set(leadTask.id, leadTask);
+    if (params.onQuestion) this.leadQuestionListeners.set(leadTask.id, params.onQuestion);
     this.db.upsertTask(leadTask);
     this.broadcast({ type: 'task_updated', task: leadTask });
 
@@ -2435,7 +2451,7 @@ export class LeadOrchestrator {
             leadProfile,
             userMessage: turnPrompt,
             sessionId: existingSessionId,
-            mcpUrl: this.conversationMcpUrl(conversationId),
+            mcpUrl: this.conversationMcpUrl(conversationId, params.onQuestion ? leadTask.id : undefined),
             agentToken: this.agentToken,
             cwd,
             runner: this.runner,
@@ -2545,7 +2561,11 @@ export class LeadOrchestrator {
       }
     })();
     this.activeTasks.set(leadTask.id, execution);
-    await execution;
+    try {
+      await execution;
+    } finally {
+      this.leadQuestionListeners.delete(leadTask.id);
+    }
 
     if (leadSessionId && this.db.getConversation(conversationId)) {
       this.db.setLeadSession(leadProfile.id, conversationId, leadSessionId);
@@ -2588,7 +2608,7 @@ export class LeadOrchestrator {
     userMessage: string,
     authContext?: SlashChatAuthContext,
     attachments: ChatAttachment[] = [],
-    options?: { mode?: 'queue' | 'steer'; conversationId?: string },
+    options?: LeadChatOptions,
   ): Promise<{
     userMsg: ChatMessage;
     leadMsg: ChatMessage;
@@ -2600,7 +2620,7 @@ export class LeadOrchestrator {
     const steeredActiveTurn = options?.mode === 'steer' && !isReadOnlySlash
       ? await this.steerActiveLeadTurns(conversationId)
       : false;
-    const run = () => this.processLeadChat(conversationId, userMessage, authContext, attachments, steeredActiveTurn);
+    const run = () => this.processLeadChat(conversationId, userMessage, authContext, attachments, steeredActiveTurn, options);
     if (isReadOnlySlash || /^\/stop\b/i.test(userMessage.trim())) return run();
     return this.enqueueChatTurn(conversationId, run);
   }
@@ -2611,6 +2631,7 @@ export class LeadOrchestrator {
     authContext: SlashChatAuthContext | undefined,
     attachments: ChatAttachment[],
     steeredActiveTurn: boolean,
+    options: LeadChatOptions = {},
   ) {
     if (!this.db.getConversation(conversationId)) throw new Error('Không tìm thấy cuộc trò chuyện.');
     this.consecutiveAutoWakeups.delete(conversationId);
@@ -2627,6 +2648,7 @@ export class LeadOrchestrator {
       role: 'user',
       agentId: null,
       content: displayUserContent,
+      ...(options.source ? { source: options.source } : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
       createdAt: new Date().toISOString(),
     });
@@ -2722,10 +2744,13 @@ export class LeadOrchestrator {
       const turn = await this.runLeadTurn({
         conversationId,
         leadProfile,
-        prompt: effectiveUserMessage,
+        prompt: options.spoken
+          ? `[Chế độ trả lời bằng giọng nói: Bạn là ZiK. Trả lời bằng tối đa 3 câu tiếng Việt ngắn. Chỉ dùng Markdown, danh sách hoặc mã khi người dùng yêu cầu. Hãy thực hiện thao tác được phép ngay khi đủ điều kiện thay vì chỉ mô tả.]\n\n${effectiveUserMessage}`
+          : effectiveUserMessage,
         taskTitle: `Lead: ${userMessage.replace(/\s+/g, ' ').trim().slice(0, 60)}`,
         imagePaths,
         userMsgId: userMsg.id,
+        onQuestion: options.onQuestion,
       });
       leadMsgId = turn.leadMsgId;
       leadMsgCreatedAt = turn.leadMsgCreatedAt;

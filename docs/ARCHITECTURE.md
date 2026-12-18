@@ -1,5 +1,7 @@
 # Kiến trúc hệ thống AgentHub
 
+Xem [hướng dẫn trợ lý ZiK](VOICE_ASSISTANT.md) để dùng chat rảnh tay hoặc gọi ZiK qua Siri.
+
 ## 1. Cấu trúc Monorepo
 
 ```text

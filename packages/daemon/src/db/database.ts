@@ -850,8 +850,7 @@ export class AgentHubDatabase {
     return String(row?.id ?? DEFAULT_CONVERSATION_ID);
   }
 
-  createConversation(title = NEW_CONVERSATION_TITLE): Conversation {
-    const id = randomUUID();
+  createConversation(title = NEW_CONVERSATION_TITLE, id: string = randomUUID()): Conversation {
     const now = new Date().toISOString();
     this.run('INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)', [id, title, now, now]);
     return { id, title, createdAt: now, updatedAt: now };
