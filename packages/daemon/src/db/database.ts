@@ -637,7 +637,7 @@ export class AgentHubDatabase {
 
   listActiveTasks(): TaskRecord[] {
     const rows = this.queryAll(
-      "SELECT data_json FROM tasks WHERE status IN ('running', 'fixing', 'reviewing')",
+      "SELECT data_json FROM tasks WHERE status IN ('queued', 'running', 'fixing', 'reviewing')",
     );
     return rows.map((r) => JSON.parse(String(r.data_json)) as TaskRecord);
   }

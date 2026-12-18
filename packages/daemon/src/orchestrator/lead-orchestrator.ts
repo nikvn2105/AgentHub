@@ -46,6 +46,7 @@ import {
   detectRateLimitOnExit,
   detectStructuredRateLimit,
   parseContextUsageLine,
+  withoutExpiredQuotaWindows,
 } from '../quota/parsers.js';
 import { clampHandoffLoops } from '../security/validation.js';
 import { validateWorkspaceRepoPath } from '../security/workspace-guard.js';
@@ -112,9 +113,16 @@ function issueSignature(issues: CriticReview['issues']): string {
     .join('|');
 }
 
+function getDeferrableReset(resetAt?: string | null): number | null {
+  const resetMs = Date.parse(resetAt ?? '');
+  const delay = resetMs - Date.now();
+  return delay > 0 && delay <= 24 * 60 * 60_000 ? resetMs : null;
+}
+
 export class LeadOrchestrator {
   private activeTasks = new Map<string, Promise<void>>();
   private activeTaskRecords = new Map<string, TaskRecord>();
+  private deferredQuotaCancels = new Map<string, () => void>();
   private killedTaskIds = new Set<string>();
   private steeredLeadTaskIds = new Set<string>();
   private leadTrackedTasks = new Map<string, string>();
@@ -276,23 +284,25 @@ export class LeadOrchestrator {
   private async resolveExecutor(
     target: string,
     urgency: TaskUrgency = 'normal',
+    excludeAccountIds?: ReadonlySet<string>,
   ): Promise<{
     profile: AgentProfile | null;
     snapshot: QuotaSnapshot | null;
-    reason?: string;
+    earliestResetAt?: string | null;
     error?: string;
   }> {
-    const settings = this.db.getSettings();
     if (target === 'codex-pool') {
       const snaps = await this.quota.preCheckAll(false);
-      const outcome = this.pool.selectAccountOrExplain(snaps, settings.codexPool, new Date(), {
+      const outcome = this.pool.selectAccountOrExplain(snaps, this.db.getSettings().codexPool, new Date(), {
         urgency,
         activeTasksByAccount: this.semaphore.getActiveByAccount(),
+        excludeAccountIds,
       });
       if (!outcome.selected) {
         return {
           profile: null,
           snapshot: null,
+          earliestResetAt: outcome.earliestResetAt,
           error: outcome.error,
         };
       }
@@ -300,7 +310,6 @@ export class LeadOrchestrator {
       return {
         profile: outcome.selected.profile,
         snapshot: outcome.selected.snapshot,
-        reason: outcome.selected.reason,
       };
     }
 
@@ -564,32 +573,31 @@ export class LeadOrchestrator {
     dirtyRepoWarning?: string;
     allowNonGit?: boolean;
     urgency?: TaskUrgency;
-  }): Promise<DispatchTaskResult> {
+  }, afterQuotaWait = false): Promise<DispatchTaskResult> {
     const settings = this.db.getSettings();
     const resolved = await this.resolveExecutor(params.executorTarget, params.urgency ?? 'normal');
-    if (!resolved.profile) {
+    const { profile } = resolved;
+    const resetMs = !profile && !afterQuotaWait ? getDeferrableReset(resolved.earliestResetAt) : null;
+    if (!profile && resetMs === null) {
       return {
         status: 'error',
         message: resolved.error || 'Không chọn được Executor khả dụng.',
       };
     }
 
-    const beforeSnapshot =
-      resolved.snapshot ?? (await this.quota.preCheck(resolved.profile.id, { forceRefresh: false }));
+    const beforeSnapshot = profile
+      ? resolved.snapshot ?? (await this.quota.preCheck(profile.id, { forceRefresh: false }))
+      : null;
 
     // Quota ceiling guardrail: never block when quota is unknown (Claude/agy/unobserved Codex)
-    const primaryHit =
-      beforeSnapshot.primaryUsedPct !== null &&
-      beforeSnapshot.primaryUsedPct >= settings.quotaCeilingPct;
-    const secondaryHit =
-      beforeSnapshot.secondaryUsedPct !== null &&
-      beforeSnapshot.secondaryUsedPct >= settings.quotaCeilingPct;
-    if (primaryHit || secondaryHit) {
+    const primaryHit = (beforeSnapshot?.primaryUsedPct ?? -1) >= settings.quotaCeilingPct;
+    const secondaryHit = (beforeSnapshot?.secondaryUsedPct ?? -1) >= settings.quotaCeilingPct;
+    if (profile && beforeSnapshot && (primaryHit || secondaryHit)) {
       const pct = secondaryHit ? beforeSnapshot.secondaryUsedPct : beforeSnapshot.primaryUsedPct;
       const winLabel = secondaryHit ? 'tuần' : '5h';
       return {
         status: 'quota_exceeded',
-        message: `Đã chạm trần quota ${winLabel} (${pct}% >= ${settings.quotaCeilingPct}%) trên ${resolved.profile.id}. Dừng giao việc để bảo vệ tài khoản.`,
+        message: `Đã chạm trần quota ${winLabel} (${pct}% >= ${settings.quotaCeilingPct}%) trên ${profile.id}. Dừng giao việc để bảo vệ tài khoản.`,
       };
     }
 
@@ -598,7 +606,10 @@ export class LeadOrchestrator {
     let baseCommit: string | undefined;
 
     const isGit = await this.worktrees.isGitRepo(params.repoPath);
-    if (isGit) {
+    if (afterQuotaWait && this.killedTaskIds.has(params.taskId)) {
+      return { status: 'blocked', message: 'Đã hủy tác vụ.' };
+    }
+    if (isGit && profile) {
       const wt = await this.worktrees.createWorktree(
         params.repoPath,
         params.taskId,
@@ -607,17 +618,20 @@ export class LeadOrchestrator {
       worktreePath = wt.worktreePath;
       branchName = wt.branchName;
       baseCommit = wt.baseCommit;
-    } else if (!params.allowNonGit) {
+    } else if (!isGit && !params.allowNonGit) {
       return {
         status: 'blocked',
         message: 'Thư mục không phải git repo (không cô lập) và chưa được phê duyệt rõ ràng.',
       };
     }
+    if (afterQuotaWait && this.killedTaskIds.has(params.taskId)) {
+      return { status: 'blocked', message: 'Đã hủy tác vụ.' };
+    }
 
     const nowIso = new Date().toISOString();
     const existing = this.db.getTask(params.taskId);
     const resolvedME = resolveEffectiveModelAndEffort(
-      resolved.profile.provider,
+      profile?.provider ?? 'codex',
       params.model ?? existing?.model ?? settings.executorModel ?? 'auto',
       params.reasoningEffort ?? existing?.reasoningEffort ?? settings.executorReasoningEffort ?? 'auto',
     );
@@ -635,22 +649,22 @@ export class LeadOrchestrator {
       nonGitIsolated: !isGit,
       urgency: params.urgency ?? 'normal',
       leadAgentId: params.leadAgentId,
-      executorAgentId: resolved.profile.id,
+      executorAgentId: profile?.id ?? params.executorTarget,
       criticAgentId: params.criticAgentId,
       model: resolvedME.model,
       reasoningEffort: resolvedME.effort ?? 'auto',
       modelReason: params.modelReason ?? existing?.modelReason ?? null,
-      status: 'running',
+      status: profile ? 'running' : 'queued',
       autonomyMode: params.autonomyMode,
       handoffLoop: 1,
       maxHandoffLoops: clampHandoffLoops(settings.maxHandoffLoops),
       logs: [
         ...(existing?.logs ?? []),
-        {
+        ...(profile ? [{
           timestamp: nowIso,
-          stream: 'system',
-          text: `Khởi chạy Executor ${resolved.profile.name} (${resolved.profile.id})${worktreePath ? ` tại worktree ${branchName}` : ''}.`,
-        },
+          stream: 'system' as const,
+          text: `Khởi chạy Executor ${profile.name} (${profile.id})${worktreePath ? ` tại worktree ${branchName}` : ''}.`,
+        }] : []),
       ],
       diffText: '',
       criticReviews: [],
@@ -663,20 +677,91 @@ export class LeadOrchestrator {
       completedAt: null,
     };
 
+    if (!profile) {
+      const { waiting, reason } = this.waitForQuotaReset(task, resetMs!);
+      const execution = waiting.then(async (ready) => {
+        let message = 'Đã hủy tác vụ.';
+        if (ready && !this.killedTaskIds.has(task.id)) {
+          try {
+            const result = await this.executeApprovedOrAutonomousTask(params, true);
+            if (result.status === 'dispatched') return;
+            message = result.message;
+          } catch (err) {
+            message = err instanceof Error ? err.message : String(err);
+          }
+        }
+        const killed = this.killedTaskIds.has(task.id);
+        if (killed) message = 'Đã hủy tác vụ.';
+        task.status = killed ? 'killed' : 'failed';
+        task.completedAt = new Date().toISOString();
+        this.appendLog(task, 'system', message);
+        this.logBuffer.flush();
+        this.db.upsertTask(task);
+        this.broadcast({ type: 'task_updated', task });
+        this.postQuotaWaitMessage(task, `[${killed ? 'Đã dừng' : 'Thất bại khởi chạy'}] **${task.title}**\n\n${message}`);
+        this.finishLeadTracking(task, message);
+      });
+      this.trackTaskExecution(task.id, execution);
+      return { status: 'dispatched', message: reason, task };
+    }
+
     this.db.upsertTask(task);
     this.broadcast({ type: 'task_updated', task });
-
-    // Launch execution loop asynchronously
-    const execution = this.runExecutorAndCriticLoop(task, resolved.profile, baseCommit);
-    this.activeTasks.set(task.id, execution);
-    const removeTask = () => this.activeTasks.delete(task.id);
-    void execution.then(removeTask, removeTask);
+    this.trackTaskExecution(task.id, this.runExecutorAndCriticLoop(task, profile, baseCommit));
 
     return {
       status: 'dispatched',
-      message: `Đã giao task "${task.title}" cho ${resolved.profile.id}.`,
+      message: `Đã giao task "${task.title}" cho ${profile.id}.`,
       task,
     };
+  }
+
+  private trackTaskExecution(taskId: string, execution: Promise<void>): void {
+    this.activeTasks.set(taskId, execution);
+    const removeTask = () => {
+      if (this.activeTasks.get(taskId) !== execution) return;
+      this.activeTasks.delete(taskId);
+      this.killedTaskIds.delete(taskId);
+    };
+    void execution.then(removeTask, removeTask);
+  }
+
+  private postQuotaWaitMessage(task: TaskRecord, content: string): void {
+    this.postChatMessage({
+      id: `chat_task_${task.id}`,
+      conversationId: task.conversationId,
+      role: 'lead',
+      agentId: task.executorAgentId,
+      content,
+      taskId: task.id,
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  private waitForQuotaReset(task: TaskRecord, resetMs: number): { waiting: Promise<boolean>; reason: string } {
+    const resetTime = new Date(resetMs).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+    const reason = `Chờ quota reset lúc ${resetTime}`;
+    const waiting = new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => {
+        this.deferredQuotaCancels.delete(task.id);
+        resolve(true);
+      }, resetMs + 60_000 - Date.now());
+      timer.unref?.();
+      this.deferredQuotaCancels.set(task.id, () => {
+        clearTimeout(timer);
+        this.deferredQuotaCancels.delete(task.id);
+        resolve(false);
+      });
+    });
+    delete task.process;
+    task.status = 'queued';
+    task.updatedAt = new Date().toISOString();
+    this.db.upsertTask(task);
+    this.appendLog(task, 'system', reason);
+    this.logBuffer.flush();
+    this.broadcast({ type: 'task_updated', task });
+    this.postQuotaWaitMessage(task, `[Đang chờ] **${task.title}**\n\n${reason}`);
+    return { waiting, reason };
   }
 
   private appendLog(task: TaskRecord, stream: TaskLogEntry['stream'], text: string): void {
@@ -875,6 +960,7 @@ export class LeadOrchestrator {
     let finalStatus: TaskRecord['status'] = 'completed';
     let lastIssueSig = '';
     const maxLoops = clampHandoffLoops(task.maxHandoffLoops);
+    const rateLimitedAccounts = new Set<string>();
     this.activeTaskRecords.set(task.id, task);
 
     // Live chat message updated in-place as Executor streams text/actions, finalized in finally()
@@ -915,7 +1001,7 @@ export class LeadOrchestrator {
     };
 
     try {
-      for (let loop = 1; loop <= maxLoops; loop++) {
+      for (let loop = 1; loop <= maxLoops;) {
         if (this.killedTaskIds.has(task.id)) {
           finalStatus = 'killed';
           break;
@@ -923,7 +1009,10 @@ export class LeadOrchestrator {
 
         // Re-check quota BEFORE every loop
         const settings = this.db.getSettings();
-        const loopSnap = await this.quota.preCheck(currentProfile.id, { forceRefresh: false });
+        const observed = await this.quota.preCheck(currentProfile.id, { forceRefresh: false });
+        const loopSnap = currentProfile.poolGroup === 'codex-pool'
+          ? withoutExpiredQuotaWindows(observed, new Date())
+          : observed;
         const hitCeiling =
           (loopSnap.primaryUsedPct !== null && loopSnap.primaryUsedPct >= settings.quotaCeilingPct) ||
           (loopSnap.secondaryUsedPct !== null && loopSnap.secondaryUsedPct >= settings.quotaCeilingPct);
@@ -995,21 +1084,41 @@ export class LeadOrchestrator {
         }
 
         if (hit429 && currentProfile.poolGroup === 'codex-pool') {
-          this.pool.handleRateLimit429(currentProfile.id, rateLimitReset);
-          this.appendLog(
-            task,
-            'system',
-            `Tài khoản ${currentProfile.id} gặp 429 — tự động chuyển sang Cooldown và tìm tài khoản dự phòng.`,
-          );
-          const next = this.pool.selectAccount(new Map());
-          if (next) {
-            currentProfile = next.profile;
-            this.pool.markUsed(currentProfile.id);
-            task.executorAgentId = currentProfile.id;
-            continue;
+          const poolConfig = this.db.getSettings().codexPool;
+          this.pool.handleRateLimit429(currentProfile.id, rateLimitReset, poolConfig);
+          this.appendLog(task, 'system', `Tài khoản ${currentProfile.id} gặp 429.`);
+          if (rateLimitedAccounts.has(currentProfile.id)) {
+            finalStatus = 'failed';
+            break;
           }
-          finalStatus = 'failed';
-          break;
+          rateLimitedAccounts.add(currentProfile.id);
+          let next = await this.resolveExecutor('codex-pool', task.urgency, rateLimitedAccounts);
+          if (this.killedTaskIds.has(task.id)) {
+            finalStatus = 'killed';
+            break;
+          }
+          const resetMs = getDeferrableReset(next.earliestResetAt);
+          if (!next.profile && resetMs !== null) {
+            const { waiting } = this.waitForQuotaReset(task, resetMs);
+            if (!(await waiting) || this.killedTaskIds.has(task.id)) {
+              finalStatus = 'killed';
+              break;
+            }
+            // A reset can make an account that already returned 429 available again.
+            next = await this.resolveExecutor('codex-pool', task.urgency);
+          }
+          if (!next.profile) {
+            if (next.error) this.appendLog(task, 'system', next.error);
+            finalStatus = 'failed';
+            break;
+          }
+          currentProfile = next.profile;
+          task.executorAgentId = currentProfile.id;
+          task.quotaBefore = next.snapshot;
+          task.quotaLive = next.snapshot;
+          task.contextUsage = next.snapshot?.contextUsage ?? null;
+          this.appendLog(task, 'system', `Thử lại với ${currentProfile.id} ở vòng ${loop}.`);
+          continue;
         }
 
         if (task.worktreePath) {
@@ -1081,6 +1190,7 @@ export class LeadOrchestrator {
               ]
                 .filter((s) => s !== '')
                 .join('\n');
+              loop += 1;
               continue;
             } else {
               this.appendLog(
@@ -1211,22 +1321,27 @@ export class LeadOrchestrator {
       this.activeTaskRecords.delete(task.id);
       this.killedTaskIds.delete(task.id);
 
-      const wasLeadTracked = this.leadTrackedTasks.delete(task.id);
-      if (wasLeadTracked && finalStatus !== 'killed' && this.db.getConversation(conversationId)) {
-        this.pendingLeadReports.push({
-          conversationId,
-          taskId: task.id,
-          title: task.title,
-          executorAgentId: task.executorAgentId,
-          status: finalStatus,
-          branchName: task.branchName ?? null,
-          criticVerdict: latestCriticForLead?.verdict ?? null,
-          criticSummary: latestCriticForLead?.summary ?? null,
-          replyExcerpt: finalReplyForLead.slice(0, 1400),
-        });
-      }
-      this.maybeScheduleLeadFollowup();
+      this.finishLeadTracking(task, finalReplyForLead, latestCriticForLead);
     }
+  }
+
+  private finishLeadTracking(task: TaskRecord, reply: string, review?: CriticReview): void {
+    const conversationId = this.leadTrackedTasks.get(task.id);
+    this.leadTrackedTasks.delete(task.id);
+    if (conversationId && task.status !== 'killed' && this.db.getConversation(conversationId)) {
+      this.pendingLeadReports.push({
+        conversationId,
+        taskId: task.id,
+        title: task.title,
+        executorAgentId: task.executorAgentId,
+        status: task.status,
+        branchName: task.branchName ?? null,
+        criticVerdict: review?.verdict ?? null,
+        criticSummary: review?.summary ?? null,
+        replyExcerpt: reply.slice(0, 1400),
+      });
+    }
+    this.maybeScheduleLeadFollowup();
   }
 
   async resolveApproval(
@@ -1778,6 +1893,7 @@ export class LeadOrchestrator {
   async killTask(taskId: string): Promise<{ killed: boolean; pid: number | null }> {
     this.killedTaskIds.add(taskId);
     this.leadTrackedTasks.delete(taskId);
+    this.deferredQuotaCancels.get(taskId)?.();
     const execution = this.activeTasks.get(taskId);
     const task = this.db.getTask(taskId);
 

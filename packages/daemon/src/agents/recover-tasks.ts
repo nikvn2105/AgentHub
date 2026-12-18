@@ -5,7 +5,10 @@ import { terminateProcessTree } from './process-tree.js';
 
 export async function recoverInterruptedTasks(db: AgentHubDatabase): Promise<void> {
   for (const task of db.listActiveTasks()) {
-    let message = 'Daemon đã khởi động lại khi task đang thực thi.';
+    const queued = task.status === 'queued';
+    let message = queued
+      ? 'Daemon đã khởi động lại khi task đang chờ quota reset.'
+      : 'Daemon đã khởi động lại khi task đang thực thi.';
     const saved = task.process;
     if (saved?.identity) {
       if (await readProcessIdentity(saved.pid) === saved.identity) {
@@ -32,10 +35,14 @@ export async function recoverInterruptedTasks(db: AgentHubDatabase): Promise<voi
     }
 
     const now = new Date().toISOString();
-    task.status = 'interrupted';
+    task.status = queued ? 'failed' : 'interrupted';
     task.updatedAt = now;
     task.completedAt = now;
     db.upsertTask(task);
     db.appendTaskLog(task.id, 'system', message, now);
+    if (queued) {
+      const chatMessage = db.getChatMessage(`chat_task_${task.id}`);
+      if (chatMessage) db.addChatMessage({ ...chatMessage, content: `[Thất bại] **${task.title}**\n\n${message}` });
+    }
   }
 }

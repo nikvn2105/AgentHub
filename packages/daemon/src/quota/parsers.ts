@@ -124,6 +124,36 @@ export function evaluateSnapshotConfidence(
   return snapshot.confidence === 'low' ? 'low' : 'high';
 }
 
+export function withoutExpiredQuotaWindows(snapshot: QuotaSnapshot, now: Date): QuotaSnapshot {
+  const expired = (resetsAt: string | null | undefined) => Date.parse(resetsAt ?? '') <= now.getTime();
+  const primaryExpired = expired(snapshot.primary?.resetsAt);
+  const secondaryExpired = expired(snapshot.secondary?.resetsAt);
+  const rateLimitExpired = expired(snapshot.resetsAt);
+  if (!primaryExpired && !secondaryExpired && !rateLimitExpired) return snapshot;
+
+  const primary = primaryExpired ? null : snapshot.primary;
+  const secondary = secondaryExpired ? null : snapshot.secondary;
+  const primaryUsedPct = primaryExpired ? null : snapshot.primaryUsedPct;
+  const secondaryUsedPct = secondaryExpired ? null : snapshot.secondaryUsedPct;
+  let status = snapshot.status;
+  if (status === 'ok' || (status === 'rate_limited' && rateLimitExpired)) {
+    if ((primaryUsedPct ?? 0) >= 100 || (secondaryUsedPct ?? 0) >= 100) status = 'rate_limited';
+    else status = primaryUsedPct !== null || secondaryUsedPct !== null ? 'ok' : 'unknown';
+  }
+  return {
+    ...snapshot,
+    windows: snapshot.windows.filter((window) => !expired(window.resetsAt)),
+    primary,
+    secondary,
+    primaryUsedPct,
+    primaryRemainingPct: primaryExpired ? null : snapshot.primaryRemainingPct,
+    secondaryUsedPct,
+    secondaryRemainingPct: secondaryExpired ? null : snapshot.secondaryRemainingPct,
+    resetsAt: rateLimitExpired ? primary?.resetsAt ?? secondary?.resetsAt ?? null : snapshot.resetsAt,
+    status,
+  };
+}
+
 function buildSnapshotFromWindows(
   agentId: string,
   source: QuotaSource,

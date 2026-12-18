@@ -132,6 +132,31 @@ describe('CodexPoolManager & CODEX_HOME Isolation', () => {
     expect(res?.reason).toContain('4 phút trước');
   });
 
+  it.each([
+    { remaining: 20, weeklyBinding: false, hours: 1 / 6, winner: 'codex-1' },
+    { remaining: 20, weeklyBinding: true, hours: 1 / 6, winner: 'codex-1' },
+    { remaining: 3, weeklyBinding: true, hours: 1 / 6, winner: 'codex-2' },
+    { remaining: 20, weeklyBinding: true, hours: 48, winner: 'codex-2' },
+    { remaining: 20, weeklyBinding: true, hours: null, winner: 'codex-2' },
+  ])('picks $winner when the binding window has $remaining% left and resets in $hours h', ({ remaining, weeklyBinding, hours, winner }) => {
+    const now = new Date('2026-12-16T05:00:00.000Z');
+    const soon = hours === null ? null : new Date(now.getTime() + hours * 3_600_000).toISOString();
+    const later = '2026-12-22T05:00:00.000Z';
+    const snaps = new Map([
+      ['codex-1', makeSnapshot('codex-1', weeklyBinding ? 5 : 100 - remaining, weeklyBinding ? 100 - remaining : 5, {
+        observedAt: now.toISOString(),
+        primaryReset: weeklyBinding ? '2026-12-16T05:10:00.000Z' : soon,
+        secondaryReset: weeklyBinding ? soon : later,
+      })],
+      ['codex-2', makeSnapshot('codex-2', 5, 60, { observedAt: now.toISOString(), secondaryReset: later })],
+    ]);
+    const selected = pool.selectAccount(snaps, {
+      strategy: 'highest_remaining', quotaThresholdPct: 99, autoCooldownOn429: true,
+    }, now, { urgency: 'normal' });
+    expect(selected?.profile.id).toBe(winner);
+    if (winner === 'codex-1') expect(selected?.reason).toContain('cộng 24 điểm do quota sắp reset');
+  });
+
   it('never lets unknown or error snapshots beat a trusted account with 50% remaining', () => {
     const now = new Date('2026-12-16T05:00:00.000Z');
     const snaps = new Map<string, QuotaSnapshot>([
@@ -229,6 +254,19 @@ describe('CodexPoolManager & CODEX_HOME Isolation', () => {
     expect(outcome.selected).toBeNull();
     expect(outcome.earliestResetAt).toBe('2026-12-16T07:30:00.000Z');
     expect(outcome.error).toContain('2026-12-16T07:30:00.000Z');
+  });
+
+  it('keeps a rate-limited account in cooldown until both exhausted windows have reset', () => {
+    const now = new Date('2026-12-16T05:00:00.000Z');
+    const primaryReset = '2026-12-16T09:00:00.000Z';
+    const secondaryReset = '2026-12-16T06:00:00.000Z';
+    const snap = makeSnapshot('codex-1', 100, 100, {
+      observedAt: now.toISOString(), primaryReset, secondaryReset, status: 'rate_limited',
+    });
+    const config = db.getSettings().codexPool;
+    pool.evaluateQuotaForCooldown('codex-1', snap, config, now);
+    pool.handleRateLimit429('codex-1', secondaryReset, config, now);
+    expect(db.getProfile('codex-1')?.cooldownUntil).toBe(primaryReset);
   });
 
   it('supports soonest_reset and round_robin among trusted accounts and clears expired cooldowns', () => {

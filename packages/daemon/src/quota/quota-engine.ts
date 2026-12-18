@@ -19,6 +19,7 @@ import {
   DEFAULT_STALE_SNAPSHOT_MINUTES,
   evaluateSnapshotConfidence,
   parseProviderProbeOutput,
+  withoutExpiredQuotaWindows,
 } from './parsers.js';
 import { QuotaRealtimeWatcher } from './watcher.js';
 import { probeCodexAppServerRateLimits } from './codex-app-server-probe.js';
@@ -273,7 +274,8 @@ export class HybridQuotaEngine {
     const settings = this.db.getSettings();
     const profile = this.db.getProfile(saved.agentId);
     if (profile?.poolGroup === 'codex-pool') {
-      this.pool.evaluateQuotaForCooldown(saved.agentId, saved, settings.codexPool);
+      const now = new Date();
+      this.pool.evaluateQuotaForCooldown(saved.agentId, withoutExpiredQuotaWindows(saved, now), settings.codexPool, now);
     }
     for (const listener of this.listeners) {
       listener(saved);

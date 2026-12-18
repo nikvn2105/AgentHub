@@ -24,10 +24,12 @@ AgentHub/
   - Linux / macOS: `~/.local/share/agenthub/profiles/codex-N`
 - Khi chạy probe (`codex usage`) hoặc chạy tác vụ (`codex exec`), `adapters.ts` tiêm `CODEX_HOME` vào biến môi trường con, đảm bảo phiên đăng nhập, lịch sử session và quota của 5 tài khoản không bao giờ ghi đè lẫn nhau.
 - `CodexPoolManager` quản lý 3 chiến lược:
-  1. `highest_remaining`: Ưu tiên tài khoản còn `%` quota cao nhất.
+  1. `highest_remaining` tính điểm từ cửa sổ còn ít quota nhất, độ khẩn cấp, số tác vụ đang chạy và điểm cộng khi cửa sổ giới hạn sắp reset.
   2. `soonest_reset`: Ưu tiên tài khoản sắp đến giờ reset nhất để tận dụng tối đa hạn mức.
   3. `round_robin`: Xoay vòng tuần tự qua các tài khoản đang khỏe.
-- Khi `primaryUsedPct >= quotaThresholdPct` (mặc định `90%`) hoặc tiến trình gặp HTTP `429`, tài khoản được đánh dấu `Cooldown` cho tới thời điểm `resetsAt` và pool tự động chuyển sang tài khoản kế tiếp.
+- Khi quota 5h hoặc tuần đạt `quotaThresholdPct` (mặc định `95%`), tài khoản vào `Cooldown` đến giờ reset. Nếu bật `autoCooldownOn429`, HTTP `429` cũng đưa tài khoản vào `Cooldown`. Khi chuyển tài khoản sau `429`, tác vụ tiếp tục ở cùng vòng bàn giao.
+- Nếu pool hết quota khi giao việc hoặc sau HTTP `429`, tác vụ chờ trong hàng đợi và thử chạy lại sau giờ reset sớm nhất một phút, miễn là giờ reset cách hiện tại tối đa 24 giờ. Dừng tác vụ hoặc bật Kill Switch sẽ hủy lượt chạy đã hẹn.
+- Lịch chờ quota nằm trong bộ nhớ daemon. Khi tắt daemon theo quy trình thông thường, Kill Switch hủy tác vụ đang chờ. Khi khởi động lại sau gián đoạn, daemon đánh dấu các tác vụ còn chờ là thất bại và ghi lý do vào chat và nhật ký tác vụ.
 
 ---
 

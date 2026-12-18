@@ -9,6 +9,7 @@ import { AgentHubDatabase } from '../db/database.js';
 import {
   DEFAULT_STALE_SNAPSHOT_MINUTES,
   evaluateSnapshotConfidence,
+  withoutExpiredQuotaWindows,
 } from '../quota/parsers.js';
 
 export interface PoolSelectionResult {
@@ -26,6 +27,7 @@ export interface PoolSelectionOutcome {
 export interface SmartSelectOptions {
   urgency?: TaskUrgency;
   activeTasksByAccount?: ReadonlyMap<string, number>;
+  excludeAccountIds?: ReadonlySet<string>;
 }
 
 const URGENCY_MULTIPLIER: Record<TaskUrgency, number> = {
@@ -38,8 +40,9 @@ export function computeSmartAccountScore(
   remainingPct: number,
   urgency: TaskUrgency = 'normal',
   activeTasksOnAccount = 0,
+  resetBonus = 0,
 ): number {
-  const raw = remainingPct * URGENCY_MULTIPLIER[urgency] - activeTasksOnAccount * 25;
+  const raw = remainingPct * URGENCY_MULTIPLIER[urgency] - activeTasksOnAccount * 25 + resetBonus;
   return Math.round(raw * 100) / 100;
 }
 
@@ -50,6 +53,20 @@ export function computeEffectiveRemainingPct(snapshot: QuotaSnapshot | null): nu
   );
   if (vals.length === 0) return null;
   return Math.min(...vals);
+}
+
+function computeResetBonus(snapshot: QuotaSnapshot, remaining: number, now: Date): number {
+  if (remaining <= 5) return 0;
+  const bindingResets = [
+    { remaining: snapshot.primaryRemainingPct, resetsAt: snapshot.primary?.resetsAt },
+    { remaining: snapshot.secondaryRemainingPct, resetsAt: snapshot.secondary?.resetsAt },
+  ].filter((window) => window.remaining === remaining);
+  const weights = bindingResets.map(({ resetsAt }) => {
+    const hours = (Date.parse(resetsAt ?? '') - now.getTime()) / 3_600_000;
+    return hours > 0 ? Math.max(0, (48 - Math.max(1, hours)) / 47) : 0;
+  });
+  // Up to 24 points for 20% usable quota that would otherwise expire within an hour.
+  return Math.round(Math.min(remaining / 20, 1) * 24 * Math.min(...weights) * 100) / 100;
 }
 
 function formatAgeVi(observedAt: string, now: Date): string {
@@ -66,6 +83,7 @@ function formatSelectionReason(
   snapshot: QuotaSnapshot | null,
   confidence: QuotaConfidence,
   now: Date,
+  resetBonus = 0,
 ): string {
   if (!snapshot || confidence === 'none') {
     return `${profile.id}: chưa có dữ liệu quota (unknown), chọn tài khoản lâu chưa dùng nhất`;
@@ -77,6 +95,7 @@ function formatSelectionReason(
   if (snapshot.secondaryRemainingPct !== null) {
     parts.push(`tuần còn ${Math.round(snapshot.secondaryRemainingPct)}%`);
   }
+  if (resetBonus > 0) parts.push(`cộng ${resetBonus} điểm do quota sắp reset`);
   const age = formatAgeVi(snapshot.observedAt || snapshot.capturedAt, now);
   const suffix = confidence === 'low' ? `${age}, độ tin cậy thấp` : age;
   return `${profile.id}: ${parts.join(', ')}, ${suffix}`;
@@ -155,25 +174,13 @@ export class CodexPoolManager {
     }
 
     const threshold = poolConfig.quotaThresholdPct ?? 95;
-    if (snapshot.status === 'rate_limited' && poolConfig.autoCooldownOn429) {
-      const exhaustedReset =
-        (snapshot.secondaryUsedPct !== null && snapshot.secondaryUsedPct >= threshold
-          ? snapshot.secondary?.resetsAt
-          : null) ??
-        (snapshot.primaryUsedPct !== null && snapshot.primaryUsedPct >= threshold
-          ? snapshot.primary?.resetsAt
-          : null) ??
-        snapshot.resetsAt;
-      this.markCooldown(profileId, exhaustedReset ?? null, 'HTTP 429 / Rate limited', 30, now);
-      return true;
-    }
-
+    const rateLimited = snapshot.status === 'rate_limited' && poolConfig.autoCooldownOn429;
     const primaryExhausted =
       snapshot.primaryUsedPct !== null && snapshot.primaryUsedPct >= threshold;
     const secondaryExhausted =
       snapshot.secondaryUsedPct !== null && snapshot.secondaryUsedPct >= threshold;
 
-    if (primaryExhausted || secondaryExhausted) {
+    if (rateLimited || primaryExhausted || secondaryExhausted) {
       // Pick reset time of the exhausted window (prefer later reset if both exhausted)
       const resetCandidates: string[] = [];
       if (primaryExhausted && snapshot.primary?.resetsAt) {
@@ -185,9 +192,11 @@ export class CodexPoolManager {
       const chosenReset =
         resetCandidates
           .sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? snapshot.resetsAt;
-      const reason = secondaryExhausted
-        ? `Quota tuần ${snapshot.secondaryUsedPct!.toFixed(1)}% >= ngưỡng ${threshold}%`
-        : `Quota 5h ${snapshot.primaryUsedPct!.toFixed(1)}% >= ngưỡng ${threshold}%`;
+      const reason = rateLimited
+        ? 'HTTP 429 / Rate limited'
+        : secondaryExhausted
+          ? `Quota tuần ${snapshot.secondaryUsedPct!.toFixed(1)}% >= ngưỡng ${threshold}%`
+          : `Quota 5h ${snapshot.primaryUsedPct!.toFixed(1)}% >= ngưỡng ${threshold}%`;
       this.markCooldown(profileId, chosenReset, reason, 30, now);
       return true;
     }
@@ -201,7 +210,13 @@ export class CodexPoolManager {
     now = new Date(),
   ): AgentProfile | null {
     const cfg = poolConfig ?? this.db.getSettings().codexPool;
-    if (!cfg.autoCooldownOn429) return this.db.getProfile(profileId);
+    const profile = this.db.getProfile(profileId);
+    if (!cfg.autoCooldownOn429 || !profile) return profile;
+    const cooldownMs = Date.parse(profile.cooldownUntil ?? '');
+    const resetMs = Date.parse(resetsAt ?? '');
+    if (cooldownMs > now.getTime() && !(resetMs > cooldownMs)) {
+      return profile;
+    }
     return this.markCooldown(profileId, resetsAt, 'HTTP 429 Rate Limit', 30, now);
   }
 
@@ -255,23 +270,26 @@ export class CodexPoolManager {
       effectiveRemaining: number | null;
       activeCount: number;
       score: number;
+      resetBonus: number;
     };
 
     const eligible: Candidate[] = [];
     for (const profile of profiles) {
-      if (this.isInCooldown(profile, now)) continue;
-      const snap = snapshots.get(profile.id) ?? this.db.getLatestQuotaSnapshot(profile.id);
+      if (smartOptions?.excludeAccountIds?.has(profile.id) || this.isInCooldown(profile, now)) continue;
+      const latest = snapshots.get(profile.id) ?? this.db.getLatestQuotaSnapshot(profile.id);
+      const snap = latest && withoutExpiredQuotaWindows(latest, now);
       if (snap && this.evaluateQuotaForCooldown(profile.id, snap, poolCfg, now)) {
         continue;
       }
       const confidence = evaluateSnapshotConfidence(snap, now, staleMinutes);
       const effectiveRemaining = confidence === 'none' ? null : computeEffectiveRemainingPct(snap);
       const activeCount = activeMap?.get(profile.id) ?? 0;
+      const resetBonus = snap && effectiveRemaining !== null ? computeResetBonus(snap, effectiveRemaining, now) : 0;
       const score =
         effectiveRemaining !== null
-          ? computeSmartAccountScore(effectiveRemaining, urgency, activeCount)
+          ? computeSmartAccountScore(effectiveRemaining, urgency, activeCount, resetBonus)
           : -activeCount * 25;
-      eligible.push({ profile, snapshot: snap, confidence, effectiveRemaining, activeCount, score });
+      eligible.push({ profile, snapshot: snap, confidence, effectiveRemaining, activeCount, score, resetBonus });
     }
 
     if (eligible.length === 0) return null;
@@ -333,11 +351,10 @@ export class CodexPoolManager {
       return {
         profile: chosen.profile,
         snapshot: chosen.snapshot,
-        reason: `${formatSelectionReason(chosen.profile, chosen.snapshot, chosen.confidence, now)} • điểm=${chosen.score}${reserveNote}`,
+        reason: `${formatSelectionReason(chosen.profile, chosen.snapshot, chosen.confidence, now, chosen.resetBonus)} • điểm=${chosen.score}${reserveNote}`,
       };
     }
 
-    // Default: smart highest_remaining score = min(5h, weekly) * urgency - activeTasks * 25
     const sorted = [...pool].sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
       return a.profile.id.localeCompare(b.profile.id);
@@ -346,7 +363,7 @@ export class CodexPoolManager {
     return {
       profile: chosen.profile,
       snapshot: chosen.snapshot,
-      reason: `${formatSelectionReason(chosen.profile, chosen.snapshot, chosen.confidence, now)} • điểm=${chosen.score} (còn ${Math.round(chosen.effectiveRemaining ?? 0)}% × ${URGENCY_MULTIPLIER[urgency]} − ${chosen.activeCount} task đang chạy)${reserveNote}`,
+      reason: `${formatSelectionReason(chosen.profile, chosen.snapshot, chosen.confidence, now, chosen.resetBonus)} • điểm=${chosen.score} (còn ${Math.round(chosen.effectiveRemaining ?? 0)}% × ${URGENCY_MULTIPLIER[urgency]} − ${chosen.activeCount} task đang chạy)${reserveNote}`,
     };
   }
 }
