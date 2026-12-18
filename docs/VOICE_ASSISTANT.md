@@ -32,4 +32,48 @@ Các lượt Siri mặc định xuất hiện trong cuộc trò chuyện **Trợ
 
 ## Trợ lý trên laptop
 
-Phần 2 sẽ bổ sung chương trình nghe **“hey ZiK”** hoặc phím **Ctrl+Alt+Z** để gửi câu hỏi từ laptop.
+### Cài đặt trên Windows
+
+Cài Python 3.13 x64 và bảo đảm lệnh `python` có trong `PATH`. Chạy từ thư mục gốc của repo bằng PowerShell 5.1.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\packages\voice\install.ps1
+Start-ScheduledTask -TaskName AgentHubVoice
+```
+
+Trình cài đặt lưu chương trình, môi trường Python và các mô hình trong `%LOCALAPPDATA%\AgentHub\voice\`. Tác vụ `AgentHubVoice` tự chạy ẩn khi người dùng hiện tại đăng nhập. Lệnh `Start-ScheduledTask` ở trên cho phép dùng ngay trong phiên hiện tại. Windows cần cho phép ứng dụng desktop sử dụng micro.
+
+Chạy `uninstall.ps1` để gỡ tác vụ. Thêm `-RemoveFiles` để xóa cả thư mục cài đặt, gồm cấu hình và mô hình đã tải.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\packages\voice\uninstall.ps1
+# Gỡ tác vụ và xóa cả thư mục cài đặt
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\packages\voice\uninstall.ps1 -RemoveFiles
+```
+
+### Sử dụng và chỉnh cấu hình
+
+Nói **“hey ZiK”** hoặc nhấn **Ctrl+Alt+Z**, đợi tiếng ding rồi nói tiếng Việt. Khi ZiK đọc xong, bạn có 6 giây để bắt đầu câu tiếp theo. Nói **dừng**, **thôi** hoặc **hủy** lúc ZiK đang nghe để kết thúc. Nhấn phím tắt để ngắt lời và nghe ngay. Khi dùng loa, ZiK tạm dừng nhận dạng câu đánh thức trong lúc phát âm thanh và nghe lại trong các khoảng nghỉ giữa câu.
+
+Sửa `%LOCALAPPDATA%\AgentHub\voice\config.json`, rồi khởi động lại tác vụ `AgentHubVoice` để áp dụng. Các đường dẫn tương đối tính từ thư mục của `zik.py`.
+
+| Tùy chọn | Mặc định và cách dùng |
+| --- | --- |
+| `daemonUrl` | `http://127.0.0.1:4789`, địa chỉ daemon nhận câu hỏi. |
+| `tokenFile` | `%LOCALAPPDATA%\AgentHub\local.token`, tệp xác thực mà ZiK đọc khi gửi yêu cầu. |
+| `modelsDir` | `models`, thư mục chứa mô hình đã tải. |
+| `inputDevice`, `outputDevice` | `null` dùng thiết bị mặc định. Có thể đặt chỉ số hoặc tên thiết bị từ `.\.venv\Scripts\python.exe -m sounddevice` trong thư mục cài đặt. Đặt AirPods làm thiết bị phát mặc định trong Windows để ZiK đọc qua tai nghe. |
+| `keywordsThreshold`, `keywordsScore` | `0.25` và `1.0`. Tăng ngưỡng nếu ZiK thường thức nhầm, giảm nếu bỏ sót. Thử thay đổi `0.05` mỗi lần với cùng micro. Tăng điểm nếu cần ưu tiên mạnh hơn cho câu đánh thức. |
+| `hotkey` | `ctrl+alt+z`, phím tắt dùng được kể cả khi đang mở ứng dụng khác. |
+| `followUpSeconds` | `6`, số giây chờ bắt đầu câu tiếp theo. Đặt `0` để tắt nghe nối tiếp. |
+| `conversationId`, `waitMs` | `assistant` và `120000`. Dùng cuộc trò chuyện khác bằng ID đã có. `waitMs` từ `1000` đến `300000` và giới hạn thời gian daemon chờ phản hồi. |
+| `logFile` | `%LOCALAPPDATA%\AgentHub\logs\voice.log`, nhật ký xoay vòng ở khoảng 1 MiB và giữ một bản trước đó. |
+| `wakeDuringPlayback` | `false`. Bật `true` khi dùng tai nghe để câu đánh thức có thể ngắt ZiK ngay trong lúc đọc. |
+
+ZiK nhận dạng câu đánh thức, chuyển lời nói thành chữ và đọc câu trả lời hoàn toàn ngoại tuyến trên laptop. Chỉ văn bản đã nhận dạng được gửi đến daemon cục bộ, kèm thông tin xác thực và tùy chọn của yêu cầu. Nhật ký cục bộ có lưu văn bản nhận dạng.
+
+Để kiểm tra bằng tệp âm thanh, chạy từ thư mục cài đặt. Đặt câu hỏi sau câu đánh thức và một khoảng nghỉ ngắn trong WAV PCM 16 bit.
+
+```powershell
+.\.venv\Scripts\python.exe .\zik.py --test-wav C:\duong-dan\kiem-tra.wav --no-ask
+```

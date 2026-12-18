@@ -1,0 +1,15 @@
+{
+  "daemonUrl": "http://127.0.0.1:4789",
+  "tokenFile": "%LOCALAPPDATA%\\AgentHub\\local.token",
+  "modelsDir": "models",
+  "inputDevice": null,
+  "outputDevice": null,
+  "keywordsThreshold": 0.25,
+  "keywordsScore": 1.0,
+  "hotkey": "ctrl+alt+z",
+  "followUpSeconds": 6,
+  "conversationId": "assistant",
+  "waitMs": 120000,
+  "logFile": "%LOCALAPPDATA%\\AgentHub\\logs\\voice.log",
+  "wakeDuringPlayback": false
+}
