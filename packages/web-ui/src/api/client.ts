@@ -4,6 +4,7 @@ import {
   ChatAttachment,
   ChatMessage,
   Conversation,
+  DiffFileSummary,
   HubSettings,
   PairedDevice,
   QuotaDelta,
@@ -228,6 +229,15 @@ export async function apiRequest<T>(
     throw err;
   }
   return data;
+}
+
+export async function loadTaskDiffFiles(taskId: string, signal?: AbortSignal): Promise<DiffFileSummary[]> {
+  const result = await apiRequest<{ files?: DiffFileSummary[]; [index: number]: DiffFileSummary }>(
+    `/api/tasks/${encodeURIComponent(taskId)}/diff/files`,
+    { signal },
+  );
+  // The daemon spreads the file array into the response alongside taskId.
+  return result.files ?? Object.keys(result).filter((key) => /^\d+$/.test(key)).map((key) => result[Number(key)]);
 }
 
 export async function uploadMediaFile(file: File, allowRefresh = true): Promise<ChatAttachment> {

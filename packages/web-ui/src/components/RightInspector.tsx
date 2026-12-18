@@ -34,7 +34,7 @@ import {
   TaskLogEntry,
   TaskRecord,
 } from '@agenthub/shared';
-import { apiRequest, setShellToken } from '../api/client';
+import { apiRequest, loadTaskDiffFiles, setShellToken } from '../api/client';
 import { AgentAvatar } from './AgentAvatar';
 import { MarkdownMessage } from './MarkdownMessage';
 import {
@@ -350,8 +350,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     const controller = new AbortController();
     diffFilesRequest.current = controller;
     try {
-      const res = await apiRequest<{ files: DiffFileSummary[] }>(`/api/tasks/${id}/diff/files`, { signal: controller.signal });
-      if (!controller.signal.aborted) setDiffFiles(res.files ?? []);
+      const files = await loadTaskDiffFiles(id, controller.signal);
+      if (!controller.signal.aborted) setDiffFiles(files);
     } catch {
       if (!controller.signal.aborted) setDiffFiles([]);
     }

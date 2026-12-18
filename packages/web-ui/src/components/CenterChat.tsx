@@ -51,7 +51,7 @@ import {
   ReasoningEffort,
   TaskRecord,
 } from '@agenthub/shared';
-import { apiRequest, uploadMediaFile } from '../api/client';
+import { apiRequest, loadTaskDiffFiles, uploadMediaFile } from '../api/client';
 import { AgentAvatar } from './AgentAvatar';
 import { ChatMediaList, formatBytes } from './ChatMedia';
 import { MarkdownMessage } from './MarkdownMessage';
@@ -290,7 +290,72 @@ interface CenterChatProps {
   onSelectProject: (repoId: string) => Promise<void>;
   onUpdateSettings: (patch: Partial<HubSettings>) => Promise<void>;
   onResolveApproval: (id: string, decision: 'approved' | 'rejected') => Promise<void>;
+  onOpenQuota: () => void;
   onSelectTask: (taskId: string, tab?: 'diff') => void;
+}
+
+const executorDiffSummaries = new Map<string, Promise<string | null>>();
+
+function ExecutorDiffSummary({ taskId, completed, onSelectTask }: {
+  taskId: string;
+  completed: boolean;
+  onSelectTask: CenterChatProps['onSelectTask'];
+}) {
+  const markerRef = useRef<HTMLSpanElement>(null);
+  const [summary, setSummary] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!completed) return;
+    let active = true;
+    const load = () => {
+      let pending = executorDiffSummaries.get(taskId);
+      if (!pending) {
+        pending = loadTaskDiffFiles(taskId).then((files) => {
+          if (!files.length || files.some((file) => file.tooLarge && file.sizeBytes == null)) return null;
+          if (files.some((file) => file.tooLarge)) return `${files.length} file`;
+          const additions = files.reduce((total, file) => total + file.additions, 0);
+          const deletions = files.reduce((total, file) => total + file.deletions, 0);
+          return `+${additions} −${deletions} · ${files.length} file`;
+        }).catch(() => {
+          executorDiffSummaries.delete(taskId);
+          return null;
+        });
+        executorDiffSummaries.set(taskId, pending);
+      }
+      void pending.then((result) => {
+        if (active) setSummary(result);
+      });
+    };
+
+    const card = markerRef.current?.parentElement;
+    let observer: IntersectionObserver | undefined;
+    if (executorDiffSummaries.has(taskId)) {
+      load();
+    } else if (card && typeof IntersectionObserver !== 'undefined') {
+      observer = new IntersectionObserver(([entry]) => {
+        if (!active || !entry.isIntersecting) return;
+        observer?.disconnect();
+        load();
+      });
+      observer.observe(card);
+    }
+    return () => {
+      active = false;
+      observer?.disconnect();
+    };
+  }, [completed, taskId]);
+
+  if (completed && !summary) return <span ref={markerRef} hidden />;
+  return (
+    <button
+      type="button"
+      aria-label={summary ? `Xem thay đổi · ${summary}` : 'Xem thay đổi'}
+      onClick={() => onSelectTask(taskId, 'diff')}
+      className="inline-flex items-center whitespace-nowrap rounded px-2 py-1 text-xs tabular-nums text-sky-300 hover:bg-sky-500/15 max-md:min-h-11 focus-visible:outline-sky-400"
+    >
+      {summary ?? 'Xem thay đổi'}
+    </button>
+  );
 }
 
 interface ChatSpeechRecognition {
@@ -378,6 +443,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   onSelectProject,
   onUpdateSettings,
   onResolveApproval,
+  onOpenQuota,
   onSelectTask,
 }) => {
   const [input, setInput] = useState('');
@@ -935,6 +1001,28 @@ export const CenterChat: React.FC<CenterChatProps> = ({
     await sendTextNow(input.trim());
   };
 
+  const poolSlots = profiles.filter((profile) => profile.enabled && profile.poolGroup === 'codex-pool').map((profile) => {
+    const snapshot = snapshots?.[profile.id];
+    const primary = snapshot?.primaryRemainingPct ?? null;
+    const secondary = snapshot?.secondaryRemainingPct ?? null;
+    const remaining = Math.min(primary ?? Infinity, secondary ?? Infinity);
+    const exhausted = remaining <= 0 || snapshot?.status === 'rate_limited' || snapshot?.status === 'cooldown' ||
+      Boolean(profile.cooldownUntil && Date.parse(profile.cooldownUntil) > Date.now());
+    return { id: profile.id, primary, secondary, remaining, exhausted, status: snapshot?.status };
+  });
+  const bestSlot = poolSlots.filter((slot) => slot.status === 'ok' && !slot.exhausted && Number.isFinite(slot.remaining))
+    .sort((a, b) => b.remaining - a.remaining)[0];
+  const poolExhausted = poolSlots.length > 0 && poolSlots.every((slot) => slot.exhausted);
+  const quotaRemaining = bestSlot?.remaining ?? (poolExhausted ? 0 : null);
+  const formatRemaining = (value: number | null) => value === null ? 'chưa rõ' : `còn ${Math.floor(value)}%`;
+  const describeSlot = (slot: typeof poolSlots[number]) =>
+    `${slot.id} · 5h ${formatRemaining(slot.primary)} · tuần ${formatRemaining(slot.secondary)}`;
+  const quotaLabel = `Mở bảng Quota · ${bestSlot ? describeSlot(bestSlot) : poolExhausted
+    ? `Hết quota khả dụng · ${poolSlots.map(describeSlot).join(' / ')}`
+    : 'Chưa có dữ liệu quota khả dụng'}`;
+  const quotaTone = quotaRemaining === null ? 'text-slate-400' : quotaRemaining < 10
+    ? 'text-rose-300' : quotaRemaining < 30 ? 'text-amber-300' : 'text-slate-200';
+
   return (
     <main
       className={`flex flex-col h-full bg-hub-bg overflow-hidden relative ${
@@ -955,11 +1043,11 @@ export const CenterChat: React.FC<CenterChatProps> = ({
         }
       }}
     >
-      {/* Single-Row Linear Top Controls + Floating Popover Sheet */}
+      {/* Top Controls + Floating Popover Sheet */}
       <div className="relative z-20 border-b border-hub-border bg-hub-panel shrink-0">
-        <div className="px-2.5 sm:px-4 py-1.5 flex items-center justify-between gap-1.5 text-xs">
+        <div className="px-2.5 sm:px-4 py-1.5 flex flex-wrap items-center justify-between gap-1.5 text-xs">
           {/* Left: Project Switcher + New Project + Project Memory */}
-          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+          <div className="flex items-center gap-1.5 min-w-0 flex-1 basis-32">
             <div className="flex items-center gap-1.5 min-w-0 max-w-[200px] sm:max-w-[260px]">
               <FolderGit2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
               <select
@@ -1017,13 +1105,24 @@ export const CenterChat: React.FC<CenterChatProps> = ({
             )}
           </div>
 
-          {/* Right: Inline Lead Context + Compact + Floating Config Toggle */}
-          <div className="flex items-center gap-1.5 shrink-0">
+          {/* Right: Quota + Lead Context + Floating Config Toggle */}
+          <div className="ml-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1.5">
             <span className="hidden xl:inline-flex items-center gap-1 text-[11px] text-zinc-400 mr-1">
               <strong className="text-sky-300 font-medium">{settings.leadAgentId}</strong>
               <span>·</span>
               <strong className="text-emerald-300 font-medium">{settings.executorTarget}</strong>
             </span>
+
+            <button
+              type="button"
+              title={quotaLabel}
+              aria-label={quotaLabel}
+              onClick={onOpenQuota}
+              className={`inline-flex min-w-11 items-center justify-center gap-1 rounded-md border border-hub-border bg-hub-bg/90 px-1.5 py-1 font-mono hover:bg-hub-card max-md:min-h-11 focus-visible:outline-sky-400 ${quotaTone}`}
+            >
+              <Zap aria-hidden="true" className="h-3 w-3" />
+              {quotaRemaining === null ? '—' : `${Math.floor(quotaRemaining)}%`}
+            </button>
 
             {leadContextInfo && (
               <div className="inline-flex items-center rounded-md bg-hub-bg/90 border border-hub-border overflow-hidden text-[10px]">
@@ -1835,18 +1934,6 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                                 </div>
 
                                 <div className="flex items-center gap-1 shrink-0">
-                                  {childTaskId && (
-                                    <button
-                                      type="button"
-                                      onClick={(event) => {
-                                        event.stopPropagation();
-                                        onSelectTask(childTaskId, 'diff');
-                                      }}
-                                      className="rounded px-1.5 py-1 text-[10px] text-sky-300 hover:bg-sky-500/15 max-md:min-h-11 focus-visible:outline-sky-400"
-                                    >
-                                      Xem thay đổi
-                                    </button>
-                                  )}
                                   {childTask && (
                                     <button
                                       type="button"
@@ -1903,6 +1990,14 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                                   </div>
                                 </div>
                               )}
+                              {childTaskId && (
+                                <ExecutorDiffSummary
+                                  key={childTaskId}
+                                  taskId={childTaskId}
+                                  completed={childTask?.status === 'completed'}
+                                  onSelectTask={onSelectTask}
+                                />
+                              )}
                             </div>
                           );
                         })}
@@ -1940,13 +2035,12 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                   </button>
                 )}
                 {executorTaskId && (
-                  <button
-                    type="button"
-                    onClick={() => onSelectTask(executorTaskId, 'diff')}
-                    className="rounded px-2 py-1 text-xs text-sky-300 hover:bg-sky-500/15 max-md:min-h-11 focus-visible:outline-sky-400"
-                  >
-                    Xem thay đổi
-                  </button>
+                  <ExecutorDiffSummary
+                    key={executorTaskId}
+                    taskId={executorTaskId}
+                    completed={linkedTask?.status === 'completed'}
+                    onSelectTask={onSelectTask}
+                  />
                 )}
               </div>
               {isUser && (

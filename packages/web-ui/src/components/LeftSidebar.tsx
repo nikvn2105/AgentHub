@@ -31,6 +31,7 @@ interface LeftSidebarProps {
   onUpdateSettings: (patch: Partial<HubSettings>) => Promise<void>;
   hideTasks?: boolean;
   onCollapse?: () => void;
+  quotaHeadingRef?: React.Ref<HTMLHeadingElement>;
 }
 
 function statusBadge(status: TaskRecord['status']) {
@@ -64,6 +65,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onUpdateSettings,
   hideTasks = false,
   onCollapse,
+  quotaHeadingRef,
 }) => {
   const [refreshing, setRefreshing] = useState(false);
   const [addingRepo, setAddingRepo] = useState(false);
@@ -333,7 +335,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
       {/* Real-time Quota & Codex Pool */}
       <section className="space-y-2">
         <div className="flex items-center justify-between">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+          <h2 ref={quotaHeadingRef} tabIndex={quotaHeadingRef ? -1 : undefined} className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5 focus-visible:outline-sky-400">
             <Layers className="w-3.5 h-3.5 text-emerald-400" />
             Codex Pool & Quota
           </h2>

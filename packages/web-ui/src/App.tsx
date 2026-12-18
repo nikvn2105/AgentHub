@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import {
   ArrowLeft,
   ChevronRight,
@@ -108,6 +109,7 @@ export const App: React.FC = () => {
     }
   });
 
+  const quotaHeadingRef = useRef<HTMLHeadingElement>(null);
   const toggleLeftPanel = () => {
     setLeftPanelOpen((prev) => {
       const next = !prev;
@@ -118,6 +120,12 @@ export const App: React.FC = () => {
       }
       return next;
     });
+  };
+
+  const openDesktopQuota = () => {
+    if (!leftPanelOpen) flushSync(toggleLeftPanel);
+    quotaHeadingRef.current?.scrollIntoView({ block: 'start', inline: 'nearest' });
+    quotaHeadingRef.current?.focus({ preventScroll: true });
   };
 
   const toggleRightPanel = () => {
@@ -1159,6 +1167,7 @@ export const App: React.FC = () => {
                   onRefreshQuota={handleRefreshQuota}
                   onUpdateSettings={handleUpdateSettings}
                   onCollapse={toggleLeftPanel}
+                  quotaHeadingRef={quotaHeadingRef}
                 >
                   {conversationList}
                 </LeftSidebar>
@@ -1204,6 +1213,7 @@ export const App: React.FC = () => {
                 onSelectProject={handleSelectProject}
                 onUpdateSettings={handleUpdateSettings}
                 onResolveApproval={handleResolveApproval}
+                onOpenQuota={openDesktopQuota}
                 onSelectTask={(id, tab) => {
                   setSelectedTaskId(id);
                   setRequestedDiff(tab === 'diff' ? { taskId: id } : undefined);
@@ -1274,6 +1284,7 @@ export const App: React.FC = () => {
                   onSelectProject={handleSelectProject}
                   onUpdateSettings={handleUpdateSettings}
                   onResolveApproval={handleResolveApproval}
+                  onOpenQuota={() => setMobileView('quota')}
                   onSelectTask={(id, tab) => {
                     if (tab === 'diff') openMobileDiff(id);
                     else openMobileTasks(id);
