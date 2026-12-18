@@ -1315,6 +1315,7 @@ export async function createAgentHubServer(
     }
     const shellToken =
       typeof req.headers['x-shell-token'] === 'string' ? req.headers['x-shell-token'] : undefined;
+    const mode = req.body?.mode === 'steer' ? 'steer' : 'queue';
     const result = await orchestrator.handleLeadChat(
       content,
       {
@@ -1325,6 +1326,7 @@ export async function createAgentHubServer(
         hasShellUnlock: auth.verifyShellAccess(shellToken),
       },
       verifiedAttachments,
+      { mode },
     );
     res.json(result);
   });

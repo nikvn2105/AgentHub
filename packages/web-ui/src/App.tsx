@@ -337,12 +337,17 @@ export const App: React.FC = () => {
     await loadState();
   };
 
-  const handleSendChat = async (content: string, attachments?: ChatAttachment[]) => {
+  const handleSendChat = async (
+    content: string,
+    attachments?: ChatAttachment[],
+    mode?: 'queue' | 'steer',
+  ) => {
     await apiRequest('/api/chat', {
       method: 'POST',
       body: JSON.stringify({
         content,
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
+        ...(mode ? { mode } : {}),
       }),
     });
   };

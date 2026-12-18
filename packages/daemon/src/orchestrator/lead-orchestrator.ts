@@ -113,6 +113,7 @@ export class LeadOrchestrator {
   private activeTasks = new Map<string, Promise<void>>();
   private activeTaskRecords = new Map<string, TaskRecord>();
   private killedTaskIds = new Set<string>();
+  private steeredLeadTaskIds = new Set<string>();
   private leadTrackedTaskIds = new Set<string>();
   private pendingLeadReports: CompletedExecutorReport[] = [];
   private leadWakeTimer: NodeJS.Timeout | null = null;
@@ -2079,8 +2080,15 @@ export class LeadOrchestrator {
         leadSessionId = res.sessionId;
       } finally {
         const wasKilled = this.killedTaskIds.has(leadTask.id);
+        const wasSteered = this.steeredLeadTaskIds.delete(leadTask.id);
         if (wasKilled) {
-          this.appendLog(leadTask, 'system', 'Đã dừng phiên Lead Agent theo yêu cầu.');
+          this.appendLog(
+            leadTask,
+            'system',
+            wasSteered
+              ? 'Đã chuyển hướng phiên Lead sang yêu cầu mới của người dùng.'
+              : 'Đã dừng phiên Lead Agent theo yêu cầu.',
+          );
           this.killedTaskIds.delete(leadTask.id);
         }
         this.logBuffer.flush();
@@ -2100,6 +2108,11 @@ export class LeadOrchestrator {
         this.broadcast({ type: 'task_updated', task: leadTask });
         this.activeTaskRecords.delete(leadTask.id);
         this.activeTasks.delete(leadTask.id);
+        if (wasSteered) {
+          leadReply = leadReply.trim()
+            ? `${leadReply.trim()}\n\n_(Đã chuyển hướng sang tin nhắn mới)_`
+            : '_(Đã dừng lượt cũ để chuyển hướng theo tin nhắn mới)_';
+        }
         if (!wasKilled) {
           this.maybeScheduleLeadFollowup();
         }
@@ -2123,17 +2136,41 @@ export class LeadOrchestrator {
     };
   }
 
+  private async steerActiveLeadTurns(): Promise<boolean> {
+    const activeLeadIds = [...this.activeTaskRecords.keys()].filter((id) => id.startsWith('lead_chat_'));
+    if (activeLeadIds.length === 0) return false;
+    const activePromises = activeLeadIds
+      .map((id) => this.activeTasks.get(id))
+      .filter((p): p is Promise<void> => Boolean(p));
+    for (const id of activeLeadIds) {
+      this.steeredLeadTaskIds.add(id);
+    }
+    await Promise.allSettled(activeLeadIds.map((id) => this.killTask(id)));
+    if (activePromises.length > 0) {
+      await Promise.race([
+        Promise.allSettled(activePromises),
+        new Promise((resolve) => setTimeout(resolve, 2500)),
+      ]);
+    }
+    return true;
+  }
+
   async handleLeadChat(
     userMessage: string,
     authContext?: SlashChatAuthContext,
     attachments: ChatAttachment[] = [],
+    options?: { mode?: 'queue' | 'steer' },
   ): Promise<{
     userMsg: ChatMessage;
     leadMsg: ChatMessage;
     dispatchResult?: DispatchTaskResult;
+    steered?: boolean;
   }> {
     this.cancelScheduledLeadFollowup();
     this.consecutiveAutoWakeups = 0;
+    const isSteer = options?.mode === 'steer';
+    const isReadOnlySlash = /^\/(?:help|quota|status|pc|diff|skills)\b/i.test(userMessage.trim());
+    const steeredActiveTurn = isSteer && !isReadOnlySlash ? await this.steerActiveLeadTurns() : false;
     const settings = this.db.getSettings();
     const leadProfile = this.db.getProfile(settings.leadAgentId);
     const displayUserContent =
@@ -2209,13 +2246,16 @@ export class LeadOrchestrator {
     const bufferedReports =
       this.pendingLeadReports.length > 0 ? this.pendingLeadReports.splice(0) : [];
     const basePrompt = slashResult.rewrittenPrompt ?? promptWithAttachments;
+    const steerPrefix = steeredActiveTurn
+      ? '[Người dùng vừa CHUYỂN HƯỚNG hội thoại giữa lượt — hãy dừng hướng xử lý cũ ngay lập tức và ưu tiên thực hiện yêu cầu mới dưới đây]\n\n'
+      : '';
     const effectiveUserMessage =
       bufferedReports.length > 0
-        ? `${this.formatCompletedBatchPrompt(bufferedReports)}\n\n[Tin nhắn mới từ người dùng]\n${basePrompt}`
-        : basePrompt;
+        ? `${this.formatCompletedBatchPrompt(bufferedReports)}\n\n${steerPrefix}[Tin nhắn mới từ người dùng]\n${basePrompt}`
+        : `${steerPrefix}${basePrompt}`;
 
     // Detect explicit dispatch command (/dispatch <prompt>) or advisory discussion
-    const dispatchMatch = effectiveUserMessage.match(/^\/(?:dispatch|run|giao)\s+([\s\S]+)$/i);
+    const dispatchMatch = basePrompt.match(/^\/(?:dispatch|run|giao)\s+([\s\S]+)$/i);
     let dispatchResult: DispatchTaskResult | undefined;
     let leadTaskId: string | null = null;
     let leadMsgId = `msg_${crypto.randomBytes(6).toString('hex')}`;
@@ -2258,6 +2298,6 @@ export class LeadOrchestrator {
     this.db.addChatMessage(leadMsg);
     this.broadcast({ type: 'chat_message', message: leadMsg });
 
-    return { userMsg, leadMsg, dispatchResult };
+    return { userMsg, leadMsg, dispatchResult, ...(steeredActiveTurn ? { steered: true } : {}) };
   }
 }

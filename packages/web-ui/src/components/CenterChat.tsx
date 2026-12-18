@@ -30,6 +30,7 @@ import {
   RotateCcw,
   Minimize2,
   GitBranch,
+  ListEnd,
 } from 'lucide-react';
 import {
   AgentProfile,
@@ -274,7 +275,11 @@ interface CenterChatProps {
   hasOlderChat?: boolean;
   loadingOlderChat?: boolean;
   onLoadOlderChat?: () => Promise<void>;
-  onSendChat: (content: string, attachments?: ChatAttachment[]) => Promise<void>;
+  onSendChat: (
+    content: string,
+    attachments?: ChatAttachment[],
+    mode?: 'queue' | 'steer',
+  ) => Promise<void>;
   onCreateProject: (name: string) => Promise<void>;
   onSelectProject: (repoId: string) => Promise<void>;
   onUpdateSettings: (patch: Partial<HubSettings>) => Promise<void>;
@@ -382,14 +387,32 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   const [memoryFeedback, setMemoryFeedback] = useState<string | null>(null);
   const [compacting, setCompacting] = useState(false);
   const [expandedBranchIds, setExpandedBranchIds] = useState<Record<string, boolean>>({});
+  const [followUpMode, setFollowUpMode] = useState<'steer' | 'queue'>(() => {
+    try {
+      return window.localStorage.getItem('agenthub:followup-mode') === 'queue' ? 'queue' : 'steer';
+    } catch {
+      return 'steer';
+    }
+  });
+  const inFlightCountRef = useRef(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const updateFollowUpMode = (mode: 'steer' | 'queue') => {
+    setFollowUpMode(mode);
+    try {
+      window.localStorage.setItem('agenthub:followup-mode', mode);
+    } catch {
+      // Ignore storage quota / private mode errors
+    }
+  };
 
   const hasActiveTasks = sending || tasks.some((t) => isTaskActiveStatus(t.status));
   const nowMs = useLiveClock(hasActiveTasks);
   const activeLeadTask = tasks.find(
     (t) => t.id.startsWith('lead_chat_') && isTaskActiveStatus(t.status),
   );
+  const isLeadBusy = sending || Boolean(activeLeadTask);
   const activeLeadHasMsg = activeLeadTask
     ? messages.some((m) => m.taskId === activeLeadTask.id && m.role !== 'user')
     : false;
@@ -626,11 +649,14 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   const sendTextNow = async (
     text: string,
     overrideAttachments?: Array<{ attachment: ChatAttachment; previewUrl?: string }>,
+    overrideMode?: 'steer' | 'queue',
   ) => {
     const currentAttachments = overrideAttachments ?? pendingAttachments;
     if ((!text && currentAttachments.length === 0) || uploadingFiles) return;
-    if (sending) {
-      // Queue message instead of blocking when Lead is busy
+    const effectiveMode = overrideMode ?? followUpMode;
+    const isReadOnlySlash = /^\/(?:help|quota|status|pc|diff|skills)\b/i.test(text.trim());
+    if (isLeadBusy && effectiveMode === 'queue' && !isReadOnlySlash) {
+      // Queue message instead of interrupting when user prefers Queue mode
       const queueId = `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       setQueuedMessages((prev) => [...prev, { id: queueId, text, attachments: currentAttachments }]);
       if (!overrideAttachments) {
@@ -646,11 +672,15 @@ export const CenterChat: React.FC<CenterChatProps> = ({
     }
     setSlashPaletteOpen(false);
     setUploadError(null);
+    const sendMode: 'queue' | 'steer' =
+      isLeadBusy && effectiveMode === 'steer' && !isReadOnlySlash ? 'steer' : 'queue';
+    inFlightCountRef.current += 1;
     setSending(true);
     try {
       await onSendChat(
         text,
         currentAttachments.map((item) => item.attachment),
+        sendMode,
       );
       for (const item of currentAttachments) {
         if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
@@ -661,17 +691,18 @@ export const CenterChat: React.FC<CenterChatProps> = ({
         setPendingAttachments(currentAttachments);
       }
     } finally {
-      setSending(false);
+      inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
+      setSending(inFlightCountRef.current > 0);
     }
   };
 
-  // Auto-drain chat queue sequentially whenever Lead finishes sending
+  // Auto-drain chat queue sequentially whenever Lead becomes idle
   useEffect(() => {
-    if (sending || queuedMessages.length === 0) return;
+    if (isLeadBusy || queuedMessages.length === 0) return;
     const [next, ...rest] = queuedMessages;
     setQueuedMessages(rest);
-    void sendTextNow(next.text, next.attachments);
-  }, [sending, queuedMessages]);
+    void sendTextNow(next.text, next.attachments, 'queue');
+  }, [isLeadBusy, queuedMessages]);
 
   // Load project memory when panel opens or active project changes
   useEffect(() => {
@@ -1832,11 +1863,22 @@ export const CenterChat: React.FC<CenterChatProps> = ({
             {queuedMessages.map((q) => (
               <span
                 key={q.id}
-                className="inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-full bg-hub-card border border-blue-500/40 text-slate-200 max-w-[240px]"
+                className="inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-full bg-hub-card border border-blue-500/40 text-slate-200 max-w-[260px]"
               >
                 <span className="truncate">
                   {q.text || `[${q.attachments.length} tệp]`}
                 </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQueuedMessages((prev) => prev.filter((item) => item.id !== q.id));
+                    void sendTextNow(q.text, q.attachments, 'steer');
+                  }}
+                  className="p-0.5 rounded-full hover:bg-amber-500/30 text-amber-300 hover:text-amber-100"
+                  title="Chuyển hướng ngay (ngắt lượt Lead hiện tại và gửi tin này)"
+                >
+                  <Zap className="w-3 h-3" />
+                </button>
                 <button
                   type="button"
                   onClick={() =>
@@ -1855,6 +1897,48 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                 </button>
               </span>
             ))}
+          </div>
+        )}
+
+        {/* Follow-up mode strip while Lead is actively running */}
+        {isLeadBusy && (
+          <div className="px-3 py-1 border-b border-hub-border/60 bg-hub-bg/70 flex items-center justify-between gap-2 text-[11px]">
+            <span className="text-zinc-400 truncate flex items-center gap-1.5">
+              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse shrink-0" />
+              <span>Lead đang chạy</span>
+            </span>
+            <div
+              className="inline-flex items-center rounded-lg bg-hub-card border border-hub-border p-0.5 shrink-0"
+              role="group"
+              aria-label="Chế độ gửi khi Lead đang chạy"
+            >
+              <button
+                type="button"
+                onClick={() => updateFollowUpMode('steer')}
+                className={`px-2 py-0.5 rounded-md text-[11px] font-medium flex items-center gap-1 transition ${
+                  followUpMode === 'steer'
+                    ? 'bg-amber-500/20 text-amber-200 border border-amber-500/40'
+                    : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+                }`}
+                title="Chuyển hướng ngay (giống Codex): ngắt lượt Lead hiện tại và làm theo tin mới, giữ nguyên Executor đang chạy"
+              >
+                <Zap className="w-3 h-3" />
+                <span>Chuyển hướng</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => updateFollowUpMode('queue')}
+                className={`px-2 py-0.5 rounded-md text-[11px] font-medium flex items-center gap-1 transition ${
+                  followUpMode === 'queue'
+                    ? 'bg-indigo-500/20 text-indigo-200 border border-indigo-500/40'
+                    : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+                }`}
+                title="Hàng chờ: xếp tin nhắn vào hàng đợi và tự gửi ngay khi Lead xong lượt hiện tại"
+              >
+                <ListEnd className="w-3 h-3" />
+                <span>Hàng chờ</span>
+              </button>
+            </div>
           </div>
         )}
 
@@ -1950,24 +2034,65 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                 }
               }}
               placeholder={
-                sending
-                  ? 'Lead đang xử lý — nhập tiếp để xếp hàng đợi tự gửi...'
+                isLeadBusy
+                  ? followUpMode === 'steer'
+                    ? 'Lead đang chạy — nhập để chuyển hướng ngay...'
+                    : 'Lead đang xử lý — nhập tiếp để xếp hàng đợi tự gửi...'
                   : 'Nhắn với Lead Agent, dán ảnh hoặc gõ /...'
               }
               className="flex-1 min-w-0 bg-transparent px-1.5 py-1.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
             />
+            {!isLeadBusy && (
+              <button
+                type="button"
+                onClick={() => updateFollowUpMode(followUpMode === 'steer' ? 'queue' : 'steer')}
+                className={`h-8 px-2 rounded-xl border text-[11px] font-medium shrink-0 flex items-center gap-1 transition ${
+                  followUpMode === 'steer'
+                    ? 'bg-amber-500/10 border-amber-500/30 text-amber-300 hover:bg-amber-500/20'
+                    : 'bg-indigo-500/10 border-indigo-500/30 text-indigo-300 hover:bg-indigo-500/20'
+                }`}
+                title={
+                  followUpMode === 'steer'
+                    ? 'Chế độ khi Lead bận: Chuyển hướng ngay (bấm để đổi sang Hàng chờ)'
+                    : 'Chế độ khi Lead bận: Hàng chờ (bấm để đổi sang Chuyển hướng ngay)'
+                }
+              >
+                {followUpMode === 'steer' ? (
+                  <Zap className="w-3.5 h-3.5" />
+                ) : (
+                  <ListEnd className="w-3.5 h-3.5" />
+                )}
+                <span className="hidden md:inline">
+                  {followUpMode === 'steer' ? 'Chuyển hướng' : 'Hàng chờ'}
+                </span>
+              </button>
+            )}
             <button
               type="submit"
               disabled={uploadingFiles || (!input.trim() && pendingAttachments.length === 0)}
               className={`px-3.5 py-1.5 rounded-xl disabled:opacity-40 text-white text-xs sm:text-sm font-medium flex items-center gap-1.5 shrink-0 transition ${
-                sending
-                  ? 'bg-indigo-600 hover:bg-indigo-500'
+                isLeadBusy
+                  ? followUpMode === 'steer'
+                    ? 'bg-amber-600 hover:bg-amber-500'
+                    : 'bg-indigo-600 hover:bg-indigo-500'
                   : 'bg-sky-600 hover:bg-sky-500'
               }`}
-              title={sending ? 'Thêm vào hàng đợi để tự gửi ngay sau lượt này' : 'Gửi tin nhắn'}
+              title={
+                isLeadBusy
+                  ? followUpMode === 'steer'
+                    ? 'Ngắt lượt Lead hiện tại và chuyển hướng ngay (giữ ngữ cảnh)'
+                    : 'Thêm vào hàng đợi để tự gửi ngay sau lượt này'
+                  : 'Gửi tin nhắn'
+              }
             >
-              <Send className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">{sending ? 'Xếp hàng' : 'Gửi'}</span>
+              {isLeadBusy && followUpMode === 'steer' ? (
+                <Zap className="w-3.5 h-3.5" />
+              ) : (
+                <Send className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden sm:inline">
+                {isLeadBusy ? (followUpMode === 'steer' ? 'Chuyển hướng' : 'Xếp hàng') : 'Gửi'}
+              </span>
             </button>
           </div>
         </form>

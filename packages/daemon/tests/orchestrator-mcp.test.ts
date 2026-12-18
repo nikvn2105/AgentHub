@@ -41,6 +41,7 @@ class FakeCliRunner implements AgentProcessRunner {
   public inputs: Array<{ taskId: string; input: string }> = [];
   public killed: string[] = [];
   public responder?: (req: RecordedSpawn, callbacks: ProcessCallbacks) => void;
+  private activeExits = new Map<string, () => void>();
 
   spawnTask(
     taskId: string,
@@ -62,11 +63,24 @@ class FakeCliRunner implements AgentProcessRunner {
     };
     this.spawned.push(rec);
 
+    let exited = false;
+    const wrappedCallbacks: ProcessCallbacks = {
+      ...callbacks,
+      onExit: (code, signal) => {
+        if (exited) return;
+        exited = true;
+        this.activeExits.delete(taskId);
+        callbacks.onExit(code, signal);
+      },
+    };
+    this.activeExits.set(taskId, () => wrappedCallbacks.onExit(1, 'SIGTERM'));
+
     if (this.responder) {
-      this.responder(rec, callbacks);
+      this.responder(rec, wrappedCallbacks);
     } else {
       setTimeout(() => {
-        callbacks.onStdout(
+        if (exited) return;
+        wrappedCallbacks.onStdout(
           JSON.stringify({
             type: 'result',
             session_id: 'sess-fake-001',
@@ -75,7 +89,7 @@ class FakeCliRunner implements AgentProcessRunner {
             total_cost_usd: 0.05,
           }),
         );
-        callbacks.onExit(0, null);
+        wrappedCallbacks.onExit(0, null);
       }, 10);
     }
 
@@ -87,6 +101,7 @@ class FakeCliRunner implements AgentProcessRunner {
       },
       kill: async () => {
         this.killed.push(taskId);
+        this.activeExits.get(taskId)?.();
         return null;
       },
     };
@@ -99,6 +114,7 @@ class FakeCliRunner implements AgentProcessRunner {
 
   async killTask(taskId: string): Promise<number | null> {
     this.killed.push(taskId);
+    this.activeExits.get(taskId)?.();
     return null;
   }
 
@@ -765,5 +781,103 @@ describe('MCP SDK Streamable HTTP, Lead/Critic CLI, Permissions & Hard Limits', 
     expect(chatMsgs.some((m) => m.role === 'lead' && m.content.includes('Đã kiểm tra đủ 2 nhánh Executor'))).toBe(true);
     // Must not inject a fake user chat bubble
     expect(chatMsgs.filter((m) => m.role === 'user').length).toBe(0);
+  });
+
+  it('steers an active Lead chat turn without killing running Executor tasks', async () => {
+    const runner = new FakeCliRunner();
+    let releaseExec!: () => void;
+    const execGate = new Promise<void>((r) => (releaseExec = r));
+    let leadSpawnCount = 0;
+    const leadPrompts: string[] = [];
+
+    runner.responder = (req, callbacks) => {
+      if (req.taskId.startsWith('lead_chat_')) {
+        leadSpawnCount += 1;
+        leadPrompts.push(req.stdin ?? '');
+        if (leadSpawnCount === 1) {
+          // Hold first Lead turn open until steer kills it
+          callbacks.onStdout(
+            JSON.stringify({
+              type: 'item.completed',
+              item: { type: 'agent_message', text: 'Đang phân tích hướng A...' },
+            }),
+          );
+          return;
+        }
+        setTimeout(() => {
+          callbacks.onStdout(
+            JSON.stringify({
+              type: 'result',
+              session_id: 'lead-steered-sess',
+              result: 'Đã chuyển hướng sang phương án B ngay lập tức.',
+            }),
+          );
+          callbacks.onExit(0, null);
+        }, 10);
+      } else {
+        void execGate.then(() => {
+          callbacks.onStdout(
+            JSON.stringify({
+              type: 'item.completed',
+              item: { type: 'agent_message', text: 'Executor completed' },
+            }),
+          );
+          callbacks.onExit(0, null);
+        });
+      }
+    };
+
+    const { ctx } = await startTestServer(runner);
+    ctx.db.saveSettings({
+      ...ctx.db.getSettings(),
+      autonomyMode: 'autonomous',
+      criticAgentId: null,
+      maxConcurrentTasks: 3,
+    });
+
+    // Start a background Executor task
+    const execDispatch = await ctx.orchestrator.dispatchTask({
+      title: 'Background Executor',
+      prompt: 'Keep working in background',
+      repoPath: tmpDir,
+      notifyLeadOnComplete: false,
+    });
+    const execTaskId = execDispatch.task!.id;
+
+    // Start Lead turn 1 (will stay open until steered)
+    const firstTurnPromise = ctx.orchestrator.handleLeadChat('Làm phương án A nhé');
+
+    // Wait until both Executor and Lead turn 1 are spawned
+    const waitStart = Date.now();
+    while (Date.now() - waitStart < 3000) {
+      const hasLead = runner.spawned.some((s) => s.taskId.startsWith('lead_chat_'));
+      const hasExec = runner.spawned.some((s) => s.taskId === execTaskId);
+      if (hasLead && hasExec) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const firstLeadTaskId = runner.spawned.find((s) => s.taskId.startsWith('lead_chat_'))!.taskId;
+
+    // Steer Lead turn while it is running
+    const steeredRes = await ctx.orchestrator.handleLeadChat(
+      'Đổi hướng làm B thay vì A',
+      undefined,
+      [],
+      { mode: 'steer' },
+    );
+    const firstTurnRes = await firstTurnPromise;
+
+    expect(steeredRes.steered).toBe(true);
+    expect(steeredRes.leadMsg.content).toContain('phương án B');
+    expect(runner.killed).toContain(firstLeadTaskId);
+    expect(runner.killed).not.toContain(execTaskId);
+    expect(leadPrompts[1]).toContain('CHUYỂN HƯỚNG');
+    expect(leadPrompts[1]).toContain('Đổi hướng làm B thay vì A');
+    expect(firstTurnRes.leadMsg.content).toContain('chuyển hướng');
+
+    // Executor task should still be running until we release it
+    expect(ctx.orchestrator.getTaskStatus(execTaskId)?.status).toBe('running');
+    releaseExec();
+    await waitForTaskDone(ctx.orchestrator, execTaskId);
+    expect(ctx.orchestrator.getTaskStatus(execTaskId)?.status).toBe('completed');
   });
 });
