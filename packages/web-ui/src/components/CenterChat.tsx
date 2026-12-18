@@ -403,7 +403,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
     }
   });
   const inFlightCountRef = useRef(0);
-  const inputRef = useRef<HTMLInputElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -1401,22 +1401,30 @@ export const CenterChat: React.FC<CenterChatProps> = ({
           if (attachedChildIds.has(msg.id)) return null;
           const isUser = msg.role === 'user';
           const childReplies = childrenByLeadId.get(msg.id) ?? [];
-          const prevUserText = (() => {
-            if (isUser) return msg.content;
+          const linkedTask = msg.taskId ? taskById.get(msg.taskId) : null;
+          const retryPrompt = (() => {
+            if (msg.role !== 'lead' || !isLeadAnchorMsg(msg) || msg.attachments?.length) return;
             for (let i = msgIdx - 1; i >= 0; i--) {
-              if (messages[i].role === 'user' && messages[i].content.trim()) {
-                return messages[i].content;
-              }
+              const previous = messages[i];
+              if (previous.createdAt > msg.createdAt) continue;
+              if (previous.role === 'lead' && !previous.attachments?.length &&
+                  (isLeadAnchorMsg(previous) || (!linkedTask && previous.agentId === 'agenthub'))) return;
+              if (previous.role !== 'user') continue;
+              const attachments = previous.attachments ?? [];
+              const attachmentSummary = `[Đính kèm ${attachments.length} tệp: ${attachments.map((a) => a.name).join(', ')}]`;
+              const text = attachments.length && previous.content === attachmentSummary ? '' : previous.content;
+              if (!text.trim() && !attachments.length) return;
+              // User-initiated Lead tasks use the start of the prompt as their title.
+              // This also avoids borrowing a prompt for an automatic report.
+              if (linkedTask && linkedTask.title !== `Lead: ${text.replace(/\s+/g, ' ').trim().slice(0, 60)}`) continue;
+              return { text, attachments: attachments.map((attachment) => ({ attachment })) };
             }
-            return '';
           })();
-          const isErrorMsg =
-            !isUser &&
-            (msg.content.includes('không trả về phản hồi') ||
-              msg.content.includes('thất bại') ||
-              msg.content.startsWith('⚠️') ||
-              msg.content.startsWith('❌'));
-          const linkedTask = msg.taskId ? tasks.find((t) => t.id === msg.taskId) : null;
+          const actionClass = `inline-flex min-h-8 sm:min-h-6 items-center gap-1 px-1.5 rounded text-[10px] transition ${
+            isUser
+              ? 'text-blue-100/80 hover:text-white hover:bg-blue-500/40'
+              : 'text-slate-400 hover:text-slate-100 hover:bg-hub-bg/60'
+          }`;
           const tel = linkedTask ? deriveTaskTelemetry(linkedTask, nowMs, snapshots) : null;
           const ctxInfo = tel ? formatContextDisplay(tel.contextUsage) : null;
           const displayAgentId = msg.agentId ?? linkedTask?.executorAgentId ?? settings.leadAgentId;
@@ -1438,7 +1446,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                 />
               )}
               <div
-                className={`max-w-[88%] sm:max-w-[82%] rounded-2xl px-3.5 py-2.5 text-sm space-y-2 ${
+                className={`group/message max-w-[88%] sm:max-w-[82%] rounded-2xl px-3.5 py-2.5 text-sm space-y-2 ${
                   isUser
                     ? 'bg-sky-600 text-white'
                     : tel?.isActive
@@ -1513,30 +1521,13 @@ export const CenterChat: React.FC<CenterChatProps> = ({
 
                 <ChatMediaList attachments={msg.attachments} isUser={isUser} />
 
-                <div className="flex items-center justify-end gap-1.5">
-                  {(isUser || isErrorMsg) && prevUserText.trim() && (
-                    <button
-                      type="button"
-                      onClick={() => void sendTextNow(prevUserText, [])}
-                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] transition ${
-                        isUser
-                          ? 'text-blue-100/80 hover:text-white hover:bg-blue-500/40'
-                          : 'text-amber-300 hover:text-amber-200 hover:bg-amber-500/20'
-                      }`}
-                      title="Gửi lại tin nhắn này"
-                    >
-                      <RotateCcw className="w-3 h-3" /> Thử lại
-                    </button>
-                  )}
+                <div className="flex items-center justify-end gap-1.5 transition-opacity [@media(hover:hover)_and_(pointer:fine)]:sm:opacity-0 group-hover/message:opacity-100 group-focus-within/message:opacity-100">
                   <button
                     type="button"
                     onClick={() => void handleCopyMessage(msg.id, msg.content)}
-                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] transition ${
-                      isUser
-                        ? 'text-blue-100/80 hover:text-white hover:bg-blue-500/40'
-                        : 'text-slate-400 hover:text-slate-100 hover:bg-hub-bg/60'
-                    }`}
+                    className={actionClass}
                     title="Sao chép nội dung tin nhắn"
+                    aria-label="Sao chép nội dung tin nhắn"
                   >
                     {copiedMsgId === msg.id ? (
                       <>
@@ -1548,6 +1539,33 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                       </>
                     )}
                   </button>
+                  {isUser && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInput(msg.content);
+                        setSlashPaletteOpen(false);
+                        inputRef.current?.focus();
+                      }}
+                      className={actionClass}
+                      title="Sửa tin nhắn"
+                      aria-label="Sửa tin nhắn"
+                    >
+                      <FilePenLine className="w-3 h-3" /> Sửa
+                    </button>
+                  )}
+                  {retryPrompt && (
+                    <button
+                      type="button"
+                      onClick={() => void sendTextNow(retryPrompt.text, retryPrompt.attachments, 'steer')}
+                      disabled={uploadingFiles}
+                      className={`${actionClass} disabled:opacity-40`}
+                      title="Thử lại phản hồi của Lead"
+                      aria-label="Thử lại phản hồi của Lead"
+                    >
+                      <RotateCcw className="w-3 h-3" /> Thử lại
+                    </button>
+                  )}
                 </div>
 
                 {/* Nested Executor Replies Thread under this Lead Message */}
@@ -2048,12 +2066,19 @@ export const CenterChat: React.FC<CenterChatProps> = ({
             >
               <Paperclip className="w-4 h-4" />
             </button>
-            <input
+            <textarea
               ref={inputRef}
+              rows={1}
               value={input}
               onChange={(e) => {
                 setInput(e.target.value);
                 if (e.target.value.startsWith('/')) setSlashPaletteOpen(true);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  e.currentTarget.form?.requestSubmit();
+                }
               }}
               onPaste={(e) => {
                 const items = e.clipboardData?.files;
@@ -2069,7 +2094,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                     : 'Lead đang xử lý — nhập tiếp để xếp hàng đợi tự gửi...'
                   : 'Nhắn với Lead Agent, dán ảnh hoặc gõ /...'
               }
-              className="flex-1 min-w-0 bg-transparent px-1.5 py-1.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+              className="flex-1 min-w-0 resize-none bg-transparent px-1.5 py-1.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
             />
             {!isLeadBusy && (
               <button
