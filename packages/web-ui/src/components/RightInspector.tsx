@@ -171,6 +171,7 @@ function detectLangLabel(filePath: string): string {
 interface RightInspectorProps {
   task: TaskRecord | null;
   requestedDiff?: { taskId: string };
+  diffOnly?: boolean;
   tasks?: TaskRecord[];
   snapshots?: Record<string, QuotaSnapshot>;
   onSelectTask?: (taskId: string) => void;
@@ -205,6 +206,7 @@ type InspectorTab = 'stream' | 'diff' | 'quota' | 'critic';
 export const RightInspector: React.FC<RightInspectorProps> = ({
   task,
   requestedDiff,
+  diffOnly = false,
   tasks = [],
   snapshots,
   onSelectTask,
@@ -213,7 +215,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onAskCritic,
   onCollapse,
 }) => {
-  const [tab, setTab] = useState<InspectorTab>(() => requestedDiff && requestedDiff.taskId === task?.id ? 'diff' : 'stream');
+  const [selectedTab, setTab] = useState<InspectorTab>(() => requestedDiff && requestedDiff.taskId === task?.id ? 'diff' : 'stream');
+  const tab = diffOnly ? 'diff' : selectedTab;
   const [tasksExpanded, setTasksExpanded] = useState(false);
   const [taskSearch, setTaskSearch] = useState('');
   const [streamMode, setStreamMode] = useState<'cards' | 'raw'>('cards');
@@ -259,6 +262,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   }, [taskId]);
 
   useEffect(() => {
+    if (diffOnly) return;
     if (!taskId) {
       setPagedLogs([]);
       setNextAfter(0);
@@ -286,7 +290,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [taskId]);
+  }, [diffOnly, taskId]);
 
   const handleLoadMoreLogs = async () => {
     if (!taskId || loadingLogs) return;
@@ -563,7 +567,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   return (
     <aside className="flex flex-col h-full bg-hub-panel border-l border-hub-border overflow-hidden">
       {/* Unified Compact Task Header + Collapsible Task Switcher (~68px total) */}
-      {(() => {
+      {!diffOnly && (() => {
         const activeTaskForTelemetry: TaskRecord = { ...task, logs: mergedLogs };
         const tel = deriveTaskTelemetry(activeTaskForTelemetry, nowMs, snapshots);
         const ctxInfo = formatContextDisplay(tel.contextUsage);
@@ -792,7 +796,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       })()}
 
       {/* Tabs */}
-      <div className="grid grid-cols-4 border-b border-hub-border bg-hub-bg/60 text-[11px] shrink-0">
+      {!diffOnly && <div className="grid grid-cols-4 border-b border-hub-border bg-hub-bg/60 text-[11px] shrink-0">
         {[
           { id: 'stream', label: 'Terminal', icon: <Terminal className="w-3.5 h-3.5" /> },
           { id: 'diff', label: 'Git Diff', icon: <GitCompare className="w-3.5 h-3.5" /> },
@@ -813,10 +817,10 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             <span>{item.label}</span>
           </button>
         ))}
-      </div>
+      </div>}
 
       {/* Tab Body */}
-      <div className="flex-1 overflow-y-auto p-3">
+      <div className="flex-1 overflow-y-auto p-3 max-md:min-w-0 max-md:overflow-x-hidden">
         {tab === 'stream' && (
           <div className="flex flex-col h-full space-y-2">
             <div className="flex items-center justify-between text-[11px]">
@@ -983,9 +987,10 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               </span>
               <div className="flex items-center gap-1.5">
                 <select
+                  aria-label="Cách áp dụng thay đổi"
                   value={applyMode}
                   onChange={(e) => setApplyMode(e.target.value as ApplyResultMode)}
-                  className="rounded bg-hub-bg border border-hub-border px-1.5 py-1 text-[11px] text-slate-200"
+                  className="rounded bg-hub-bg border border-hub-border px-1.5 py-1 text-[11px] text-slate-200 max-md:min-h-11 focus-visible:outline-sky-400"
                 >
                   <option value="merge">Merge --no-ff</option>
                   <option value="cherry-pick">Cherry-pick</option>
@@ -994,17 +999,18 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 <button
                   type="button"
                   onClick={() => void handleApplyResult()}
-                  className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium flex items-center gap-1"
+                  className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium flex items-center gap-1 max-md:min-h-11 focus-visible:outline-sky-400"
                 >
                   <GitMerge className="w-3 h-3" /> Áp dụng
                 </button>
                 <button
                   type="button"
+                  aria-label="Tải lại Diff"
                   onClick={() => {
                     void onRefreshDiff(task.id);
                     void loadDiffFiles(task.id);
                   }}
-                  className="text-xs text-blue-400 hover:text-blue-300 flex items-center gap-1"
+                  className="text-xs text-blue-400 hover:text-blue-300 flex items-center justify-center gap-1 max-md:size-11 focus-visible:outline-sky-400"
                 >
                   <RefreshCw className="w-3 h-3" />
                 </button>
@@ -1023,7 +1029,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 <button
                   type="button"
                   onClick={() => setBatchOpen((v) => !v)}
-                  className="w-full px-2.5 py-2 flex items-center justify-between text-left text-[11px] font-semibold text-slate-200 hover:bg-hub-card"
+                  className="w-full px-2.5 py-2 flex items-center justify-between text-left text-[11px] font-semibold text-slate-200 hover:bg-hub-card max-md:min-h-11 focus-visible:outline-sky-400"
                 >
                   <span className="flex items-center gap-1.5">
                     <GitMerge className="w-3.5 h-3.5 text-emerald-400" />
@@ -1045,7 +1051,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                             key={bt.id}
                             type="button"
                             onClick={() => toggleBatchTask(bt.id)}
-                            className={`w-full px-2 py-1 rounded-lg border text-left flex items-center justify-between gap-2 ${
+                            className={`w-full px-2 py-1 rounded-lg border text-left flex items-center justify-between gap-2 max-md:min-h-11 focus-visible:outline-sky-400 ${
                               checked
                                 ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-100'
                                 : 'bg-hub-bg/60 border-hub-border text-slate-300 hover:bg-hub-card'
@@ -1059,7 +1065,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                               )}
                               <span className="truncate">{bt.title}</span>
                             </span>
-                            <span className="font-mono text-[10px] text-slate-400 shrink-0">
+                            <span className="font-mono text-[10px] text-slate-400 shrink-0 max-md:max-w-[40%] max-md:truncate">
                               {bt.branchName?.replace(/^agenthub\//, '')}
                             </span>
                           </button>
@@ -1095,11 +1101,12 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         </div>
                       )}
 
-                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <div className="flex items-center justify-between gap-2 pt-0.5 max-md:flex-wrap">
                       <select
+                        aria-label="Cách gộp nhánh"
                         value={batchMode}
                         onChange={(e) => setBatchMode(e.target.value as 'merge' | 'cherry-pick')}
-                        className="rounded bg-hub-bg border border-hub-border px-2 py-1 text-[11px] text-slate-200"
+                        className="rounded bg-hub-bg border border-hub-border px-2 py-1 text-[11px] text-slate-200 max-md:min-h-11 focus-visible:outline-sky-400"
                       >
                         <option value="merge">Merge --no-ff tuần tự</option>
                         <option value="cherry-pick">Cherry-pick tuần tự</option>
@@ -1108,7 +1115,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         type="button"
                         disabled={batchSelectedIds.length === 0 || batchRunning}
                         onClick={() => void handleRunBatchApply()}
-                        className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-semibold flex items-center gap-1"
+                        className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-semibold flex items-center gap-1 max-md:min-h-11 focus-visible:outline-sky-400"
                       >
                         <GitMerge className="w-3 h-3" />
                         {batchRunning
@@ -1145,10 +1152,11 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               <div className="space-y-1.5">
                 {diffFiles.length > 8 && (
                   <input
+                    aria-label="Lọc tên file"
                     value={diffFilter}
                     onChange={(e) => setDiffFilter(e.target.value)}
                     placeholder="Lọc tên file..."
-                    className="w-full rounded-lg bg-hub-bg border border-hub-border px-2.5 py-1 text-[11px] text-slate-200"
+                    className="w-full rounded-lg bg-hub-bg border border-hub-border px-2.5 py-1 text-[11px] text-slate-200 max-md:min-h-11 focus-visible:outline-sky-400"
                   />
                 )}
                 <div className="max-h-40 overflow-y-auto space-y-1">
@@ -1159,13 +1167,13 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         key={f.path}
                         type="button"
                         onClick={() => void handleOpenDiffFile(f.path)}
-                        className={`w-full px-2 py-1.5 rounded-lg border text-left text-[11px] flex items-center justify-between gap-2 ${
+                        className={`w-full px-2 py-1.5 rounded-lg border text-left text-[11px] flex items-center justify-between gap-2 max-md:min-h-11 focus-visible:outline-sky-400 ${
                           selectedDiffFile === f.path
                             ? 'bg-blue-600/20 border-blue-500/50 text-blue-200'
                             : 'bg-hub-bg/60 border-hub-border text-slate-300 hover:bg-hub-card'
                         }`}
                       >
-                        <span className="font-mono truncate flex items-center gap-1.5">
+                        <span className="font-mono truncate flex items-center gap-1.5" title={f.path}>
                           <FileCode2 className="w-3 h-3 text-blue-400 shrink-0" />
                           {f.path}
                         </span>
@@ -1182,7 +1190,11 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               </div>
             )}
 
-            <pre className="rounded-xl bg-black/70 border border-hub-border p-3 font-mono text-[11px] overflow-x-auto whitespace-pre-wrap">
+            <pre
+              tabIndex={diffOnly ? 0 : undefined}
+              aria-label={diffOnly ? 'Nội dung Git Diff' : undefined}
+              className="max-w-full rounded-xl bg-black/70 border border-hub-border p-3 font-mono text-[11px] overflow-x-auto whitespace-pre-wrap max-md:whitespace-pre focus-visible:outline-sky-400"
+            >
               {loadingFileDiff ? (
                 <span className="text-slate-400">Đang tải diff...</span>
               ) : (selectedFileDiffText || task.diffText) ? (

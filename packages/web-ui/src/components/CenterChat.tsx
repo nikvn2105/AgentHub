@@ -141,7 +141,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onResolve 
   };
 
   return (
-    <div className="rounded-xl bg-hub-card border border-amber-500/40 p-3 space-y-2.5">
+    <div className="rounded-xl bg-hub-card border border-amber-500/40 p-3 space-y-2.5 max-md:break-words">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="space-y-0.5 min-w-0">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -157,7 +157,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onResolve 
             <button
               type="button"
               onClick={() => void onResolve(approval.id, 'approved')}
-              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium flex items-center gap-1"
+              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium flex items-center gap-1 max-md:min-h-11 focus-visible:outline-sky-400"
             >
               <Check className="w-3.5 h-3.5" /> Duyệt & Chạy
             </button>
@@ -169,7 +169,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onResolve 
           <button
             type="button"
             onClick={() => void onResolve(approval.id, 'rejected')}
-            className="px-3 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 text-rose-300 text-xs font-medium flex items-center gap-1"
+            className="px-3 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 text-rose-300 text-xs font-medium flex items-center gap-1 max-md:min-h-11 focus-visible:outline-sky-400"
           >
             <X className="w-3.5 h-3.5" /> Từ chối
           </button>
@@ -217,7 +217,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onResolve 
       {/* Full Prompt */}
       {promptText && (
         <details className="text-[11px]" open>
-          <summary className="cursor-pointer text-slate-400 hover:text-slate-200 select-none">
+          <summary className="cursor-pointer text-slate-400 hover:text-slate-200 select-none max-md:min-h-11 max-md:py-3 focus-visible:outline-sky-400">
             Prompt đầy đủ ({promptText.length} ký tự)
           </summary>
           <pre className="mt-1 max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg bg-black/50 border border-hub-border p-2 font-mono text-[11px] text-slate-200">
@@ -230,7 +230,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onResolve 
       {(diffStat || diffFiles.length > 0) && (
         <div className="space-y-1.5 text-[11px]">
           {diffStat && (
-            <pre className="rounded-lg bg-black/50 border border-hub-border p-2 font-mono text-[10px] text-slate-300 overflow-x-auto">
+            <pre className="rounded-lg bg-black/50 border border-hub-border p-2 font-mono text-[10px] max-md:text-[11px] text-slate-300 overflow-x-auto">
               {diffStat}
             </pre>
           )}
@@ -241,7 +241,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onResolve 
                   <button
                     type="button"
                     onClick={() => void handleOpenFileDiff(f.path)}
-                    className="w-full px-2 py-1 flex items-center justify-between text-left hover:bg-hub-card/60"
+                    className="w-full px-2 py-1 flex items-center justify-between text-left hover:bg-hub-card/60 max-md:min-h-11 focus-visible:outline-sky-400"
                   >
                     <span className="font-mono text-slate-200 flex items-center gap-1 truncate">
                       <FileCode2 className="w-3 h-3 text-blue-400 shrink-0" />
@@ -1842,7 +1842,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                                         event.stopPropagation();
                                         onSelectTask(childTaskId, 'diff');
                                       }}
-                                      className="rounded px-1.5 py-1 text-[10px] text-sky-300 hover:bg-sky-500/15"
+                                      className="rounded px-1.5 py-1 text-[10px] text-sky-300 hover:bg-sky-500/15 max-md:min-h-11 focus-visible:outline-sky-400"
                                     >
                                       Xem thay đổi
                                     </button>
@@ -1943,7 +1943,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                   <button
                     type="button"
                     onClick={() => onSelectTask(executorTaskId, 'diff')}
-                    className="rounded px-2 py-1 text-xs text-sky-300 hover:bg-sky-500/15"
+                    className="rounded px-2 py-1 text-xs text-sky-300 hover:bg-sky-500/15 max-md:min-h-11 focus-visible:outline-sky-400"
                   >
                     Xem thay đổi
                   </button>

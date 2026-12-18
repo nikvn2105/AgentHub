@@ -1,6 +1,9 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
+  ArrowLeft,
+  ChevronRight,
   Cpu,
+  Menu,
   Settings,
   Smartphone,
   OctagonAlert,
@@ -11,6 +14,7 @@ import {
   PanelRight,
   PanelLeftOpen,
   PanelRightOpen,
+  X,
 } from 'lucide-react';
 import { ChatAttachment, ChatMessage, ChatSearchMatch, Conversation, DEFAULT_CONVERSATION_ID, HubSettings, TaskRecord, WsEvent } from '@agenthub/shared';
 import {
@@ -28,15 +32,18 @@ import {
 import { LeftSidebar } from './components/LeftSidebar';
 import { ApprovalCard, CenterChat } from './components/CenterChat';
 import { ChatSearchDialog } from './components/ChatSearchDialog';
-import { ConversationList } from './components/ConversationList';
+import { ConversationList, formatRelativeTime } from './components/ConversationList';
 import { RightInspector } from './components/RightInspector';
 import { SettingsView } from './components/SettingsView';
 import { RemotePairingView } from './components/RemotePairingView';
 import { InsightsView } from './components/InsightsView';
 import { MobileNav, MobileTab } from './components/MobileNav';
 import { LiveAgentStrip } from './components/LiveAgentStrip';
+import { AgentAvatar } from './components/AgentAvatar';
+import { deriveTaskTelemetry } from './utils/agent-activity';
 
 type TopView = 'command' | 'insights' | 'settings' | 'remote';
+type MobileView = MobileTab | 'task-diff' | 'all-tasks';
 
 const CONVERSATION_STORAGE_KEY = 'agenthub:conversation-id';
 const CHAT_PAGE_SIZE = 100;
@@ -75,7 +82,10 @@ export const App: React.FC = () => {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [requestedDiff, setRequestedDiff] = useState<{ taskId: string }>();
   const [view, setView] = useState<TopView>('command');
-  const [mobileTab, setMobileTab] = useState<MobileTab>('chat');
+  const [mobileView, setMobileView] = useState<MobileView>('chat');
+  const [conversationsOpen, setConversationsOpen] = useState(false);
+  const conversationsDrawerRef = useRef<HTMLDialogElement>(null);
+  const mobileDiffOpen = view === 'command' && mobileView === 'task-diff';
   const [wsConnected, setWsConnected] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -129,7 +139,25 @@ export const App: React.FC = () => {
   const knownTaskIdsRef = useRef<Set<string>>(new Set());
   const taskStatusMapRef = useRef<Map<string, string>>(new Map());
 
-  const requestedTaskId = requestedDiff?.taskId === selectedTaskId ? selectedTaskId : null;
+  useLayoutEffect(() => {
+    if (!conversationsOpen) return;
+    const drawer = conversationsDrawerRef.current!;
+    const previousFocus = document.activeElement;
+    const desktop = window.matchMedia('(min-width: 768px)');
+    const closeOnDesktop = () => {
+      if (desktop.matches) setConversationsOpen(false);
+    };
+    desktop.addEventListener('change', closeOnDesktop);
+    drawer.showModal();
+    return () => {
+      desktop.removeEventListener('change', closeOnDesktop);
+      drawer.close();
+      if (previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus();
+    };
+  }, [conversationsOpen]);
+
+  const requestedTaskId = mobileDiffOpen ? requestedDiff?.taskId :
+    requestedDiff?.taskId === selectedTaskId ? selectedTaskId : null;
   const hasRequestedTask = state?.tasks.some((task) => task.id === requestedTaskId);
   useEffect(() => {
     if (!requestedTaskId || hasRequestedTask) return;
@@ -459,9 +487,23 @@ export const App: React.FC = () => {
   const selectConversation = useCallback((id: string) => {
     setSavedConversationId(id);
     setSearchTarget(undefined);
-    setMobileTab('chat');
+    setConversationsOpen(false);
+    setMobileView('chat');
     setActionError(null);
   }, []);
+
+  const openMobileDiff = (id: string) => {
+    setActionError(null);
+    setSelectedTaskId(id);
+    setRequestedDiff({ taskId: id });
+    setMobileView('task-diff');
+  };
+
+  const openMobileTasks = (id?: string) => {
+    if (id) setSelectedTaskId(id);
+    setRequestedDiff(undefined);
+    setMobileView('all-tasks');
+  };
 
   const selectSearchMatch = (match: ChatSearchMatch) => {
     selectConversation(match.conversationId);
@@ -764,8 +806,13 @@ export const App: React.FC = () => {
     );
   }
 
-  const selectedTask = state.tasks.find((t) => t.id === selectedTaskId) ?? (requestedTaskId ? null : state.tasks[0] ?? null);
+  const selectedTask = state.tasks.find((t) => t.id === selectedTaskId) ??
+    (requestedDiff?.taskId === selectedTaskId ? null : state.tasks[0] ?? null);
   const pendingApprovals = state.approvals.filter((a) => a.status === 'pending');
+  const mobileDiffTask = mobileDiffOpen ? state.tasks.find((task) => task.id === requestedDiff?.taskId) : undefined;
+  const diffTasks = mobileView === 'diff' ? state.tasks
+    .filter((task) => !task.id.startsWith('lead_chat_') && (task.worktreePath || task.branchName || task.diffText.trim()))
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)) : [];
   const activeTaskCount = state.tasks.filter(
     (t) => t.status === 'running' || t.status === 'fixing' || t.status === 'reviewing' || t.status === 'queued',
   ).length;
@@ -779,7 +826,10 @@ export const App: React.FC = () => {
       selectedId={conversationId}
       onSelect={selectConversation}
       onCreate={handleCreateConversation}
-      onSearch={() => setSearchOpen(true)}
+      onSearch={() => {
+        setConversationsOpen(false);
+        setSearchOpen(true);
+      }}
       onRename={handleRenameConversation}
       onDelete={handleDeleteConversation}
     />
@@ -788,10 +838,50 @@ export const App: React.FC = () => {
   return (
     <div className="h-full flex flex-col bg-hub-bg text-zinc-100 overflow-hidden">
       {searchOpen && <ChatSearchDialog onClose={() => setSearchOpen(false)} onSelect={selectSearchMatch} />}
+      {conversationsOpen && (
+        <dialog
+          id="mobile-conversations"
+          ref={conversationsDrawerRef}
+          aria-label="Cuộc trò chuyện"
+          onCancel={(event) => {
+            event.preventDefault();
+            setConversationsOpen(false);
+          }}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setConversationsOpen(false);
+          }}
+          className="fixed inset-0 m-0 h-full max-h-none w-full max-w-none bg-transparent p-0 text-slate-100 backdrop:bg-black/60"
+        >
+          <div className="conversation-drawer flex h-full w-[calc(100%-3rem)] max-w-xs flex-col border-r border-hub-border bg-hub-panel shadow-xl">
+            <div className="pwa-safe-top flex shrink-0 justify-end border-b border-hub-border px-2 pt-[env(safe-area-inset-top)]">
+              <button type="button" aria-label="Đóng danh sách cuộc trò chuyện" onClick={() => setConversationsOpen(false)} className="grid size-11 place-items-center rounded-lg text-slate-400 hover:text-white focus-visible:outline-sky-400">
+                <X aria-hidden="true" className="size-5" />
+              </button>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+              {actionError && <p role="alert" className="mb-2 break-words text-xs text-rose-300">{actionError}</p>}
+              {conversationList}
+            </div>
+          </div>
+        </dialog>
+      )}
       {/* Slim Linear Top Bar with iOS Standalone Safe-Area Top Inset */}
-      <header className="pwa-safe-top pt-[env(safe-area-inset-top)] border-b border-hub-border bg-hub-panel shrink-0">
-        <div className="h-10 sm:h-11 px-2.5 sm:px-3.5 flex items-center justify-between gap-1.5">
+      <header className={`pwa-safe-top pt-[env(safe-area-inset-top)] border-b border-hub-border bg-hub-panel shrink-0 ${mobileDiffOpen ? 'max-md:border-0' : ''}`}>
+        <div className={`h-11 px-2.5 sm:px-3.5 items-center justify-between gap-1.5 ${mobileDiffOpen ? 'hidden md:flex' : 'flex'}`}>
         <div className="flex items-center gap-2 min-w-0">
+          {view === 'command' && mobileView === 'chat' && (
+            <button
+              type="button"
+              aria-label="Mở danh sách cuộc trò chuyện"
+              aria-haspopup="dialog"
+              aria-expanded={conversationsOpen}
+              aria-controls={conversationsOpen ? 'mobile-conversations' : undefined}
+              onClick={() => setConversationsOpen(true)}
+              className="-ml-1.5 grid size-11 shrink-0 place-items-center rounded-lg text-slate-300 hover:bg-hub-card focus-visible:outline-sky-400 md:hidden"
+            >
+              <Menu aria-hidden="true" className="size-5" />
+            </button>
+          )}
           {view === 'command' && (
             <button
               type="button"
@@ -806,7 +896,7 @@ export const App: React.FC = () => {
               <PanelLeft className="w-3.5 h-3.5" />
             </button>
           )}
-          <div className="w-6 h-6 rounded-lg bg-gradient-to-br from-sky-500 to-emerald-500 flex items-center justify-center shrink-0">
+          <div className={`w-6 h-6 rounded-lg bg-gradient-to-br from-sky-500 to-emerald-500 items-center justify-center shrink-0 ${view === 'command' && mobileView === 'chat' ? 'hidden md:flex' : 'flex'}`}>
             <Cpu className="w-3.5 h-3.5 text-white" />
           </div>
           <span className="hidden sm:inline font-semibold text-sm tracking-tight truncate">AgentHub</span>
@@ -819,12 +909,14 @@ export const App: React.FC = () => {
           {view === 'command' && activeTaskCount > 0 && (
             <button
               type="button"
-              onClick={() => setMobileTab('tasks')}
-              className="md:hidden inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/35 text-sky-300 text-[11px] font-medium shrink-0"
+              onClick={() => openMobileTasks()}
+              className="md:hidden inline-flex min-h-11 items-center text-sky-300 text-[11px] font-medium shrink-0 rounded focus-visible:outline-sky-400"
               title="Xem tác vụ đang chạy"
             >
-              <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-pulse" />
-              {activeTaskCount} chạy
+              <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/35 bg-sky-500/15 px-2 py-0.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-pulse" />
+                {activeTaskCount} chạy
+              </span>
             </button>
           )}
           <span className="hidden lg:inline text-[11px] text-zinc-400">
@@ -1015,9 +1107,10 @@ export const App: React.FC = () => {
           snapshots={state.snapshots}
           selectedTaskId={selectedTask?.id ?? null}
           onSelectTask={(id) => {
-            setSelectedTaskId(id);
             if (window.innerWidth < 768) {
-              setMobileTab('tasks');
+              openMobileTasks(id);
+            } else {
+              setSelectedTaskId(id);
             }
           }}
         />
@@ -1160,7 +1253,7 @@ export const App: React.FC = () => {
 
             {/* Mobile-first PWA Layout */}
             <div className="md:hidden h-full overflow-hidden">
-              {mobileTab === 'chat' && conversationId && (
+              {mobileView === 'chat' && conversationId && (
                 <CenterChat
                   key={conversationId}
                   conversationId={conversationId}
@@ -1182,59 +1275,117 @@ export const App: React.FC = () => {
                   onUpdateSettings={handleUpdateSettings}
                   onResolveApproval={handleResolveApproval}
                   onSelectTask={(id, tab) => {
-                    setSelectedTaskId(id);
-                    setRequestedDiff(tab === 'diff' ? { taskId: id } : undefined);
-                    setMobileTab('tasks');
+                    if (tab === 'diff') openMobileDiff(id);
+                    else openMobileTasks(id);
                   }}
                 />
               )}
 
-              {mobileTab === 'conversations' && (
-                <div className="h-full overflow-y-auto bg-hub-panel p-3">{conversationList}</div>
-              )}
-
-              {mobileTab === 'tasks' && (
-                <RightInspector
-                  task={selectedTask}
-                  requestedDiff={requestedDiff}
-                  tasks={state.tasks}
-                  snapshots={state.snapshots}
-                  onSelectTask={setSelectedTaskId}
-                  onKillTask={handleKillTask}
-                  onRefreshDiff={handleRefreshDiff}
-                  onAskCritic={handleAskCritic}
-                />
-              )}
-
-              {mobileTab === 'quota' && (
+              {mobileView === 'quota' && (
                 <LeftSidebar
                   settings={state.settings}
                   profiles={state.profiles}
                   snapshots={state.snapshots}
                   tasks={state.tasks}
                   selectedTaskId={selectedTask?.id ?? null}
-                  onSelectTask={(id) => {
-                    setSelectedTaskId(id);
-                    setMobileTab('tasks');
-                  }}
+                  onSelectTask={openMobileTasks}
                   onRefreshQuota={handleRefreshQuota}
                   onUpdateSettings={handleUpdateSettings}
                   hideTasks
                 />
               )}
 
-              {mobileTab === 'approvals' && (
-                <div className="h-full overflow-y-auto p-4 space-y-3">
-                  <h2 className="text-sm font-bold text-slate-100">
-                    Yêu cầu phê duyệt ({pendingApprovals.length})
-                  </h2>
-                  {pendingApprovals.length === 0 ? (
-                    <p className="text-xs text-slate-500">Không có yêu cầu nào đang chờ duyệt.</p>
-                  ) : (
-                    pendingApprovals.map((apr) => (
-                      <ApprovalCard key={apr.id} approval={apr} onResolve={handleResolveApproval} />
-                    ))
+              {mobileView === 'diff' && (
+                <div className="h-full overflow-x-hidden overflow-y-auto p-3 space-y-4">
+                  {pendingApprovals.length > 0 && (
+                    <section className="space-y-2" aria-labelledby="mobile-approvals-title">
+                      <h2 id="mobile-approvals-title" className="text-sm font-semibold">Yêu cầu phê duyệt ({pendingApprovals.length})</h2>
+                      {pendingApprovals.map((approval) => (
+                        <ApprovalCard key={approval.id} approval={approval} onResolve={async (id, decision) => {
+                          setActionError(null);
+                          try {
+                            await handleResolveApproval(id, decision);
+                          } catch (error: unknown) {
+                            setActionError(error instanceof Error ? error.message : 'Không thể xử lý yêu cầu phê duyệt.');
+                          }
+                        }} />
+                      ))}
+                    </section>
                   )}
+                  <section className="space-y-2" aria-labelledby="mobile-diff-title">
+                    <h2 id="mobile-diff-title" className="text-sm font-semibold">Thay đổi mã nguồn</h2>
+                    {diffTasks.length === 0 ? (
+                      <p className="text-xs text-slate-400">Chưa có tác vụ nào có thay đổi hoặc worktree.</p>
+                    ) : (
+                      <ul className="space-y-1">
+                        {diffTasks.map((task) => {
+                          const telemetry = deriveTaskTelemetry(task, Date.now());
+                          return (
+                            <li key={task.id}>
+                              <button
+                                type="button"
+                                onClick={() => openMobileDiff(task.id)}
+                                className="flex min-h-11 w-full items-center gap-2.5 rounded-lg border border-hub-border bg-hub-panel px-2.5 py-2 text-left hover:bg-hub-card focus-visible:outline-sky-400"
+                              >
+                                <AgentAvatar agentId={task.executorAgentId} mood={telemetry.mood} size="sm" role="exec" />
+                                <span className="min-w-0 flex-1">
+                                  <span className="block truncate text-sm font-medium">{task.title}</span>
+                                  <span className="flex flex-wrap items-center gap-x-1.5 text-[11px] text-slate-400">
+                                    <span className="max-w-full truncate">{task.executorAgentId}</span>
+                                    <time dateTime={task.updatedAt}>{formatRelativeTime(task.updatedAt)}</time>
+                                  </span>
+                                </span>
+                                <span className="shrink-0 rounded border border-hub-border bg-hub-card px-1.5 py-0.5 text-[11px] text-slate-300">
+                                  {task.status === 'rejected' ? 'Đã từ chối' : telemetry.label}
+                                </span>
+                                <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-slate-400" />
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </section>
+                  <button type="button" onClick={() => openMobileTasks()} className="inline-flex min-h-11 items-center rounded px-2 text-sm text-sky-400 hover:bg-hub-card focus-visible:outline-sky-400">
+                    Tất cả tác vụ
+                  </button>
+                </div>
+              )}
+
+              {(mobileView === 'all-tasks' || mobileDiffOpen) && (
+                <div className={`flex h-full min-w-0 flex-col ${mobileDiffOpen ? 'pb-[env(safe-area-inset-bottom)]' : ''}`}>
+                  <div className="flex shrink-0 items-center gap-2 border-b border-hub-border bg-hub-panel px-2">
+                    <button
+                      type="button"
+                      aria-label="Quay lại danh sách Diff"
+                      onClick={() => {
+                        setRequestedDiff(undefined);
+                        setMobileView('diff');
+                      }}
+                      className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded px-2 text-sm text-sky-400 hover:bg-hub-card focus-visible:outline-sky-400"
+                    >
+                      <ArrowLeft aria-hidden="true" className="size-4" /> Diff
+                    </button>
+                    <h2 className="truncate text-sm font-semibold">{mobileDiffOpen ? mobileDiffTask?.title : 'Tất cả tác vụ'}</h2>
+                  </div>
+                  <div className="min-h-0 flex-1">
+                    {mobileDiffOpen && !mobileDiffTask ? (
+                      <p role="status" className="p-3 text-sm text-slate-400">{actionError ? 'Không thể mở Diff.' : 'Đang tải tác vụ…'}</p>
+                    ) : (
+                      <RightInspector
+                        key={mobileView}
+                        task={mobileDiffOpen ? mobileDiffTask ?? null : selectedTask}
+                        requestedDiff={mobileDiffOpen ? requestedDiff : undefined}
+                        diffOnly={mobileDiffOpen}
+                        tasks={state.tasks}
+                        snapshots={state.snapshots}
+                        onSelectTask={mobileDiffOpen ? undefined : setSelectedTaskId}
+                        onKillTask={handleKillTask}
+                        onRefreshDiff={handleRefreshDiff}
+                        onAskCritic={handleAskCritic}
+                      />
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -1242,12 +1393,11 @@ export const App: React.FC = () => {
         )}
       </div>
 
-      {view === 'command' && (
+      {view === 'command' && !mobileDiffOpen && (
         <MobileNav
-          activeTab={mobileTab}
+          activeTab={mobileView === 'all-tasks' || mobileView === 'task-diff' ? 'diff' : mobileView}
           pendingApprovalCount={pendingApprovals.length}
-          activeTaskCount={activeTaskCount}
-          onSelect={setMobileTab}
+          onSelect={setMobileView}
         />
       )}
     </div>

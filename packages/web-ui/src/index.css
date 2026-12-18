@@ -64,6 +64,14 @@
   50% { opacity: 0; }
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .conversation-drawer { animation: conversation-drawer-in 180ms ease-out; }
+
+  @keyframes conversation-drawer-in {
+    from { transform: translateX(-100%); }
+  }
+}
+
 /* Dot-inspired Agent Companion Animations (zero SVG transform-origin drift on iOS Safari) */
 @keyframes dot-float {
   0%, 100% { transform: translateY(0px); }
