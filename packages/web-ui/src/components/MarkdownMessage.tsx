@@ -230,10 +230,11 @@ type CodeHighlighter = typeof import('./codeHighlight');
 let highlighterPromise: Promise<CodeHighlighter> | undefined;
 const MAX_HIGHLIGHT_LENGTH = 20_000;
 
-const CodeBlockView: React.FC<{ lang: string; code: string; isStreaming: boolean }> = ({
+const CodeBlockView: React.FC<{ lang: string; code: string; isStreaming: boolean; cursor?: React.ReactNode }> = ({
   lang,
   code,
   isStreaming,
+  cursor,
 }) => {
   const [copied, setCopied] = useState(false);
   const [highlighter, setHighlighter] = useState<CodeHighlighter>();
@@ -281,6 +282,7 @@ const CodeBlockView: React.FC<{ lang: string; code: string; isStreaming: boolean
         ) : (
           <code>{code}</code>
         )}
+        {cursor}
       </pre>
     </div>
   );
@@ -290,6 +292,7 @@ interface MarkdownMessageProps {
   content: string;
   isStreaming?: boolean;
   collapsible?: boolean;
+  showCursor?: boolean;
 }
 
 const COLLAPSE_CHAR_LIMIT = 1800;
@@ -299,6 +302,7 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
   content,
   isStreaming = false,
   collapsible = true,
+  showCursor = false,
 }) => {
   const [expanded, setExpanded] = useState(false);
 
@@ -318,15 +322,26 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
   }, [content, isLong, expanded]);
 
   const blocks = useMemo(() => parseBlocks(displayedText), [displayedText]);
+  const cursor = isStreaming && showCursor && (
+    <span aria-hidden="true" className="inline-block h-[1em] w-0.5 ml-0.5 align-middle bg-sky-300 motion-safe:animate-[chat-cursor-blink_1s_step-end_infinite]" />
+  );
+  const lastBlockType = blocks.at(-1)?.type;
 
   return (
     <div className="space-y-2 text-xs sm:text-sm leading-relaxed break-words">
       {blocks.map((block, bIdx) => {
         const bk = `b-${bIdx}`;
+        const endCursor = bIdx === blocks.length - 1 ? cursor : null;
         switch (block.type) {
           case 'code':
             return (
-              <CodeBlockView key={bk} lang={block.lang} code={block.code} isStreaming={isStreaming && !block.closed} />
+              <CodeBlockView
+                key={bk}
+                lang={block.lang}
+                code={block.code}
+                isStreaming={isStreaming && !block.closed}
+                cursor={endCursor}
+              />
             );
           case 'hr':
             return <hr key={bk} className="border-hub-border/70 my-2" />;
@@ -340,6 +355,7 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
             return (
               <div key={bk} className={cls}>
                 {renderInline(block.text, bk)}
+                {endCursor}
               </div>
             );
           }
@@ -350,7 +366,10 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
                 className="border-l-2 border-blue-400/60 pl-2.5 py-0.5 text-slate-300 bg-hub-bg/40 rounded-r-lg space-y-1"
               >
                 {block.lines.map((l, li) => (
-                  <p key={`${bk}-q-${li}`}>{renderInline(l, `${bk}-q-${li}`)}</p>
+                  <p key={`${bk}-q-${li}`}>
+                    {renderInline(l, `${bk}-q-${li}`)}
+                    {li === block.lines.length - 1 && endCursor}
+                  </p>
                 ))}
               </blockquote>
             );
@@ -359,7 +378,10 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
               return (
                 <ol key={bk} className="list-decimal pl-5 space-y-1 text-slate-100">
                   {block.items.map((item, ii) => (
-                    <li key={`${bk}-ol-${ii}`}>{renderInline(item, `${bk}-ol-${ii}`)}</li>
+                    <li key={`${bk}-ol-${ii}`}>
+                      {renderInline(item, `${bk}-ol-${ii}`)}
+                      {ii === block.items.length - 1 && endCursor}
+                    </li>
                   ))}
                 </ol>
               );
@@ -367,7 +389,10 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
             return (
               <ul key={bk} className="list-disc pl-5 space-y-1 text-slate-100">
                 {block.items.map((item, ii) => (
-                  <li key={`${bk}-ul-${ii}`}>{renderInline(item, `${bk}-ul-${ii}`)}</li>
+                  <li key={`${bk}-ul-${ii}`}>
+                    {renderInline(item, `${bk}-ul-${ii}`)}
+                    {ii === block.items.length - 1 && endCursor}
+                  </li>
                 ))}
               </ul>
             );
@@ -406,10 +431,12 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
             return (
               <p key={bk} className="whitespace-pre-wrap">
                 {renderInline(block.text, bk)}
+                {endCursor}
               </p>
             );
         }
       })}
+      {(!lastBlockType || lastBlockType === 'table' || lastBlockType === 'hr') && cursor}
 
       {isLong && (
         <button

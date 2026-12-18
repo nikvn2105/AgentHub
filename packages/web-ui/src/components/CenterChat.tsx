@@ -510,7 +510,6 @@ export const CenterChat: React.FC<CenterChatProps> = ({
     }
   };
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
-  const lastMsgIdRef = useRef<string | null>(null);
   const stickChatToBottomRef = useRef(true);
   const [showScrollDown, setShowScrollDown] = useState(false);
 
@@ -529,23 +528,19 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   // On initial mount (including switching back from another mobile tab), jump immediately to bottom
   useLayoutEffect(() => {
     scrollChatToBottom();
-    const raf = window.requestAnimationFrame(() => scrollChatToBottom());
-    const timer = window.setTimeout(() => scrollChatToBottom(), 80);
+    const followChat = () => {
+      if (stickChatToBottomRef.current) scrollChatToBottom();
+    };
+    const raf = window.requestAnimationFrame(followChat);
+    const timer = window.setTimeout(followChat, 80);
     return () => {
       window.cancelAnimationFrame(raf);
       window.clearTimeout(timer);
     };
   }, []);
 
-  useEffect(() => {
-    const lastId = messages.length > 0 ? messages[messages.length - 1].id : null;
-    if (lastId && lastId !== lastMsgIdRef.current) {
-      lastMsgIdRef.current = lastId;
-      if (stickChatToBottomRef.current) {
-        scrollChatToBottom();
-        window.requestAnimationFrame(() => scrollChatToBottom());
-      }
-    }
+  useLayoutEffect(() => {
+    if (messages.length > 0 && stickChatToBottomRef.current) scrollChatToBottom();
   }, [messages]);
 
   const handleChatScroll = (e: React.UIEvent<HTMLDivElement>) => {
@@ -1516,7 +1511,11 @@ export const CenterChat: React.FC<CenterChatProps> = ({
                     </div>
                   ) : null
                 ) : (
-                  <MarkdownMessage content={msg.content} isStreaming={Boolean(tel?.isActive)} />
+                  <MarkdownMessage
+                    content={msg.content}
+                    isStreaming={Boolean(tel?.isActive)}
+                    showCursor={msg.role === 'lead' && Boolean(linkedTask?.id.startsWith('lead_chat_'))}
+                  />
                 )}
 
                 <ChatMediaList attachments={msg.attachments} isUser={isUser} />

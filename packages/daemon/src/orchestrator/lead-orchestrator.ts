@@ -2093,6 +2093,21 @@ export class LeadOrchestrator {
 
     let leadReply = '';
     let leadSessionId: string | null = existingSessionId ?? null;
+    let latestStreamText = '';
+    let lastStreamAt = Number.NEGATIVE_INFINITY;
+    let streamTimer: ReturnType<typeof setTimeout> | undefined;
+    const broadcastLeadStream = () => {
+      streamTimer = undefined;
+      lastStreamAt = Date.now();
+      this.streamChatMessage(conversationId, {
+        id: leadMsgId,
+        role: 'lead',
+        agentId: leadProfile.id,
+        content: latestStreamText,
+        taskId: leadTask.id,
+        createdAt: leadMsgCreatedAt,
+      });
+    };
 
     const execution = (async () => {
       try {
@@ -2135,19 +2150,18 @@ export class LeadOrchestrator {
             this.quota.ingestLiveLine(leadProfile.id, line);
           },
           onStreamChunk: (accumulatedText) => {
-            this.streamChatMessage(conversationId, {
-              id: leadMsgId,
-              role: 'lead',
-              agentId: leadProfile.id,
-              content: accumulatedText,
-              taskId: leadTask.id,
-              createdAt: leadMsgCreatedAt,
-            });
+            latestStreamText = accumulatedText;
+            if (streamTimer !== undefined) return;
+            const delay = 100 - (Date.now() - lastStreamAt);
+            if (delay > 0) streamTimer = setTimeout(broadcastLeadStream, delay);
+            else broadcastLeadStream();
           },
         });
         leadReply = res.reply;
         leadSessionId = res.sessionId;
       } finally {
+        // The caller broadcasts the persisted final reply with the same message ID.
+        clearTimeout(streamTimer);
         const wasKilled = this.killedTaskIds.has(leadTask.id);
         const wasSteered = this.steeredLeadTaskIds.delete(leadTask.id);
         if (wasKilled) {

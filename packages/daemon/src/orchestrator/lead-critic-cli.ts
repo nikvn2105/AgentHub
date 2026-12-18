@@ -105,6 +105,7 @@ export function extractTextAndSessionFromCliLine(line: string): {
   text?: string;
   sessionId?: string;
   error?: string;
+  claudeEvent?: 'stream_event' | 'text_delta' | 'assistant' | 'result';
 } {
   const trimmed = line.trim();
   if (!trimmed) return {};
@@ -165,9 +166,19 @@ export function extractTextAndSessionFromCliLine(line: string): {
       return { sessionId };
     }
 
+    if (obj.type === 'stream_event' && obj.event && typeof obj.event === 'object') {
+      const event = obj.event as Record<string, unknown>;
+      if (event.type === 'content_block_delta' && event.delta && typeof event.delta === 'object') {
+        const delta = event.delta as Record<string, unknown>;
+        if (delta.type === 'text_delta' && typeof delta.text === 'string') {
+          return { text: delta.text, sessionId, claudeEvent: 'text_delta' };
+        }
+      }
+      return { sessionId, claudeEvent: 'stream_event' };
+    }
     // Claude stream-json result event
     if (obj.type === 'result' && typeof obj.result === 'string') {
-      return { text: obj.result, sessionId };
+      return { text: obj.result, sessionId, claudeEvent: 'result' };
     }
     // Claude stream-json assistant message
     if (obj.type === 'assistant' && obj.message && typeof obj.message === 'object') {
@@ -182,7 +193,7 @@ export function extractTextAndSessionFromCliLine(line: string): {
               typeof (c as Record<string, unknown>).text === 'string',
           )
           .map((c) => c.text);
-        if (parts.length > 0) return { text: parts.join(''), sessionId };
+        if (parts.length > 0) return { text: parts.join(''), sessionId, claudeEvent: 'assistant' };
       }
     }
     // Codex exec --json item.completed / agent_message (skip internal reasoning/tool items)
@@ -545,6 +556,15 @@ export async function runLeadChatViaCli(params: {
       cliArgs: [...baseCliArgs, ...extraArgs],
     };
     const invocation = buildTaskInvocation(profileForCall, effectivePrompt, cwd);
+    if (leadProfile.provider === 'claude' && onStreamChunk) {
+      const formatIndex = invocation.args.indexOf('--output-format');
+      const isStreamJson = formatIndex >= 0
+        ? invocation.args[formatIndex + 1] === 'stream-json'
+        : invocation.args.includes('--output-format=stream-json');
+      if (isStreamJson && !invocation.args.includes('--include-partial-messages')) {
+        invocation.args.push('--include-partial-messages');
+      }
+    }
     if (leadProfile.provider === 'codex' && sessionId) {
       // `codex exec resume [OPTIONS] <session_id> -` does NOT accept `-C`/`--cd` or `-s`/`--sandbox`
       const filtered: string[] = [];
@@ -577,6 +597,8 @@ export async function runLeadChatViaCli(params: {
     }
 
     const uniqueChunks: string[] = [];
+    let claudePartial = '';
+    let accumulatedText = '';
     let capturedSessionId = sessionId;
     const errLines: string[] = [];
     const runId = customRunId ?? `lead_chat_${crypto.randomBytes(4).toString('hex')}`;
@@ -587,16 +609,32 @@ export async function runLeadChatViaCli(params: {
           onSpawn?.(info);
         },
         onStdout: (line) => {
-          onStdoutLine?.(line);
-          onQuotaLine?.(line);
           const extracted = extractTextAndSessionFromCliLine(line);
+          const claudeEvent = leadProfile.provider === 'claude' ? extracted.claudeEvent : undefined;
+          // Completed assistant/result events retain text and usage for the task log and quota tracking.
+          if (claudeEvent !== 'stream_event' && claudeEvent !== 'text_delta') {
+            onStdoutLine?.(line);
+            onQuotaLine?.(line);
+          }
           if (extracted.sessionId) capturedSessionId = extracted.sessionId;
-          if (extracted.text) {
+          if (!extracted.text) return;
+          if (claudeEvent === 'text_delta') {
+            claudePartial += extracted.text;
+          } else if (claudeEvent === 'assistant' || claudeEvent === 'result') {
+            // Assistant snapshots replace the in-flight deltas. The result also repeats the final answer.
+            if (!extracted.text.trim()) return;
+            if (claudeEvent === 'result' && !claudePartial && uniqueChunks.length > 0) return;
+            uniqueChunks.push(extracted.text);
+            claudePartial = '';
+          } else {
             const trimmed = extracted.text.trim();
-            if (trimmed && uniqueChunks[uniqueChunks.length - 1] !== trimmed) {
-              uniqueChunks.push(trimmed);
-              onStreamChunk?.(uniqueChunks.join('\n\n'));
-            }
+            if (!trimmed || uniqueChunks.at(-1) === trimmed) return;
+            uniqueChunks.push(trimmed);
+          }
+          const nextText = [...uniqueChunks, ...(claudePartial ? [claudePartial] : [])].join('\n\n');
+          if (nextText !== accumulatedText) {
+            accumulatedText = nextText;
+            onStreamChunk?.(accumulatedText);
           }
         },
         onStderr: (line) => {
@@ -612,8 +650,8 @@ export async function runLeadChatViaCli(params: {
     });
 
     const reply =
-      uniqueChunks.length > 0
-        ? uniqueChunks.join('\n\n')
+      accumulatedText.trim()
+        ? accumulatedText
         : errLines.length > 0
           ? `Lead CLI (${leadProfile.id}) không trả về phản hồi: ${errLines.filter((l) => l.trim()).slice(0, 4).join(' | ')}`
           : `Lead CLI (${leadProfile.id}) đã hoàn tất nhưng không có nội dung trả về.`;

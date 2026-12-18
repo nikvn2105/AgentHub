@@ -7,7 +7,7 @@ import path from 'node:path';
 import type { DatabaseSync as NodeDatabaseSync } from 'node:sqlite';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentHubDatabase, CURRENT_SCHEMA_VERSION } from '../src/db/database.js';
 import { CodexPoolManager } from '../src/agents/codex-pool.js';
 import {
@@ -22,6 +22,7 @@ import {
   extractTextAndSessionFromCliLine,
   LEAD_ADMIN_SYSTEM_PROMPT_VI,
   LEAD_SYSTEM_PROMPT_VI,
+  runLeadChatViaCli,
 } from '../src/orchestrator/lead-critic-cli.js';
 import { TaskSemaphore } from '../src/orchestrator/task-semaphore.js';
 import { createAgentHubServer, type AgentHubServerContext } from '../src/server/app.js';
@@ -471,7 +472,46 @@ describe('MCP SDK Streamable HTTP, Lead/Critic CLI, Permissions & Hard Limits', 
     expect(sem.getActiveCounts()).toEqual({ global: 0, queued: 0 });
   });
 
-  it('streams Lead replies live under the same message ID, skips Codex reasoning in chat text, and enforces delegation prompt', async () => {
+  it.each([true, false])('reconciles Claude deltas with the final text (assistant snapshot: %s)', async (hasAssistant) => {
+    const db = await AgentHubDatabase.create(null);
+    const leadProfile = db.getProfile('claude')!;
+    db.close();
+    const runner = new FakeCliRunner();
+    const deltaLines = [
+      '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Xin"}}}',
+      '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hidden"}}}',
+      '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":" "}}}',
+      '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"chào.\\n"}}}',
+    ];
+    const assistant = '{"type":"assistant","message":{"content":[{"type":"text","text":"Xin chào.\\nDòng cuối."}]}}';
+    const result = '{"type":"result","session_id":"claude-session","result":"Xin chào.\\nDòng cuối."}';
+    runner.responder = (_req, callbacks) => {
+      for (const line of deltaLines) callbacks.onStdout(line);
+      if (hasAssistant) callbacks.onStdout(assistant);
+      callbacks.onStdout(result);
+      callbacks.onExit(0, null);
+    };
+
+    const onStreamChunk = vi.fn();
+    const onStdoutLine = vi.fn();
+    const reply = await runLeadChatViaCli({
+      leadProfile,
+      userMessage: 'Xin chào',
+      sessionId: null,
+      mcpUrl: 'http://127.0.0.1/mcp',
+      cwd: tmpDir,
+      runner,
+      onStreamChunk,
+      onStdoutLine,
+    });
+
+    expect(runner.spawned[0].args).toContain('--include-partial-messages');
+    expect(onStreamChunk.mock.calls.flat()).toEqual(['Xin', 'Xin ', 'Xin chào.\n', 'Xin chào.\nDòng cuối.']);
+    expect(onStdoutLine.mock.calls.flat()).toEqual(hasAssistant ? [assistant, result] : [result]);
+    expect(reply).toEqual({ reply: 'Xin chào.\nDòng cuối.', sessionId: 'claude-session' });
+  });
+
+  it('coalesces Lead broadcasts, flushes the final reply with the same ID, and skips Codex reasoning', async () => {
     expect(LEAD_SYSTEM_PROMPT_VI).toContain('dispatch_task');
     expect(LEAD_ADMIN_SYSTEM_PROMPT_VI).toContain('dispatch_task');
     expect(
@@ -494,20 +534,9 @@ describe('MCP SDK Streamable HTTP, Lead/Critic CLI, Permissions & Hard Limits', 
     const pool = new CodexPoolManager(db);
     const quota = new HybridQuotaEngine(db, pool);
     const runner = new FakeCliRunner();
-    runner.responder = (_req, callbacks) => {
-      setTimeout(() => {
-        callbacks.onStdout(
-          JSON.stringify({ type: 'item.completed', item: { type: 'reasoning', text: 'hidden thinking' } }),
-        );
-        callbacks.onStdout(
-          JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Bước 1: khảo sát.' } }),
-        );
-        callbacks.onStdout(
-          JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Bước 2: đã chia việc.' } }),
-        );
-        callbacks.onExit(0, null);
-      }, 10);
-    };
+    const spawned = new Promise<ProcessCallbacks>((resolve) => {
+      runner.responder = (_req, callbacks) => resolve(callbacks);
+    });
 
     const broadcastedChat: Array<{ id: string; content: string }> = [];
     const orch = new LeadOrchestrator(
@@ -523,16 +552,37 @@ describe('MCP SDK Streamable HTTP, Lead/Critic CLI, Permissions & Hard Limits', 
       },
     );
 
-    const res = await orch.handleLeadChat('Hãy sửa lỗi và chia việc');
-    expect(broadcastedChat.length).toBeGreaterThanOrEqual(3);
-    // All live stream chunks and the final persisted message share the EXACT same ID
-    const uniqueIds = new Set(broadcastedChat.map((m) => m.id));
-    expect(uniqueIds.size).toBe(1);
-    expect(broadcastedChat[0].id).toBe(res.leadMsg.id);
-    expect(broadcastedChat[0].content).toBe('Bước 1: khảo sát.');
-    expect(res.leadMsg.content).toBe('Bước 1: khảo sát.\n\nBước 2: đã chia việc.');
-    expect(res.leadMsg.content).not.toContain('hidden thinking');
-    db.close();
+    vi.useFakeTimers();
+    try {
+      const turn = orch.handleLeadChat('Hãy sửa lỗi và chia việc');
+      const callbacks = await spawned;
+      const emit = (text: string) => callbacks.onStdout(
+        JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text } }),
+      );
+      callbacks.onStdout(
+        JSON.stringify({ type: 'item.completed', item: { type: 'reasoning', text: 'hidden thinking' } }),
+      );
+      emit('Bước 1: khảo sát.');
+      emit('Bước 2: chia việc.');
+      emit('Bước 3: giao việc.');
+      const first = 'Bước 1: khảo sát.';
+      const coalesced = `${first}\n\nBước 2: chia việc.\n\nBước 3: giao việc.`;
+      vi.advanceTimersByTime(99);
+      expect(broadcastedChat.map((message) => message.content)).toEqual([first]);
+      vi.advanceTimersByTime(1);
+      expect(broadcastedChat.map((message) => message.content)).toEqual([first, coalesced]);
+
+      emit('Đã xong.');
+      callbacks.onExit(0, null);
+      const { leadMsg } = await turn;
+      const final = `${coalesced}\n\nĐã xong.`;
+      expect(leadMsg.content).toBe(final);
+      vi.advanceTimersByTime(100);
+      expect(broadcastedChat).toEqual([first, coalesced, final].map((content) => ({ id: leadMsg.id, content })));
+    } finally {
+      vi.useRealTimers();
+      db.close();
+    }
   });
 
   it('resolves priority models (gpt-6.2-sol, claude-opus-5-5, gemini-4-neon-high), builds exact CLI effort flags, and honors Lead proposals vs explicit overrides', async () => {
