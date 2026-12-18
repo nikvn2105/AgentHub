@@ -260,6 +260,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           />
           <span className="text-slate-300">Giữ 1 tài khoản Codex dự phòng cho tác vụ khẩn cấp</span>
         </label>
+        <label className="flex min-h-11 cursor-pointer items-center gap-2 sm:col-span-2">
+          <input
+            type="checkbox"
+            aria-label="Cho phép chuyển sang Claude/AGY khi Codex Pool cạn"
+            checked={settings.allowCrossProviderFallback}
+            onChange={(e) => void onUpdateSettings({ allowCrossProviderFallback: e.target.checked })}
+          />
+          <span className="text-slate-300">Cho phép chuyển sang Claude/AGY khi Codex Pool cạn</span>
+        </label>
         <label className="flex items-center gap-2 sm:col-span-2 pt-2">
           <input
             type="checkbox"

@@ -8,6 +8,7 @@ import {
   QuotaDelta,
   QuotaSnapshot,
   QuotaSource,
+  ReasoningEffort,
 } from '@agenthub/shared';
 import { AgentHubDatabase } from '../db/database.js';
 import { buildIsolatedEnv, parseShellCommand } from '../agents/adapters.js';
@@ -23,6 +24,7 @@ import {
 } from './parsers.js';
 import { QuotaRealtimeWatcher } from './watcher.js';
 import { probeCodexAppServerRateLimits } from './codex-app-server-probe.js';
+import { estimateTaskCost, type TaskCostSample } from './task-cost.js';
 
 export type CodexRateLimitProbe = (
   profile: AgentProfile,
@@ -236,6 +238,7 @@ export async function probeClaudeOAuthUsage(
 
 export class HybridQuotaEngine {
   private cache = new Map<string, { snapshot: QuotaSnapshot; expiresAtMs: number }>();
+  private taskCostCache: { samples: TaskCostSample[]; expiresAtMs: number; estimates: Map<string, number> } | null = null;
   public readonly watcher: QuotaRealtimeWatcher;
   private listeners = new Set<(snapshot: QuotaSnapshot) => void>();
   private deltaListeners = new Set<(delta: QuotaDelta) => void>();
@@ -256,6 +259,20 @@ export class HybridQuotaEngine {
   onQuotaUpdate(listener: (snapshot: QuotaSnapshot) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  getEstimatedTaskCost(model: string | null, effort: ReasoningEffort | null): number {
+    const now = Date.now();
+    if (!this.taskCostCache || this.taskCostCache.expiresAtMs <= now) {
+      this.taskCostCache = { samples: this.db.listTaskCostSamples(), expiresAtMs: now + 60_000, estimates: new Map() };
+    }
+    const { samples, estimates } = this.taskCostCache;
+    const key = JSON.stringify([model?.toLowerCase() ?? null, effort ?? 'auto']);
+    const cached = estimates.get(key);
+    if (cached !== undefined) return cached;
+    const estimate = estimateTaskCost(samples, model, effort);
+    estimates.set(key, estimate);
+    return estimate;
   }
 
   onQuotaDelta(listener: (delta: QuotaDelta) => void): () => void {

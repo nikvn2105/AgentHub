@@ -20,6 +20,7 @@ import {
   createDefaultProfiles,
   createDefaultSettings,
 } from '@agenthub/shared';
+import type { TaskCostSample } from '../quota/task-cost.js';
 
 export const CURRENT_SCHEMA_VERSION = 7;
 const NEW_CONVERSATION_TITLE = 'Cuộc trò chuyện mới';
@@ -611,6 +612,21 @@ export class AgentHubDatabase {
       [limit],
     );
     return rows.map((r) => JSON.parse(String(r.data_json)) as QuotaDelta);
+  }
+
+  listTaskCostSamples(limit = 200): TaskCostSample[] {
+    return this.db.prepare(`
+      SELECT json_extract(tasks.data_json, '$.model') AS model,
+             json_extract(tasks.data_json, '$.reasoningEffort') AS effort,
+             CASE WHEN COALESCE(json_extract(recent.data_json, '$.before.secondaryUsedPct'), -1)
+                     > COALESCE(json_extract(recent.data_json, '$.before.primaryUsedPct'), -1)
+               THEN ROUND(json_extract(recent.data_json, '$.after.secondaryUsedPct')
+                        - json_extract(recent.data_json, '$.before.secondaryUsedPct'), 2)
+               ELSE json_extract(recent.data_json, '$.deltaUsedPct')
+             END AS deltaUsedPct
+      FROM (SELECT task_id, data_json FROM quota_deltas ORDER BY computed_at DESC LIMIT ?) AS recent
+      JOIN tasks ON tasks.id = recent.task_id
+    `).all(limit) as unknown as TaskCostSample[];
   }
 
   upsertTask(task: TaskRecord): TaskRecord {

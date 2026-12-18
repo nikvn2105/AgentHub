@@ -220,6 +220,7 @@ export function createDefaultProfiles(
 export function createDefaultSettings(): HubSettings {
   return {
     leadAgentId: 'claude',
+    allowCrossProviderFallback: true,
     criticAgentId: 'agy',
     executorTarget: 'codex-pool',
     leadModel: 'auto',

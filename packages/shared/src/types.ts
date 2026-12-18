@@ -397,6 +397,7 @@ export interface HubSettings {
   leadAgentId: string;
   criticAgentId: string;
   executorTarget: string; // 'codex-pool' or specific agent id
+  allowCrossProviderFallback: boolean;
   leadModel?: string; // 'auto' or explicit model slug
   leadReasoningEffort?: ReasoningEffort;
   executorModel?: string; // 'auto' (Lead proposes) or explicit model slug

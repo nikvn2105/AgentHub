@@ -5,7 +5,7 @@ import { recoverInterruptedTasks } from '../src/agents/recover-tasks.js';
 import { AgentHubDatabase } from '../src/db/database.js';
 import { GitWorktreeManager } from '../src/git/worktree-manager.js';
 import { LeadOrchestrator } from '../src/orchestrator/lead-orchestrator.js';
-import { parseCodexRolloutLine } from '../src/quota/parsers.js';
+import { computeQuotaDelta, parseCodexRolloutLine } from '../src/quota/parsers.js';
 import { HybridQuotaEngine } from '../src/quota/quota-engine.js';
 
 describe('Codex Pool task scheduling', () => {
@@ -15,7 +15,7 @@ describe('Codex Pool task scheduling', () => {
   let quota: HybridQuotaEngine;
   let worktrees: GitWorktreeManager;
   let orchestrator: LeadOrchestrator;
-  let launches: Array<{ taskId: string; account: string; callbacks: ProcessCallbacks }>;
+  let launches: Array<{ taskId: string; account: string; callbacks: ProcessCallbacks; args: string[]; stdin?: string }>;
 
   beforeEach(async () => {
     vi.useFakeTimers();
@@ -39,7 +39,7 @@ describe('Codex Pool task scheduling', () => {
     launches = [];
     const runner: AgentProcessRunner = {
       spawnTask(taskId, invocation, callbacks) {
-        launches.push({ taskId, account: invocation.env.TEST_ACCOUNT, callbacks });
+        launches.push({ taskId, account: invocation.env.TEST_ACCOUNT, callbacks, args: invocation.args, stdin: invocation.stdin });
         return { taskId, writeInput: () => false, kill: async () => null };
       },
       sendInput: () => false,
@@ -62,6 +62,7 @@ describe('Codex Pool task scheduling', () => {
       },
     }), null)!;
     db.saveQuotaSnapshot(snapshot);
+    return snapshot;
   }
 
   function hit429(callbacks: ProcessCallbacks, resetIn = 10 * minute) {
@@ -114,6 +115,134 @@ describe('Codex Pool task scheduling', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(launches.map(({ account }) => account)).toEqual(['codex-1', 'codex-2']);
     expect(db.getTask(task!.id)?.status).toBe('failed');
+  });
+
+  it('ranks affordable accounts before a higher-scoring account under the safety margin', () => {
+    db.upsertProfile({ ...db.getProfile('codex-2')!, enabled: true });
+    const small = saveQuota('codex-1', 89);
+    const affordable = saveQuota('codex-2', 86);
+    const snapshots = new Map([['codex-1', small], ['codex-2', affordable]]);
+    const options = { estimatedCostPct: 10, activeTasksByAccount: new Map([['codex-2', 1]]) };
+
+    expect(pool.selectAccount(snapshots, undefined, new Date(), options)).toMatchObject({
+      profile: { id: 'codex-2' },
+      reason: expect.stringContaining('ước tính ~10%/task'),
+    });
+    expect(pool.selectAccount(snapshots, undefined, new Date(), {
+      ...options, excludeAccountIds: new Set(['codex-2']),
+    })?.profile.id).toBe('codex-1');
+  });
+
+  it('loads recent task model and effort with the delta and refreshes the estimate after one minute', async () => {
+    const before = saveQuota('codex-1', 30);
+    const read = vi.spyOn(db, 'listTaskCostSamples');
+    const { task } = await dispatch({ model: 'gpt-6.2-sol', reasoningEffort: 'high' });
+    expect(quota.getEstimatedTaskCost('gpt-6.2-sol', 'high')).toBe(5);
+    const secondaryBefore = { ...before, secondaryUsedPct: 50 };
+    const secondaryAfter = { ...before, primaryUsedPct: 31, secondaryUsedPct: 62 };
+    db.saveQuotaDelta(computeQuotaDelta(task!.id, secondaryBefore, secondaryAfter));
+    await vi.advanceTimersByTimeAsync(minute - 1);
+    expect(quota.getEstimatedTaskCost('gpt-6.2-sol', 'high')).toBe(5);
+    expect(read).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(quota.getEstimatedTaskCost('gpt-6.2-sol', 'high')).toBe(12);
+    expect(read).toHaveBeenCalledTimes(2);
+    launches[0].callbacks.onExit(0, null);
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  it.each([true, false])('honors cross-provider fallback setting (%s) when Codex is exhausted before dispatch', async (enabled) => {
+    db.upsertProfile({ ...db.getProfile('claude')!, enabled: true });
+    db.saveSettings({ ...db.getSettings(), allowCrossProviderFallback: enabled });
+    saveQuota('codex-1', 100);
+    saveQuota('claude', 35);
+    const { task } = await dispatch({ model: 'gpt-6.2-sol', reasoningEffort: 'ultra' });
+    await vi.advanceTimersByTimeAsync(0);
+
+    if (enabled) {
+      expect(launches.map(({ account }) => account)).toEqual(['claude']);
+      expect(db.getTask(task!.id)).toMatchObject({
+        executorAgentId: 'claude', model: 'claude-opus-5-5', reasoningEffort: 'max',
+      });
+      expect(launches[0].args).toContain('claude-opus-5-5');
+      launches[0].callbacks.onExit(0, null);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(db.getRecentTaskLogs(task!.id, 20)).toContainEqual(expect.objectContaining({
+        text: expect.stringContaining('Chuyển Executor sang Claude (claude)'),
+      }));
+    } else {
+      expect(launches).toHaveLength(0);
+      expect(db.getTask(task!.id)?.status).toBe('queued');
+      await orchestrator.killTask(task!.id);
+    }
+  });
+
+  it('switches providers on the last Codex 429 and keeps the task and worktree', async () => {
+    db.upsertProfile({ ...db.getProfile('claude')!, enabled: true });
+    saveQuota('claude', 35);
+    const { task } = await dispatch({ model: 'gpt-6.2-sol', reasoningEffort: 'ultra' });
+    await vi.advanceTimersByTimeAsync(0);
+    hit429(launches[0].callbacks);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(launches.map(({ account, taskId }) => [account, taskId])).toEqual([
+      ['codex-1', task!.id], ['claude', task!.id],
+    ]);
+    expect(worktrees.createWorktree).toHaveBeenCalledTimes(1);
+    launches[1].callbacks.onExit(0, null);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(db.getTask(task!.id)).toMatchObject({
+      executorAgentId: 'claude', model: 'claude-opus-5-5', reasoningEffort: 'max', status: 'completed', handoffLoop: 1,
+    });
+  });
+
+  it('waits for Codex when a fallback profile has less quota than the estimated cost', async () => {
+    db.upsertProfile({ ...db.getProfile('claude')!, enabled: true });
+    db.saveSettings({ ...db.getSettings(), quotaCeilingPct: 100 });
+    saveQuota('codex-1', 100);
+    saveQuota('claude', 96);
+    const { task } = await dispatch();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(launches).toHaveLength(0);
+    expect(db.getTask(task!.id)?.status).toBe('queued');
+    await orchestrator.killTask(task!.id);
+  });
+
+  it.each(['rate limit', 'pre-check'])('continues a Lead turn on a different provider after %s', async (trigger) => {
+    db.saveSettings({ ...db.getSettings(), leadAgentId: 'codex-1' });
+    db.upsertProfile({ ...db.getProfile('claude')!, enabled: true });
+    db.upsertProfile({ ...db.getProfile('codex-1')!, id: 'a-codex', env: { TEST_ACCOUNT: 'a-codex' } });
+    const conversationId = db.defaultConversationId();
+    db.setLeadSession('codex-1', conversationId, 'configured-session');
+    db.setLeadSession('claude', conversationId, 'old-fallback-session');
+    db.addChatMessage({
+      id: 'earlier', role: 'user', agentId: null, content: 'Ngữ cảnh trước đó',
+      createdAt: new Date(Date.now() - minute).toISOString(), conversationId,
+    });
+    if (trigger === 'pre-check') saveQuota('codex-1', 100);
+    const turn = orchestrator.handleLeadChat('Tiếp tục công việc');
+    await vi.advanceTimersByTimeAsync(0);
+    if (trigger === 'rate limit') {
+      expect(launches[0]).toMatchObject({ account: 'codex-1', args: expect.arrayContaining(['resume', 'configured-session']) });
+      launches[0].callbacks.onStderr('ERROR: exceeded retry limit, last status: 429 Too Many Requests');
+      launches[0].callbacks.onExit(1, null);
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    expect(launches.map(({ account }) => account)).toEqual(trigger === 'rate limit' ? ['codex-1', 'claude'] : ['claude']);
+    const fallback = launches.at(-1)!;
+    expect(fallback.args).not.toContain('--resume');
+    expect(fallback.stdin).toContain('Bạn đang tiếp tục cuộc trò chuyện');
+    expect(fallback.stdin).toContain('Ngữ cảnh trước đó');
+    expect(fallback.stdin?.match(/Tiếp tục công việc/g)).toHaveLength(1);
+    fallback.callbacks.onStdout(JSON.stringify({ type: 'result', result: 'Đã tiếp tục', session_id: 'new-session' }));
+    fallback.callbacks.onExit(0, null);
+    const { leadMsg } = await turn;
+    expect(leadMsg).toMatchObject({ agentId: 'claude', content: 'Đã tiếp tục' });
+    expect(db.listChatMessages()).toContainEqual(expect.objectContaining({
+      role: 'system', content: expect.stringContaining('Lead tạm chuyển sang claude vì codex-1'),
+    }));
+    expect(db.getLeadSession('claude', conversationId)).toBe('new-session');
+    expect(db.getLeadSession('codex-1', conversationId)).toBe('configured-session');
+    expect(db.getSettings().leadAgentId).toBe('codex-1');
   });
 
   it('queues a dispatch and starts the same task one minute after reset with only a stale exhausted snapshot', async () => {

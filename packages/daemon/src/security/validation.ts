@@ -54,6 +54,7 @@ const ALLOWED_SETTINGS_KEYS = new Set([
   'maxConcurrentPerAccount',
   'worktreeRetentionDays',
   'requirePinForRemoteApproval',
+  'allowCrossProviderFallback',
   'agentAdminMode',
   'alwaysOnSkills',
   'quotaCeilingPct',
@@ -231,6 +232,12 @@ export function validateSettingsPatch(
       return { ok: false, error: 'requirePinForRemoteApproval phải là boolean.' };
     }
     patch.requirePinForRemoteApproval = rawBody.requirePinForRemoteApproval;
+  }
+  if ('allowCrossProviderFallback' in rawBody) {
+    if (typeof rawBody.allowCrossProviderFallback !== 'boolean') {
+      return { ok: false, error: 'allowCrossProviderFallback phải là boolean.' };
+    }
+    patch.allowCrossProviderFallback = rawBody.allowCrossProviderFallback;
   }
 
   if ('agentAdminMode' in rawBody) {

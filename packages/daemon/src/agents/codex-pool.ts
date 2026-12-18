@@ -28,6 +28,7 @@ export interface SmartSelectOptions {
   urgency?: TaskUrgency;
   activeTasksByAccount?: ReadonlyMap<string, number>;
   excludeAccountIds?: ReadonlySet<string>;
+  estimatedCostPct?: number;
 }
 
 const URGENCY_MULTIPLIER: Record<TaskUrgency, number> = {
@@ -294,10 +295,20 @@ export class CodexPoolManager {
 
     if (eligible.length === 0) return null;
 
+    const estimate = smartOptions?.estimatedCostPct;
+    const estimateNote = estimate === undefined ? '' : ` • ước tính ~${Number(estimate.toFixed(1))}%/task`;
+    let candidates = eligible;
+    if (estimate !== undefined) {
+      const affordable = eligible.filter((c) => c.effectiveRemaining !== null && c.effectiveRemaining >= estimate * 1.3);
+      const unmeasured = eligible.filter((c) => c.effectiveRemaining === null);
+      if (affordable.length > 0) candidates = affordable;
+      else if (unmeasured.length > 0) candidates = unmeasured;
+    }
+
     // Partition: trusted (high) -> stale (low) -> unknown (none)
-    const trusted = eligible.filter((c) => c.confidence === 'high' && c.effectiveRemaining !== null);
-    const stale = eligible.filter((c) => c.confidence === 'low' && c.effectiveRemaining !== null);
-    const unknown = eligible.filter((c) => c.confidence === 'none' || c.effectiveRemaining === null);
+    const trusted = candidates.filter((c) => c.confidence === 'high' && c.effectiveRemaining !== null);
+    const stale = candidates.filter((c) => c.confidence === 'low' && c.effectiveRemaining !== null);
+    const unknown = candidates.filter((c) => c.effectiveRemaining === null);
 
     // Unknown group: pick least-recently-used (tie-break by fewest active tasks)
     if (trusted.length === 0 && stale.length === 0) {
@@ -312,7 +323,7 @@ export class CodexPoolManager {
       return {
         profile: chosen.profile,
         snapshot: chosen.snapshot,
-        reason: formatSelectionReason(chosen.profile, chosen.snapshot, 'none', now),
+        reason: formatSelectionReason(chosen.profile, chosen.snapshot, 'none', now) + estimateNote,
       };
     }
 
@@ -336,7 +347,7 @@ export class CodexPoolManager {
       return {
         profile: chosen.profile,
         snapshot: chosen.snapshot,
-        reason: `${formatSelectionReason(chosen.profile, chosen.snapshot, chosen.confidence, now)} [round_robin ${idx + 1}/${pool.length}]${reserveNote}`,
+        reason: `${formatSelectionReason(chosen.profile, chosen.snapshot, chosen.confidence, now)} [round_robin ${idx + 1}/${pool.length}]${reserveNote}${estimateNote}`,
       };
     }
 
@@ -351,7 +362,7 @@ export class CodexPoolManager {
       return {
         profile: chosen.profile,
         snapshot: chosen.snapshot,
-        reason: `${formatSelectionReason(chosen.profile, chosen.snapshot, chosen.confidence, now, chosen.resetBonus)} • điểm=${chosen.score}${reserveNote}`,
+        reason: `${formatSelectionReason(chosen.profile, chosen.snapshot, chosen.confidence, now, chosen.resetBonus)} • điểm=${chosen.score}${reserveNote}${estimateNote}`,
       };
     }
 
@@ -363,7 +374,7 @@ export class CodexPoolManager {
     return {
       profile: chosen.profile,
       snapshot: chosen.snapshot,
-      reason: `${formatSelectionReason(chosen.profile, chosen.snapshot, chosen.confidence, now, chosen.resetBonus)} • điểm=${chosen.score} (còn ${Math.round(chosen.effectiveRemaining ?? 0)}% × ${URGENCY_MULTIPLIER[urgency]} − ${chosen.activeCount} task đang chạy)${reserveNote}`,
+      reason: `${formatSelectionReason(chosen.profile, chosen.snapshot, chosen.confidence, now, chosen.resetBonus)} • điểm=${chosen.score} (còn ${Math.round(chosen.effectiveRemaining ?? 0)}% × ${URGENCY_MULTIPLIER[urgency]} − ${chosen.activeCount} task đang chạy)${reserveNote}${estimateNote}`,
     };
   }
 }

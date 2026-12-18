@@ -7,6 +7,7 @@ import {
   AgentProfile,
   CriticIssue,
   CriticReview,
+  QuotaSnapshot,
   ReasoningEffort,
   TaskLogEntry,
   TaskProcessInfo,
@@ -25,6 +26,7 @@ import {
   extractExplicitSkills,
 } from '../agents/skills-sync.js';
 import { AgentProcessRunner } from '../agents/process-runner.js';
+import { detectRateLimitOnExit, detectStructuredRateLimit } from '../quota/parsers.js';
 
 const ASK_USER_RULE = 'Khi cần người dùng chọn phương án hoặc xác nhận hướng xử lý, gọi MCP `ask_user`, đặt phương án khuyên dùng đầu tiên với nhãn kết thúc bằng "(Khuyên dùng)", rồi KẾT THÚC LƯỢT NGAY. Câu trả lời sẽ đến dưới dạng tin nhắn tiếp theo của người dùng.';
 
@@ -407,9 +409,9 @@ export async function runLeadChatViaCli(params: {
   onSpawn?: (info: TaskProcessInfo) => void;
   onStdoutLine?: (line: string) => void;
   onStderrLine?: (line: string) => void;
-  onQuotaLine?: (line: string) => void;
+  onQuotaLine?: (line: string) => QuotaSnapshot | null;
   onStreamChunk?: (chunk: string) => void;
-}): Promise<{ reply: string; sessionId: string | null }> {
+}): Promise<{ reply: string; sessionId: string | null; rateLimit?: { resetsAt: string | null } }> {
   const {
     leadProfile,
     userMessage,
@@ -606,8 +608,12 @@ export async function runLeadChatViaCli(params: {
     let capturedSessionId = sessionId;
     const errLines: string[] = [];
     const runId = customRunId ?? `lead_chat_${crypto.randomBytes(4).toString('hex')}`;
+    let rateLimit: { resetsAt: string | null } | undefined;
+    const recordRateLimit = (signal: ReturnType<typeof detectStructuredRateLimit>) => {
+      if (signal.rateLimited) rateLimit = { resetsAt: signal.resetsAt ?? rateLimit?.resetsAt ?? null };
+    };
 
-    await new Promise<void>((resolve) => {
+    const exitCode = await new Promise<number | null>((resolve) => {
       runner.spawnTask(runId, invocation, {
         onSpawn: (info) => {
           onSpawn?.(info);
@@ -618,7 +624,9 @@ export async function runLeadChatViaCli(params: {
           // Completed assistant/result events retain text and usage for the task log and quota tracking.
           if (claudeEvent !== 'stream_event' && claudeEvent !== 'text_delta') {
             onStdoutLine?.(line);
-            onQuotaLine?.(line);
+            const snapshot = onQuotaLine?.(line);
+            if (snapshot) recordRateLimit(detectRateLimitOnExit(leadProfile.provider, null, [], snapshot));
+            recordRateLimit(detectStructuredRateLimit(leadProfile.provider, line));
           }
           if (extracted.sessionId) capturedSessionId = extracted.sessionId;
           if (!extracted.text) return;
@@ -644,14 +652,16 @@ export async function runLeadChatViaCli(params: {
         onStderr: (line) => {
           onStderrLine?.(line);
           errLines.push(line);
+          recordRateLimit(detectStructuredRateLimit(leadProfile.provider, line));
         },
         onError: (err) => {
           onStderrLine?.(err.message);
           errLines.push(err.message);
         },
-        onExit: () => resolve(),
+        onExit: (code) => resolve(code),
       });
     });
+    recordRateLimit(detectRateLimitOnExit(leadProfile.provider, exitCode, errLines, null));
 
     const reply =
       accumulatedText.trim()
@@ -660,7 +670,7 @@ export async function runLeadChatViaCli(params: {
           ? `Lead CLI (${leadProfile.id}) không trả về phản hồi: ${errLines.filter((l) => l.trim()).slice(0, 4).join(' | ')}`
           : `Lead CLI (${leadProfile.id}) đã hoàn tất nhưng không có nội dung trả về.`;
 
-    return { reply, sessionId: capturedSessionId };
+    return { reply, sessionId: capturedSessionId, ...(rateLimit ? { rateLimit } : {}) };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
