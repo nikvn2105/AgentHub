@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync as NodeDatabaseSync, SQLInputValue } from 'node:sqlite';
@@ -6,6 +7,8 @@ import {
   ApprovalRequest,
   AuditLogEntry,
   ChatMessage,
+  Conversation,
+  DEFAULT_CONVERSATION_ID,
   HubSettings,
   PairedDevice,
   QuotaDelta,
@@ -17,7 +20,8 @@ import {
   createDefaultSettings,
 } from '@agenthub/shared';
 
-export const CURRENT_SCHEMA_VERSION = 5;
+export const CURRENT_SCHEMA_VERSION = 6;
+const NEW_CONVERSATION_TITLE = 'Cuộc trò chuyện mới';
 
 export interface WorktreeRecord {
   taskId: string;
@@ -112,6 +116,7 @@ export class AgentHubDatabase {
     instance.migrateLegacyTaskLogs(existedBeforeOpen);
     instance.migrateLegacyQuotaProbes();
     instance.migrateHardLimits();
+    instance.migrateConversations();
     instance.seedDefaultsIfEmpty();
     return instance;
   }
@@ -360,14 +365,39 @@ export class AgentHubDatabase {
 
   private migrateHardLimits(): void {
     const currentVersion = this.getKv<number>('schema_version') ?? 1;
-    if (currentVersion >= CURRENT_SCHEMA_VERSION) return;
+    if (currentVersion >= 5) return;
 
     this.transaction(() => {
       const stored = this.getKv<Partial<HubSettings>>('hub_settings');
       if (stored && typeof stored.maxHandoffLoops === 'number' && stored.maxHandoffLoops > 5) {
         this.setKv('hub_settings', { ...stored, maxHandoffLoops: 5 });
       }
-      this.setKv('schema_version', CURRENT_SCHEMA_VERSION);
+      this.setKv('schema_version', 5);
+    });
+  }
+
+  private migrateConversations(): void {
+    if ((this.getKv<number>('schema_version') ?? 1) >= 6) return;
+    this.transaction(() => {
+      if ((this.getKv<number>('schema_version') ?? 1) >= 6) return;
+      this.db.exec(`
+        CREATE TABLE conversations (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        ALTER TABLE chat_messages ADD COLUMN conversation_id TEXT NOT NULL DEFAULT '${DEFAULT_CONVERSATION_ID}';
+        CREATE INDEX idx_chat_conversation_cursor ON chat_messages(conversation_id, created_at DESC, id DESC);
+      `);
+      const now = new Date().toISOString();
+      this.run(
+        `INSERT INTO conversations (id, title, created_at, updated_at)
+         SELECT ?, ?, COALESCE(MIN(created_at), ?), COALESCE(MAX(created_at), ?) FROM chat_messages`,
+        [DEFAULT_CONVERSATION_ID, 'Cuộc trò chuyện đầu tiên', now, now],
+      );
+      this.run("UPDATE kv_store SET key = key || ? WHERE key GLOB 'lead_compacted_summary:*'", [`:${DEFAULT_CONVERSATION_ID}`]);
+      this.setKv('schema_version', 6);
     });
   }
 
@@ -421,6 +451,26 @@ export class AgentHubDatabase {
 
   deleteKv(key: string): void {
     this.run('DELETE FROM kv_store WHERE key = ?', [key]);
+  }
+
+  getLeadSession(leadId: string, conversationId: string): string | null {
+    return this.getKv<string>(`lead_session_id:${leadId}:${conversationId}`) ??
+      (conversationId === DEFAULT_CONVERSATION_ID ? this.getKv<string>(`lead_session_id:${leadId}`) : null);
+  }
+
+  setLeadSession(leadId: string, conversationId: string, sessionId: string): void {
+    this.setKv(`lead_session_id:${leadId}:${conversationId}`, sessionId);
+  }
+
+  resetLeadSessions(leadId: string, conversationId?: string): void {
+    const legacyKey = `lead_session_id:${leadId}`;
+    if (!conversationId) {
+      const prefix = `${legacyKey}:`;
+      this.run('DELETE FROM kv_store WHERE key = ? OR substr(key, 1, length(?)) = ?', [legacyKey, prefix, prefix]);
+      return;
+    }
+    this.deleteKv(`${legacyKey}:${conversationId}`);
+    if (conversationId === DEFAULT_CONVERSATION_ID) this.deleteKv(legacyKey);
   }
 
   getSettings(): HubSettings {
@@ -723,40 +773,100 @@ export class AgentHubDatabase {
     }));
   }
 
+  listConversations(): Conversation[] {
+    return this.queryAll(
+      'SELECT id, title, created_at AS createdAt, updated_at AS updatedAt FROM conversations ORDER BY updated_at DESC, rowid DESC',
+    ) as unknown as Conversation[];
+  }
+
+  getConversation(id: string): Conversation | undefined {
+    return this.db.prepare(
+      'SELECT id, title, created_at AS createdAt, updated_at AS updatedAt FROM conversations WHERE id = ?',
+    ).get(id) as unknown as Conversation | undefined;
+  }
+
+  defaultConversationId(): string {
+    const row = this.db.prepare('SELECT id FROM conversations ORDER BY (id = ?) DESC, rowid LIMIT 1')
+      .get(DEFAULT_CONVERSATION_ID);
+    return String(row?.id ?? DEFAULT_CONVERSATION_ID);
+  }
+
+  createConversation(title = NEW_CONVERSATION_TITLE): Conversation {
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    this.run('INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)', [id, title, now, now]);
+    return { id, title, createdAt: now, updatedAt: now };
+  }
+
+  renameConversation(id: string, title: string): Conversation | undefined {
+    this.run('UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?', [title, new Date().toISOString(), id]);
+    return this.getConversation(id);
+  }
+
+  deleteConversation(id: string): 'deleted' | 'missing' | 'last' {
+    return this.transaction(() => {
+      if (!this.getConversation(id)) return 'missing';
+      if (Number(this.db.prepare('SELECT COUNT(*) AS count FROM conversations').get()?.count) === 1) return 'last';
+      this.clearConversationData(id);
+      this.run('DELETE FROM conversations WHERE id = ?', [id]);
+      return 'deleted';
+    });
+  }
+
   addChatMessage(msg: ChatMessage): ChatMessage {
-    this.run('INSERT OR REPLACE INTO chat_messages (id, created_at, data_json) VALUES (?, ?, ?)', [
-      msg.id,
-      msg.createdAt,
-      JSON.stringify(msg),
-    ]);
-    return msg;
+    const conversationId = msg.conversationId ?? this.defaultConversationId();
+    const message = { ...msg, conversationId };
+    return this.transaction(() => {
+      if (!this.getConversation(conversationId)) return message;
+      if (msg.role === 'user') {
+        const title = [...msg.content.trim().replace(/\s+/g, ' ')].slice(0, 40).join('');
+        if (title) {
+          this.run(
+            `UPDATE conversations SET title = ? WHERE id = ? AND title = ?
+              AND NOT EXISTS (SELECT 1 FROM chat_messages WHERE conversation_id = ? AND json_extract(data_json, '$.role') = 'user')`,
+            [title, conversationId, NEW_CONVERSATION_TITLE, conversationId],
+          );
+        }
+      }
+      this.run('INSERT OR REPLACE INTO chat_messages (id, created_at, data_json, conversation_id) VALUES (?, ?, ?, ?)', [
+        msg.id, msg.createdAt, JSON.stringify(message), conversationId,
+      ]);
+      this.run('UPDATE conversations SET updated_at = ? WHERE id = ?', [new Date().toISOString(), conversationId]);
+      return message;
+    });
   }
 
-  clearChatMessages(): void {
-    this.run('DELETE FROM chat_messages');
+  clearConversationData(conversationId: string): void {
+    this.run('DELETE FROM chat_messages WHERE conversation_id = ?', [conversationId]);
+    const suffix = `:${conversationId}`;
+    this.run("DELETE FROM kv_store WHERE key GLOB 'lead_session_id:*:*' AND substr(key, -length(?)) = ?", [suffix, suffix]);
+    this.run("DELETE FROM kv_store WHERE key GLOB 'lead_compacted_summary:*' AND substr(key, -length(?)) = ?", [suffix, suffix]);
+    if (conversationId === DEFAULT_CONVERSATION_ID) {
+      this.run("DELETE FROM kv_store WHERE key GLOB 'lead_session_id:*' AND key NOT GLOB 'lead_session_id:*:*'");
+    }
   }
 
-  listChatMessages(limit = 200, beforeId?: string): ChatMessage[] {
+  listChatMessages(limit = 200, beforeId?: string, conversationId = this.defaultConversationId()): ChatMessage[] {
     const safeLimit = Math.max(1, Math.min(500, Math.trunc(limit)));
     let rows: RowRecord[];
     if (beforeId) {
-      const cursor = this.queryAll('SELECT created_at FROM chat_messages WHERE id = ?', [beforeId]);
+      const cursor = this.queryAll('SELECT created_at FROM chat_messages WHERE id = ? AND conversation_id = ?', [beforeId, conversationId]);
       if (cursor.length > 0) {
         const cursorTs = String(cursor[0].created_at);
         rows = this.queryAll(
-          'SELECT data_json FROM chat_messages WHERE created_at < ? OR (created_at = ? AND id < ?) ORDER BY created_at DESC, id DESC LIMIT ?',
-          [cursorTs, cursorTs, beforeId, safeLimit],
+          'SELECT data_json FROM chat_messages WHERE conversation_id = ? AND (created_at, id) < (?, ?) ORDER BY created_at DESC, id DESC LIMIT ?',
+          [conversationId, cursorTs, beforeId, safeLimit],
         );
       } else {
         rows = [];
       }
     } else {
       rows = this.queryAll(
-        'SELECT data_json FROM chat_messages ORDER BY created_at DESC, id DESC LIMIT ?',
-        [safeLimit],
+        'SELECT data_json FROM chat_messages WHERE conversation_id = ? ORDER BY created_at DESC, id DESC LIMIT ?',
+        [conversationId, safeLimit],
       );
     }
-    return rows.reverse().map((r) => JSON.parse(String(r.data_json)) as ChatMessage);
+    return rows.reverse().map((r) => ({ ...(JSON.parse(String(r.data_json)) as ChatMessage), conversationId }));
   }
 
   upsertWorktree(record: WorktreeRecord): WorktreeRecord {

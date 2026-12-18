@@ -11,7 +11,7 @@ import {
   PanelLeftOpen,
   PanelRightOpen,
 } from 'lucide-react';
-import { ChatAttachment, ChatMessage, HubSettings, WsEvent } from '@agenthub/shared';
+import { ChatAttachment, ChatMessage, Conversation, DEFAULT_CONVERSATION_ID, HubSettings, WsEvent } from '@agenthub/shared';
 import {
   BootstrapState,
   apiRequest,
@@ -26,6 +26,7 @@ import {
 } from './api/client';
 import { LeftSidebar } from './components/LeftSidebar';
 import { ApprovalCard, CenterChat } from './components/CenterChat';
+import { ConversationList } from './components/ConversationList';
 import { RightInspector } from './components/RightInspector';
 import { SettingsView } from './components/SettingsView';
 import { RemotePairingView } from './components/RemotePairingView';
@@ -35,8 +36,30 @@ import { LiveAgentStrip } from './components/LiveAgentStrip';
 
 type TopView = 'command' | 'insights' | 'settings' | 'remote';
 
+const CONVERSATION_STORAGE_KEY = 'agenthub:conversation-id';
+const CHAT_PAGE_SIZE = 100;
+
+function upsertConversation(conversations: Conversation[], conversation: Conversation): Conversation[] {
+  const previous = conversations.find((item) => item.id === conversation.id);
+  if (previous && previous.updatedAt > conversation.updatedAt) return conversations;
+  return [conversation, ...conversations.filter((item) => item.id !== conversation.id)]
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
 export const App: React.FC = () => {
   const [state, setState] = useState<BootstrapState | null>(null);
+  const [savedConversationId, setSavedConversationId] = useState(() => {
+    try {
+      return localStorage.getItem(CONVERSATION_STORAGE_KEY) ?? DEFAULT_CONVERSATION_ID;
+    } catch {
+      return DEFAULT_CONVERSATION_ID;
+    }
+  });
+  const conversations = state?.conversations ?? [];
+  const conversationId = (conversations.find((item) => item.id === savedConversationId) ?? conversations[0])?.id;
+  const [chat, setChat] = useState<{ id: string; messages: ChatMessage[]; hasOlder: boolean; loadingOlder: boolean }>();
+  const chatRequest = useRef<{ id: string; controller: AbortController }>();
+  const [chatReload, setChatReload] = useState(0);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [view, setView] = useState<TopView>('command');
   const [mobileTab, setMobileTab] = useState<MobileTab>('chat');
@@ -86,8 +109,6 @@ export const App: React.FC = () => {
     });
   };
   const [manualPairCode, setManualPairCode] = useState('');
-  const [hasOlderChat, setHasOlderChat] = useState(true);
-  const [loadingOlderChat, setLoadingOlderChat] = useState(false);
   const [killSwitchArmed, setKillSwitchArmed] = useState(false);
   const [killHoldProgress, setKillHoldProgress] = useState(0);
   const killHoldTimerRef = useRef<number | null>(null);
@@ -103,6 +124,7 @@ export const App: React.FC = () => {
       taskStatusMapRef.current = new Map(sorted.map((t) => [t.id, t.status]));
       syncIosNativeAuth();
       setState({ ...data, tasks: sorted });
+      setChatReload((previous) => previous + 1);
       setAuthError(null);
       if (sorted.length > 0) {
         const newest = sorted[0];
@@ -121,6 +143,35 @@ export const App: React.FC = () => {
       setAuthError(err instanceof Error ? err.message : 'Không thể kết nối AgentHub daemon.');
     }
   }, []);
+
+  useEffect(() => {
+    if (!conversationId) return;
+    setSavedConversationId(conversationId);
+    try {
+      localStorage.setItem(CONVERSATION_STORAGE_KEY, conversationId);
+    } catch {
+      // Storage is optional.
+    }
+    const controller = new AbortController();
+    chatRequest.current = { id: conversationId, controller };
+    setChat({ id: conversationId, messages: [], hasOlder: false, loadingOlder: false });
+    void apiRequest<{ messages: ChatMessage[] }>(
+      `/api/chat?conversationId=${encodeURIComponent(conversationId)}&limit=${CHAT_PAGE_SIZE}`,
+      { signal: controller.signal },
+    ).then(({ messages }) => {
+      if (controller.signal.aborted) return;
+      setChat((previous) => {
+        if (previous?.id !== conversationId) return previous;
+        const byId = new Map([...messages, ...previous.messages].map((message) => [message.id, message]));
+        return { ...previous, messages: [...byId.values()], hasOlder: messages.length === CHAT_PAGE_SIZE };
+      });
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) {
+        setActionError(error instanceof Error ? error.message : 'Không thể tải lịch sử chat.');
+      }
+    });
+    return () => controller.abort();
+  }, [conversationId, chatReload]);
 
   // Handle ?pair=<code> automatically when scanned from iPhone QR
   useEffect(() => {
@@ -152,6 +203,21 @@ export const App: React.FC = () => {
   useEffect(() => {
     const disconnect = connectWebSocket(
       (ev: WsEvent) => {
+        if (ev.type === 'chat_message') {
+          setChat((previous) => {
+            if (previous?.id !== ev.conversationId) return previous;
+            const exists = previous.messages.some((message) => message.id === ev.message.id);
+            const messages = exists
+              ? previous.messages.map((message) => message.id === ev.message.id ? ev.message : message)
+              : [...previous.messages, ev.message];
+            return { ...previous, messages };
+          });
+        }
+        if (ev.type === 'chat_cleared' && chatRequest.current?.id === ev.conversationId) {
+          chatRequest.current.controller.abort();
+          setChat({ id: ev.conversationId, messages: [], hasOlder: false, loadingOlder: false });
+          setChatReload((previous) => previous + 1);
+        }
         if (ev.type === 'task_updated') {
           const isBrandNew = !knownTaskIdsRef.current.has(ev.task.id);
           const prevStatus = taskStatusMapRef.current.get(ev.task.id);
@@ -227,15 +293,19 @@ export const App: React.FC = () => {
                   a.id === ev.approval.id ? ev.approval : a,
                 ),
               };
-            case 'chat_message':
-              return {
-                ...prev,
-                chat: prev.chat.some((m) => m.id === ev.message.id)
-                  ? prev.chat.map((m) => (m.id === ev.message.id ? ev.message : m))
-                  : [...prev.chat, ev.message],
-              };
-            case 'chat_cleared':
-              return { ...prev, chat: [] };
+            case 'chat_message': {
+              const conversation = prev.conversations.find((item) => item.id === ev.conversationId);
+              const updated = ev.conversation ?? (
+                conversation && ev.message.createdAt > conversation.updatedAt
+                  ? { ...conversation, updatedAt: ev.message.createdAt }
+                  : undefined
+              );
+              return updated ? { ...prev, conversations: upsertConversation(prev.conversations, updated) } : prev;
+            }
+            case 'conversation_updated':
+              return { ...prev, conversations: upsertConversation(prev.conversations, ev.conversation) };
+            case 'conversation_deleted':
+              return { ...prev, conversations: prev.conversations.filter((item) => item.id !== ev.conversationId) };
             case 'settings_updated':
               return { ...prev, settings: ev.settings };
             case 'profiles_updated':
@@ -342,14 +412,61 @@ export const App: React.FC = () => {
     attachments?: ChatAttachment[],
     mode?: 'queue' | 'steer',
   ) => {
-    await apiRequest('/api/chat', {
-      method: 'POST',
-      body: JSON.stringify({
-        content,
-        ...(attachments && attachments.length > 0 ? { attachments } : {}),
-        ...(mode ? { mode } : {}),
-      }),
-    });
+    if (!conversationId) return;
+    try {
+      await apiRequest('/api/chat', {
+        method: 'POST',
+        body: JSON.stringify({ content, conversationId, attachments, mode }),
+      });
+    } catch (error: unknown) {
+      if ((error as { status?: number })?.status !== 404) {
+        setActionError(error instanceof Error ? error.message : 'Không thể gửi tin nhắn.');
+      }
+      throw error;
+    }
+  };
+
+  const selectConversation = (id: string) => {
+    setSavedConversationId(id);
+    setMobileTab('chat');
+    setActionError(null);
+  };
+
+  const handleCreateConversation = async () => {
+    try {
+      const { conversation } = await apiRequest<{ conversation: Conversation }>('/api/conversations', { method: 'POST' });
+      setState((previous) => previous && { ...previous, conversations: upsertConversation(previous.conversations, conversation) });
+      selectConversation(conversation.id);
+    } catch (error: unknown) {
+      setActionError(error instanceof Error ? error.message : 'Không thể tạo cuộc trò chuyện.');
+    }
+  };
+
+  const handleRenameConversation = async (item: Conversation) => {
+    const title = window.prompt('Tên cuộc trò chuyện', item.title)?.trim();
+    if (!title || title === item.title) return;
+    try {
+      const { conversation } = await apiRequest<{ conversation: Conversation }>(`/api/conversations/${encodeURIComponent(item.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ title }),
+      });
+      setState((previous) => previous && { ...previous, conversations: upsertConversation(previous.conversations, conversation) });
+    } catch (error: unknown) {
+      setActionError(error instanceof Error ? error.message : 'Không thể đổi tên cuộc trò chuyện.');
+    }
+  };
+
+  const handleDeleteConversation = async (item: Conversation) => {
+    if (!window.confirm(`Xóa cuộc trò chuyện "${item.title}" và toàn bộ tin nhắn trong đó?`)) return;
+    try {
+      await apiRequest(`/api/conversations/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+      setState((previous) => previous && {
+        ...previous,
+        conversations: previous.conversations.filter((conversation) => conversation.id !== item.id),
+      });
+    } catch (error: unknown) {
+      setActionError(error instanceof Error ? error.message : 'Không thể xóa cuộc trò chuyện.');
+    }
   };
 
   const handleCreateProject = async (name: string) => {
@@ -381,26 +498,30 @@ export const App: React.FC = () => {
   };
 
   const handleLoadOlderChat = async () => {
-    if (!state || state.chat.length === 0 || loadingOlderChat) return;
-    setLoadingOlderChat(true);
+    const request = chatRequest.current;
+    if (!conversationId || chat?.id !== conversationId || !chat.messages.length ||
+        chat.loadingOlder || request?.id !== conversationId || request.controller.signal.aborted) return;
+    const { signal } = request.controller;
+    setChat((previous) => previous && { ...previous, loadingOlder: true });
     try {
-      const oldestId = state.chat[0].id;
+      const oldestId = chat.messages[0].id;
       const res = await apiRequest<{ messages: ChatMessage[] }>(
-        `/api/chat?before=${encodeURIComponent(oldestId)}&limit=100`,
+        `/api/chat?conversationId=${encodeURIComponent(conversationId)}&before=${encodeURIComponent(oldestId)}&limit=${CHAT_PAGE_SIZE}`,
+        { signal },
       );
-      if (res.messages.length === 0) {
-        setHasOlderChat(false);
-      } else {
-        setState((prev) => {
-          if (!prev) return prev;
-          const existingIds = new Set(prev.chat.map((m) => m.id));
-          const older = res.messages.filter((m) => !existingIds.has(m.id));
-          return { ...prev, chat: [...older, ...prev.chat] };
-        });
-        if (res.messages.length < 100) setHasOlderChat(false);
+      if (signal.aborted) return;
+      setChat((previous) => {
+        if (previous?.id !== conversationId) return previous;
+        const existingIds = new Set(previous.messages.map((message) => message.id));
+        const older = res.messages.filter((message) => !existingIds.has(message.id));
+        return { ...previous, messages: [...older, ...previous.messages], hasOlder: res.messages.length === CHAT_PAGE_SIZE };
+      });
+    } catch (error: unknown) {
+      if (!signal.aborted) {
+        setActionError(error instanceof Error ? error.message : 'Không thể tải tin nhắn cũ.');
       }
     } finally {
-      setLoadingOlderChat(false);
+      if (!signal.aborted) setChat((previous) => previous?.id === conversationId ? { ...previous, loadingOlder: false } : previous);
     }
   };
 
@@ -542,6 +663,19 @@ export const App: React.FC = () => {
   const activeTaskCount = state.tasks.filter(
     (t) => t.status === 'running' || t.status === 'fixing' || t.status === 'reviewing' || t.status === 'queued',
   ).length;
+  const activeChat = chat?.id === conversationId ? chat : undefined;
+  const chatTasks = state.tasks.filter((task) => (task.conversationId ?? DEFAULT_CONVERSATION_ID) === conversationId);
+  const chatApprovals = state.approvals.filter((approval) => (approval.conversationId ?? DEFAULT_CONVERSATION_ID) === conversationId);
+  const conversationList = conversationId && (
+    <ConversationList
+      conversations={conversations}
+      selectedId={conversationId}
+      onSelect={selectConversation}
+      onCreate={handleCreateConversation}
+      onRename={handleRenameConversation}
+      onDelete={handleDeleteConversation}
+    />
+  );
 
   return (
     <div className="h-full flex flex-col bg-hub-bg text-zinc-100 overflow-hidden">
@@ -795,7 +929,9 @@ export const App: React.FC = () => {
                   onRefreshQuota={handleRefreshQuota}
                   onUpdateSettings={handleUpdateSettings}
                   onCollapse={toggleLeftPanel}
-                />
+                >
+                  {conversationList}
+                </LeftSidebar>
               ) : (
                 <aside className="h-full bg-hub-panel border-r border-hub-border flex flex-col items-center py-2.5 gap-3 select-none">
                   <button
@@ -818,16 +954,18 @@ export const App: React.FC = () => {
                 </aside>
               )}
 
-              <CenterChat
+              {conversationId && <CenterChat
+                key={conversationId}
+                conversationId={conversationId}
                 settings={state.settings}
                 profiles={state.profiles}
                 snapshots={state.snapshots}
                 skills={state.skills ?? []}
-                messages={state.chat}
-                approvals={state.approvals}
-                tasks={state.tasks}
-                hasOlderChat={hasOlderChat}
-                loadingOlderChat={loadingOlderChat}
+                messages={activeChat?.messages ?? []}
+                approvals={chatApprovals}
+                tasks={chatTasks}
+                hasOlderChat={activeChat?.hasOlder}
+                loadingOlderChat={activeChat?.loadingOlder}
                 onLoadOlderChat={handleLoadOlderChat}
                 onSendChat={handleSendChat}
                 onCreateProject={handleCreateProject}
@@ -838,7 +976,7 @@ export const App: React.FC = () => {
                   setSelectedTaskId(id);
                   if (!rightPanelOpen) setRightPanelOpen(true);
                 }}
-              />
+              />}
 
               {rightPanelOpen ? (
                 <RightInspector
@@ -881,17 +1019,19 @@ export const App: React.FC = () => {
 
             {/* Mobile-first PWA Layout */}
             <div className="md:hidden h-full overflow-hidden">
-              {mobileTab === 'chat' && (
+              {mobileTab === 'chat' && conversationId && (
                 <CenterChat
+                  key={conversationId}
+                  conversationId={conversationId}
                   settings={state.settings}
                   profiles={state.profiles}
                   snapshots={state.snapshots}
                   skills={state.skills ?? []}
-                  messages={state.chat}
-                  approvals={state.approvals}
-                  tasks={state.tasks}
-                  hasOlderChat={hasOlderChat}
-                  loadingOlderChat={loadingOlderChat}
+                  messages={activeChat?.messages ?? []}
+                  approvals={chatApprovals}
+                  tasks={chatTasks}
+                  hasOlderChat={activeChat?.hasOlder}
+                  loadingOlderChat={activeChat?.loadingOlder}
                   onLoadOlderChat={handleLoadOlderChat}
                   onSendChat={handleSendChat}
                   onCreateProject={handleCreateProject}
@@ -903,6 +1043,10 @@ export const App: React.FC = () => {
                     setMobileTab('tasks');
                   }}
                 />
+              )}
+
+              {mobileTab === 'conversations' && (
+                <div className="h-full overflow-y-auto bg-hub-panel p-3">{conversationList}</div>
               )}
 
               {mobileTab === 'tasks' && (

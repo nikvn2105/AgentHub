@@ -20,6 +20,7 @@ import {
 } from '@agenthub/shared';
 
 interface LeftSidebarProps {
+  children?: React.ReactNode;
   settings: HubSettings;
   profiles: AgentProfile[];
   snapshots: Record<string, QuotaSnapshot>;
@@ -52,6 +53,7 @@ function statusBadge(status: TaskRecord['status']) {
 }
 
 export const LeftSidebar: React.FC<LeftSidebarProps> = ({
+  children,
   settings,
   profiles,
   snapshots,
@@ -244,6 +246,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
 
   return (
     <aside className="flex flex-col h-full bg-hub-panel border-r border-hub-border overflow-y-auto p-3 space-y-4">
+      {children}
       {/* Repositories */}
       <section className="space-y-2">
         <div className="flex items-center justify-between">

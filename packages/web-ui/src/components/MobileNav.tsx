@@ -1,7 +1,7 @@
 import React from 'react';
-import { MessageSquare, ListTodo, Gauge, ShieldCheck } from 'lucide-react';
+import { MessageSquare, MessagesSquare, ListTodo, Gauge, ShieldCheck } from 'lucide-react';
 
-export type MobileTab = 'chat' | 'tasks' | 'quota' | 'approvals';
+export type MobileTab = 'chat' | 'conversations' | 'tasks' | 'quota' | 'approvals';
 
 interface MobileNavProps {
   activeTab: MobileTab;
@@ -18,6 +18,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({
 }) => {
   const items: Array<{ id: MobileTab; label: string; icon: React.ReactNode; badge?: number; badgeCls?: string }> = [
     { id: 'chat', label: 'Chat', icon: <MessageSquare className="w-5 h-5" /> },
+    { id: 'conversations', label: 'Hội thoại', icon: <MessagesSquare className="w-5 h-5" /> },
     {
       id: 'tasks',
       label: 'Tasks',
@@ -36,7 +37,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({
   ];
 
   return (
-    <nav className="md:hidden border-t border-hub-border bg-hub-panel grid grid-cols-4 pb-[max(0.25rem,env(safe-area-inset-bottom))] shrink-0">
+    <nav className="md:hidden border-t border-hub-border bg-hub-panel grid grid-cols-5 pb-[max(0.25rem,env(safe-area-inset-bottom))] shrink-0">
       {items.map((item) => {
         const active = activeTab === item.id;
         return (

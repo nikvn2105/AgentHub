@@ -6,6 +6,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import express from 'express';
+import type { Request, Response } from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
   AgentProfile,
@@ -357,6 +358,7 @@ export async function createAgentHubServer(
       tasks: db.listTasks(50),
       approvals: db.listApprovals(),
       chat: db.listChatMessages(150),
+      conversations: db.listConversations(),
       devices: auth.listDevices(),
       hasShellPin: auth.hasShellPin(),
       deltas: db.listQuotaDeltas(30),
@@ -641,8 +643,8 @@ export async function createAgentHubServer(
       details: patch,
     });
     if (patch.agentAdminMode !== undefined && patch.agentAdminMode !== Boolean(current.agentAdminMode)) {
-      db.setKv(`lead_session_id:${updated.leadAgentId}`, null);
-      const sysMsg = db.addChatMessage({
+      db.resetLeadSessions(updated.leadAgentId);
+      orchestrator.postChatMessage({
         id: `chat_${crypto.randomBytes(6).toString('hex')}`,
         role: 'system',
         agentId: null,
@@ -651,7 +653,6 @@ export async function createAgentHubServer(
           : 'Đã TẮT Chế độ Admin toàn quyền máy tính (quay về chỉ thao tác trong thư mục dự án).',
         createdAt: new Date().toISOString(),
       });
-      broadcast({ type: 'chat_message', message: sysMsg });
     }
     logger.info({ patch, actor: req.auth?.actor, scope: req.auth?.scope }, 'Session roles updated');
     broadcast({ type: 'settings_updated', settings: updated });
@@ -722,9 +723,9 @@ export async function createAgentHubServer(
       db.saveSettings(updated);
 
       // Reset Lead CLI session so the new project starts a clean conversation thread
-      db.setKv(`lead_session_id:${updated.leadAgentId}`, null);
+      db.resetLeadSessions(updated.leadAgentId);
 
-      const sysMsg = db.addChatMessage({
+      orchestrator.postChatMessage({
         id: `chat_${crypto.randomBytes(6).toString('hex')}`,
         role: 'system',
         agentId: null,
@@ -740,7 +741,6 @@ export async function createAgentHubServer(
         details: { name: repoEntry.name, path: repoEntry.path },
       });
       broadcast({ type: 'settings_updated', settings: updated });
-      broadcast({ type: 'chat_message', message: sysMsg });
       res.status(201).json({ project: repoEntry, settings: updated });
     } catch (err: unknown) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Không thể tạo thư mục dự án.' });
@@ -757,8 +757,8 @@ export async function createAgentHubServer(
     }
     const updated: HubSettings = { ...current, activeRepoId: target.id };
     db.saveSettings(updated);
-    db.setKv(`lead_session_id:${updated.leadAgentId}`, null);
-    const sysMsg = db.addChatMessage({
+    db.resetLeadSessions(updated.leadAgentId);
+    orchestrator.postChatMessage({
       id: `chat_${crypto.randomBytes(6).toString('hex')}`,
       role: 'system',
       agentId: null,
@@ -766,7 +766,6 @@ export async function createAgentHubServer(
       createdAt: new Date().toISOString(),
     });
     broadcast({ type: 'settings_updated', settings: updated });
-    broadcast({ type: 'chat_message', message: sysMsg });
     res.json({ project: target, settings: updated });
   });
 
@@ -1036,12 +1035,66 @@ export async function createAgentHubServer(
     }
   });
 
+  app.get('/api/conversations', (_req, res) => {
+    res.json({ conversations: db.listConversations() });
+  });
+
+  app.post('/api/conversations', (req, res) => {
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    const conversation = db.createConversation(title || undefined);
+    broadcast({ type: 'conversation_updated', conversation });
+    res.status(201).json({ conversation });
+  });
+
+  app.patch('/api/conversations/:id', (req, res) => {
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    if (!title) {
+      res.status(400).json({ error: 'Tên cuộc trò chuyện không được để trống.' });
+      return;
+    }
+    const conversation = db.renameConversation(req.params.id, title);
+    if (!conversation) {
+      res.status(404).json({ error: 'Không tìm thấy cuộc trò chuyện.' });
+      return;
+    }
+    broadcast({ type: 'conversation_updated', conversation });
+    res.json({ conversation });
+  });
+
+  app.delete('/api/conversations/:id', (req, res) => {
+    const result = db.deleteConversation(req.params.id);
+    if (result === 'missing') {
+      res.status(404).json({ error: 'Không tìm thấy cuộc trò chuyện.' });
+      return;
+    }
+    if (result === 'last') {
+      res.status(409).json({ error: 'Phải giữ lại ít nhất một cuộc trò chuyện.' });
+      return;
+    }
+    broadcast({ type: 'conversation_deleted', conversationId: req.params.id });
+    res.json({ ok: true });
+  });
+
+  const readConversationId = (req: Request, res: Response): string | undefined => {
+    const requested = req.body?.conversationId ?? req.query.conversationId;
+    if (requested === undefined) return db.defaultConversationId();
+    if (typeof requested !== 'string' || !requested.trim()) {
+      res.status(400).json({ error: 'Mã cuộc trò chuyện không hợp lệ.' });
+      return;
+    }
+    const id = requested.trim();
+    if (db.getConversation(id)) return id;
+    res.status(404).json({ error: 'Không tìm thấy cuộc trò chuyện.' });
+  };
+
   // Chat with Lead Agent (paginated newest-first reversed, supports ?before=<id>&limit=<n>)
   app.get('/api/chat', (req, res) => {
+    const conversationId = readConversationId(req, res);
+    if (!conversationId) return;
     const beforeId = typeof req.query.before === 'string' && req.query.before.trim() ? req.query.before.trim() : undefined;
     const limitRaw = Number(req.query.limit ?? 200);
     const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(500, Math.trunc(limitRaw)) : 200;
-    res.json({ messages: db.listChatMessages(limit, beforeId) });
+    res.json({ messages: db.listChatMessages(limit, beforeId, conversationId) });
   });
 
   app.get('/api/projects/:id/memory', (req, res) => {
@@ -1125,9 +1178,11 @@ export async function createAgentHubServer(
     res.json(result);
   });
 
-  app.post('/api/chat/compact', async (_req, res) => {
+  app.post('/api/chat/compact', async (req, res) => {
+    const conversationId = readConversationId(req, res);
+    if (!conversationId) return;
     try {
-      const result = await orchestrator.compactLeadSession();
+      const result = await orchestrator.compactLeadSession(conversationId);
       res.json({ ok: true, ...result });
     } catch (err: unknown) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
@@ -1280,6 +1335,10 @@ export async function createAgentHubServer(
   });
 
   app.post('/api/chat/agent-file', (req: AuthenticatedRequest, res) => {
+    const conversationId = req.body?.conversationId !== undefined || req.query.conversationId !== undefined
+      ? readConversationId(req, res)
+      : undefined;
+    if (res.headersSent) return;
     const filePath = typeof req.body?.filePath === 'string' ? req.body.filePath.trim() : '';
     if (!filePath) {
       res.status(400).json({ error: 'Thiếu đường dẫn filePath.' });
@@ -1292,6 +1351,7 @@ export async function createAgentHubServer(
         agentId: typeof req.body?.agentId === 'string' ? req.body.agentId : undefined,
         taskId: typeof req.body?.taskId === 'string' ? req.body.taskId : null,
         fileName: typeof req.body?.fileName === 'string' ? req.body.fileName : undefined,
+        conversationId,
       });
       res.status(201).json(result);
     } catch (err: unknown) {
@@ -1300,6 +1360,8 @@ export async function createAgentHubServer(
   });
 
   app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
+    const conversationId = readConversationId(req, res);
+    if (!conversationId) return;
     const content = String(req.body?.content ?? '').trim();
     const rawAttachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
     const verifiedAttachments: ChatAttachment[] = [];
@@ -1316,19 +1378,24 @@ export async function createAgentHubServer(
     const shellToken =
       typeof req.headers['x-shell-token'] === 'string' ? req.headers['x-shell-token'] : undefined;
     const mode = req.body?.mode === 'steer' ? 'steer' : 'queue';
-    const result = await orchestrator.handleLeadChat(
-      content,
-      {
-        actor: req.auth?.actor ?? 'local-admin',
-        scope: req.auth?.scope ?? 'admin',
-        deviceId: req.auth?.deviceId ?? null,
-        hasShellPin: auth.hasShellPin(),
-        hasShellUnlock: auth.verifyShellAccess(shellToken),
-      },
-      verifiedAttachments,
-      { mode },
-    );
-    res.json(result);
+    try {
+      const result = await orchestrator.handleLeadChat(
+        content,
+        {
+          actor: req.auth?.actor ?? 'local-admin',
+          scope: req.auth?.scope ?? 'admin',
+          deviceId: req.auth?.deviceId ?? null,
+          hasShellPin: auth.hasShellPin(),
+          hasShellUnlock: auth.verifyShellAccess(shellToken),
+        },
+        verifiedAttachments,
+        { mode, conversationId },
+      );
+      res.json(result);
+    } catch (err: unknown) {
+      res.status(db.getConversation(conversationId) ? 500 : 404)
+        .json({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   // Remote Pairing & Shell PIN management

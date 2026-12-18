@@ -25,6 +25,7 @@ export interface SlashChatAuthContext {
 
 export interface SlashCommandDeps {
   db: AgentHubDatabase;
+  conversationId: string;
   broadcast: (event: import('@agenthub/shared').WsEvent) => void;
   getQuotaSnapshots: () => Record<string, import('@agenthub/shared').QuotaSnapshot>;
   killTask: (taskId: string) => Promise<{ killed: boolean; pid: number | null }>;
@@ -195,9 +196,8 @@ export async function handleSlashCommand(
   }
 
   if (cmd === 'clear' || cmd === 'reset') {
-    db.setKv(`lead_session_id:${settings.leadAgentId}`, null);
-    db.clearChatMessages();
-    broadcast({ type: 'chat_cleared' });
+    db.transaction(() => db.clearConversationData(deps.conversationId));
+    broadcast({ type: 'chat_cleared', conversationId: deps.conversationId });
     return {
       handled: true,
       reply: `Đã xóa sạch lịch sử chat và làm mới phiên hội thoại cho Lead Agent \`${settings.leadAgentId}\`.`,
@@ -241,7 +241,7 @@ export async function handleSlashCommand(
       ];
       const updated: HubSettings = { ...settings, alwaysOnSkills: nextPinned };
       db.saveSettings(updated);
-      db.setKv(`lead_session_id:${updated.leadAgentId}`, null);
+      db.resetLeadSessions(updated.leadAgentId);
       broadcast({ type: 'settings_updated', settings: updated });
       return {
         handled: true,
@@ -257,7 +257,7 @@ export async function handleSlashCommand(
       const nextPinned = currentPinned.filter((s) => s.split(':')[0].toLowerCase() !== target);
       const updated: HubSettings = { ...settings, alwaysOnSkills: nextPinned };
       db.saveSettings(updated);
-      db.setKv(`lead_session_id:${updated.leadAgentId}`, null);
+      db.resetLeadSessions(updated.leadAgentId);
       broadcast({ type: 'settings_updated', settings: updated });
       return {
         handled: true,
@@ -383,7 +383,7 @@ export async function handleSlashCommand(
     }
     const updated: HubSettings = { ...settings, agentAdminMode: nextAdmin };
     db.saveSettings(updated);
-    db.setKv(`lead_session_id:${updated.leadAgentId}`, null);
+    db.resetLeadSessions(updated.leadAgentId);
     db.recordAudit({
       action: nextAdmin ? 'agent_admin_mode_enabled' : 'agent_admin_mode_disabled',
       actor: auth?.actor ?? 'chat-command',
@@ -522,7 +522,7 @@ export async function handleSlashCommand(
       allowedWorkspaceRoots: nextAllowed,
     };
     db.saveSettings(updated);
-    db.setKv(`lead_session_id:${updated.leadAgentId}`, null);
+    db.resetLeadSessions(updated.leadAgentId);
     db.recordAudit({
       action: 'project_created',
       actor: auth?.actor ?? 'chat-command',

@@ -3,6 +3,7 @@ import {
   ApprovalRequest,
   ChatAttachment,
   ChatMessage,
+  Conversation,
   HubSettings,
   PairedDevice,
   QuotaDelta,
@@ -37,6 +38,7 @@ export interface BootstrapState {
   tasks: TaskRecord[];
   approvals: ApprovalRequest[];
   chat: ChatMessage[];
+  conversations: Conversation[];
   devices: PairedDevice[];
   hasShellPin: boolean;
   deltas: QuotaDelta[];

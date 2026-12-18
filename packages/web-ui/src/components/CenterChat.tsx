@@ -265,6 +265,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onResolve 
 };
 
 interface CenterChatProps {
+  conversationId: string;
   settings: HubSettings;
   profiles: AgentProfile[];
   snapshots?: Record<string, QuotaSnapshot>;
@@ -339,6 +340,7 @@ const AUTONOMY_MODES: Array<{
 ];
 
 export const CenterChat: React.FC<CenterChatProps> = ({
+  conversationId,
   settings,
   profiles,
   snapshots,
@@ -372,13 +374,19 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
-  const [queuedMessages, setQueuedMessages] = useState<
+  const [queuedMessages, updateQueuedMessages] = useState<
     Array<{
       id: string;
       text: string;
       attachments: Array<{ attachment: ChatAttachment; previewUrl?: string }>;
     }>
   >([]);
+  const queuedMessagesRef = useRef(queuedMessages);
+  const setQueuedMessages = (update: (previous: typeof queuedMessages) => typeof queuedMessages) => {
+    const next = update(queuedMessagesRef.current);
+    queuedMessagesRef.current = next;
+    updateQueuedMessages(next);
+  };
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [memoryText, setMemoryText] = useState('');
   const [memoryUpdatedAt, setMemoryUpdatedAt] = useState<string | null>(null);
@@ -397,6 +405,27 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   const inFlightCountRef = useRef(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    // Submit queued messages to the daemon if their chat panel closes before it can drain them.
+    return () => {
+      const queued = queuedMessagesRef.current;
+      queuedMessagesRef.current = [];
+      void (async () => {
+        for (const { text, attachments } of queued) {
+          try {
+            await onSendChat(text, attachments.map(({ attachment }) => attachment), 'queue');
+          } catch {
+            // The request error is shown by the chat's send handler.
+          } finally {
+            for (const { previewUrl } of attachments) {
+              if (previewUrl) URL.revokeObjectURL(previewUrl);
+            }
+          }
+        }
+      })();
+    };
+  }, [conversationId]);
 
   const updateFollowUpMode = (mode: 'steer' | 'queue') => {
     setFollowUpMode(mode);
@@ -700,7 +729,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
   useEffect(() => {
     if (isLeadBusy || queuedMessages.length === 0) return;
     const [next, ...rest] = queuedMessages;
-    setQueuedMessages(rest);
+    setQueuedMessages(() => rest);
     void sendTextNow(next.text, next.attachments, 'queue');
   }, [isLeadBusy, queuedMessages]);
 
@@ -757,7 +786,7 @@ export const CenterChat: React.FC<CenterChatProps> = ({
     if (compacting || sending) return;
     setCompacting(true);
     try {
-      await apiRequest('/api/chat/compact', { method: 'POST', body: JSON.stringify({}) });
+      await apiRequest('/api/chat/compact', { method: 'POST', body: JSON.stringify({ conversationId }) });
     } catch {
       await sendTextNow('/compact');
     } finally {

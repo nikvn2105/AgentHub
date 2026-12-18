@@ -20,7 +20,7 @@ export class LocalMcpServer {
 
   constructor(private readonly orchestrator: LeadOrchestrator) {}
 
-  private createSdkServer(): McpServer {
+  private createSdkServer(conversationId?: string): McpServer {
     const server = new McpServer({
       name: 'agenthub-mcp',
       version: '1.0.0',
@@ -71,6 +71,7 @@ export class LocalMcpServer {
           reasoningEffort,
           modelReason,
           notifyLeadOnComplete: true,
+          conversationId,
         });
         return textResult({
           ...res,
@@ -180,6 +181,7 @@ export class LocalMcpServer {
           taskId: taskId ?? null,
           targetAgentId,
           payload,
+          conversationId,
         });
         return textResult(approval);
       },
@@ -197,7 +199,7 @@ export class LocalMcpServer {
         },
       },
       async ({ taskId, mode, targetBranch }) => {
-        const approval = await this.orchestrator.requestApplyResult(taskId, mode, targetBranch);
+        const approval = await this.orchestrator.requestApplyResult(taskId, mode, targetBranch, conversationId);
         return textResult(approval);
       },
     );
@@ -220,6 +222,7 @@ export class LocalMcpServer {
           caption,
           fileName,
           taskId: taskId ?? null,
+          conversationId,
         });
         return textResult({
           ok: true,
@@ -260,7 +263,8 @@ export class LocalMcpServer {
       }
 
       if (req.method === 'POST' && !sessionId && isInitializeRequest(req.body)) {
-        const server = this.createSdkServer();
+        const conversationId = typeof req.query.conversationId === 'string' ? req.query.conversationId : undefined;
+        const server = this.createSdkServer(conversationId);
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => crypto.randomUUID(),
           onsessioninitialized: (id) => {

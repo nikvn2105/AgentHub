@@ -129,7 +129,7 @@ describe('Full 8-Item Upgrade Suite', () => {
     expect(compactJson.summary).toContain('MemRepo');
     // Session ID must be cleared so next Lead turn starts fresh with compacted summary injected
     expect(ctx.db.getKv(`lead_session_id:${leadId}`)).toBeNull();
-    expect(ctx.db.getKv('lead_compacted_summary:repo_mem')).toContain('MemRepo');
+    expect(ctx.db.getKv('lead_compacted_summary:repo_mem:default')).toContain('MemRepo');
   });
 
   it('previews overlapping files across multiple completed branches and applies them sequentially', async () => {

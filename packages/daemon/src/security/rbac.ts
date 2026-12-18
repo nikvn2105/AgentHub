@@ -15,7 +15,7 @@ export interface AuthenticatedRequest extends Request {
 }
 
 export interface RoutePolicy {
-  method: 'GET' | 'POST' | 'PUT' | 'DELETE';
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   pattern: string;
   allowedScopes: ReadonlyArray<TokenScope> | 'public';
   description: string;
@@ -246,6 +246,10 @@ export const ROUTE_POLICIES: ReadonlyArray<RoutePolicy> = [
   },
 
   // Chat & Multimedia Attachments
+  { method: 'GET', pattern: '/api/conversations', allowedScopes: ['admin', 'remote'], description: 'List conversations' },
+  { method: 'POST', pattern: '/api/conversations', allowedScopes: ['admin', 'remote'], description: 'Create conversation' },
+  { method: 'PATCH', pattern: '/api/conversations/:id', allowedScopes: ['admin', 'remote'], description: 'Rename conversation' },
+  { method: 'DELETE', pattern: '/api/conversations/:id', allowedScopes: ['admin', 'remote'], description: 'Delete conversation' },
   { method: 'GET', pattern: '/api/chat', allowedScopes: ['admin', 'remote'], description: 'Read chat history' },
   { method: 'POST', pattern: '/api/chat', allowedScopes: ['admin', 'remote'], description: 'Send chat message to Lead' },
   {

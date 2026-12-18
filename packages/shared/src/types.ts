@@ -262,6 +262,7 @@ export interface AnalyticsSummary {
 }
 
 export interface TaskRecord {
+  conversationId?: string;
   id: string;
   title: string;
   prompt: string;
@@ -307,6 +308,7 @@ export type ApprovalKind =
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected';
 
 export interface ApprovalRequest {
+  conversationId?: string;
   id: string;
   taskId: string | null;
   kind: ApprovalKind;
@@ -334,7 +336,17 @@ export interface ChatAttachment {
   url: string;
 }
 
+export const DEFAULT_CONVERSATION_ID = 'default';
+
+export interface Conversation {
+  id: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ChatMessage {
+  conversationId?: string;
   id: string;
   role: 'user' | 'lead' | 'system';
   agentId: string | null;
@@ -405,8 +417,10 @@ export type WsEvent = (
   | { type: 'task_log'; taskId: string; entry: TaskLogEntry }
   | { type: 'approval_created'; approval: ApprovalRequest }
   | { type: 'approval_resolved'; approval: ApprovalRequest }
-  | { type: 'chat_message'; message: ChatMessage }
-  | { type: 'chat_cleared' }
+  | { type: 'chat_message'; conversationId: string; message: ChatMessage; conversation?: Conversation }
+  | { type: 'chat_cleared'; conversationId: string }
+  | { type: 'conversation_updated'; conversation: Conversation }
+  | { type: 'conversation_deleted'; conversationId: string }
   | { type: 'settings_updated'; settings: HubSettings }
   | { type: 'profiles_updated'; profiles: AgentProfile[] }
   | { type: 'kill_switch'; triggeredAt: string; killedTaskIds: string[]; killedPids?: number[] }
