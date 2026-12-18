@@ -68,6 +68,18 @@ export interface DispatchTaskInput {
   baseStrategy?: WorktreeBaseStrategy;
   allowNonGit?: boolean;
   urgency?: TaskUrgency;
+  notifyLeadOnComplete?: boolean;
+}
+
+interface CompletedExecutorReport {
+  taskId: string;
+  title: string;
+  executorAgentId: string;
+  status: TaskRecord['status'];
+  branchName: string | null;
+  criticVerdict: string | null;
+  criticSummary: string | null;
+  replyExcerpt: string;
 }
 
 export interface DispatchTaskResult {
@@ -101,6 +113,11 @@ export class LeadOrchestrator {
   private activeTasks = new Map<string, Promise<void>>();
   private activeTaskRecords = new Map<string, TaskRecord>();
   private killedTaskIds = new Set<string>();
+  private leadTrackedTaskIds = new Set<string>();
+  private pendingLeadReports: CompletedExecutorReport[] = [];
+  private leadWakeTimer: NodeJS.Timeout | null = null;
+  private consecutiveAutoWakeups = 0;
+  private readonly maxConsecutiveAutoWakeups = 4;
   private readonly logBuffer: TaskLogBuffer;
   private readonly semaphore = new TaskSemaphore();
   private readonly criticEvaluator: CriticEvaluator;
@@ -289,6 +306,9 @@ export class LeadOrchestrator {
 
     const nowIso = new Date().toISOString();
     const taskId = `task_${crypto.randomBytes(6).toString('hex')}`;
+    if (input.notifyLeadOnComplete || this.hasActiveLeadTask()) {
+      this.leadTrackedTaskIds.add(taskId);
+    }
     const requestedModel =
       settings.executorModel && settings.executorModel !== 'auto'
         ? settings.executorModel
@@ -1078,6 +1098,8 @@ export class LeadOrchestrator {
       this.broadcast({ type: 'task_updated', task });
 
       // Post full Executor output + Critic verdict back into the Chat stream
+      let finalReplyForLead = '';
+      let latestCriticForLead: CriticReview | undefined;
       try {
         const recent = this.db.getRecentTaskLogs(task.id, 300);
         const replyBlocks: string[] = [];
@@ -1109,6 +1131,7 @@ export class LeadOrchestrator {
             .join('\n')
             .trim();
         }
+        finalReplyForLead = finalReply;
         const statusLabel: Record<string, string> = {
           completed: 'Hoàn tất',
           review_needed: 'Cần xem lại',
@@ -1116,6 +1139,7 @@ export class LeadOrchestrator {
           killed: 'Đã dừng',
         };
         const latestCritic = task.criticReviews[task.criticReviews.length - 1];
+        latestCriticForLead = latestCritic;
         const parts = [`[${statusLabel[finalStatus] ?? finalStatus}] **${task.title}** (${task.executorAgentId})`];
         if (finalReply) {
           parts.push(finalReply.length > 16000 ? `${finalReply.slice(0, 16000)}\n…[đã cắt bớt do vượt 16.000 ký tự]` : finalReply);
@@ -1144,6 +1168,21 @@ export class LeadOrchestrator {
 
       this.activeTaskRecords.delete(task.id);
       this.killedTaskIds.delete(task.id);
+
+      const wasLeadTracked = this.leadTrackedTaskIds.delete(task.id);
+      if (wasLeadTracked && finalStatus !== 'killed') {
+        this.pendingLeadReports.push({
+          taskId: task.id,
+          title: task.title,
+          executorAgentId: task.executorAgentId,
+          status: finalStatus,
+          branchName: task.branchName ?? null,
+          criticVerdict: latestCriticForLead?.verdict ?? null,
+          criticSummary: latestCriticForLead?.summary ?? null,
+          replyExcerpt: finalReplyForLead.slice(0, 1400),
+        });
+        this.maybeScheduleLeadFollowup();
+      }
     }
   }
 
@@ -1656,6 +1695,7 @@ export class LeadOrchestrator {
 
   async killTask(taskId: string): Promise<{ killed: boolean; pid: number | null }> {
     this.killedTaskIds.add(taskId);
+    this.leadTrackedTaskIds.delete(taskId);
     const execution = this.activeTasks.get(taskId);
     const task = this.db.getTask(taskId);
 
@@ -1741,6 +1781,10 @@ export class LeadOrchestrator {
     killedPids: number[];
     failedTaskIds: string[];
   }> {
+    this.cancelScheduledLeadFollowup();
+    this.pendingLeadReports = [];
+    this.leadTrackedTaskIds.clear();
+    this.consecutiveAutoWakeups = 0;
     const taskIds = [...this.activeTasks.keys()];
     const results = await Promise.allSettled(taskIds.map((id) => this.killTask(id)));
     this.logBuffer.flush();
@@ -1802,6 +1846,283 @@ export class LeadOrchestrator {
     return { message: msg, attachment };
   }
 
+  private hasActiveExecutorTask(): boolean {
+    for (const id of this.activeTaskRecords.keys()) {
+      if (!id.startsWith('lead_chat_')) return true;
+    }
+    // Also wait for any Lead-tracked task still setting up its worktree before entering activeTaskRecords
+    for (const id of this.leadTrackedTaskIds) {
+      const t = this.db.getTask(id);
+      if (!t || t.status === 'running' || t.status === 'queued' || t.status === 'fixing' || t.status === 'reviewing') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private hasActiveLeadTask(): boolean {
+    for (const id of this.activeTaskRecords.keys()) {
+      if (id.startsWith('lead_chat_')) return true;
+    }
+    return false;
+  }
+
+  private cancelScheduledLeadFollowup(): void {
+    if (this.leadWakeTimer) {
+      clearTimeout(this.leadWakeTimer);
+      this.leadWakeTimer = null;
+    }
+  }
+
+  private formatCompletedBatchPrompt(batch: CompletedExecutorReport[]): string {
+    const items = batch.map((r, idx) => {
+      const lines = [
+        `${idx + 1}. [${r.status}] **${r.title}** (taskId: \`${r.taskId}\`, Executor: \`${r.executorAgentId}\`${r.branchName ? `, nhánh: \`${r.branchName}\`` : ''})`,
+      ];
+      if (r.criticVerdict) {
+        lines.push(`   - Critic (${r.criticVerdict}): ${r.criticSummary ?? ''}`);
+      }
+      if (r.replyExcerpt.trim()) {
+        lines.push(`   - Tóm tắt Executor:\n${r.replyExcerpt.trim()}`);
+      }
+      return lines.join('\n');
+    });
+    return [
+      `[Tự động từ AgentHub] Toàn bộ ${batch.length} tác vụ Executor đã chạy xong:`,
+      '',
+      ...items,
+      '',
+      'Hãy tự kiểm tra kết quả ngay bây giờ:',
+      '1. Nếu cần xác minh thay đổi/diff hoặc lỗi, dùng `read_task_diff` / `get_task_status` hoặc kiểm tra nhánh/worktree liên quan.',
+      '2. Nếu theo lộ trình/yêu cầu gốc còn bước hoàn tất (gộp nhánh qua `apply_task_result`, chạy đợt `dispatch_task` tiếp theo, hoặc giao sửa lại task lỗi), hãy chủ động thực hiện luôn.',
+      '3. Nếu mọi hạng mục đã hoàn tất trọn vẹn, viết báo cáo tổng kết ngắn gọn, rõ ràng bằng tiếng Việt cho người dùng (kết quả đạt được, kiểm chứng, trạng thái nhánh/repo và bước cần duyệt nếu có) rồi kết thúc lượt.',
+    ].join('\n');
+  }
+
+  private maybeScheduleLeadFollowup(): void {
+    if (this.pendingLeadReports.length === 0) return;
+    if (this.hasActiveExecutorTask() || this.hasActiveLeadTask()) return;
+    if (this.consecutiveAutoWakeups >= this.maxConsecutiveAutoWakeups) {
+      this.pendingLeadReports = [];
+      return;
+    }
+    this.cancelScheduledLeadFollowup();
+    const delayMs = process.env.VITEST ? 40 : 1200;
+    this.leadWakeTimer = setTimeout(() => {
+      this.leadWakeTimer = null;
+      if (this.pendingLeadReports.length === 0) return;
+      if (this.hasActiveExecutorTask() || this.hasActiveLeadTask()) return;
+      if (this.consecutiveAutoWakeups >= this.maxConsecutiveAutoWakeups) {
+        this.pendingLeadReports = [];
+        return;
+      }
+      const batch = this.pendingLeadReports.splice(0);
+      this.consecutiveAutoWakeups += 1;
+      void this.runLeadAutoFollowup(batch).catch(() => {
+        // Non-fatal; errors are logged inside runLeadTurn
+      });
+    }, delayMs);
+    this.leadWakeTimer.unref?.();
+  }
+
+  private async runLeadAutoFollowup(batch: CompletedExecutorReport[]): Promise<void> {
+    const settings = this.db.getSettings();
+    const leadProfile = this.db.getProfile(settings.leadAgentId);
+    if (!leadProfile || !leadProfile.enabled) return;
+
+    const prompt = this.formatCompletedBatchPrompt(batch);
+    const titleSuffix =
+      batch.length === 1
+        ? `Kiểm tra & báo cáo: ${batch[0].title}`.slice(0, 60)
+        : `Kiểm tra & tổng kết ${batch.length} tác vụ đã xong`;
+    const { leadMsgId, leadMsgCreatedAt, leadTaskId, replyContent } = await this.runLeadTurn({
+      leadProfile,
+      prompt,
+      taskTitle: `Lead: ${titleSuffix}`,
+      imagePaths: [],
+    });
+
+    const leadMsg: ChatMessage = {
+      id: leadMsgId,
+      role: 'lead',
+      agentId: settings.leadAgentId,
+      content: replyContent,
+      taskId: leadTaskId,
+      approvalId: null,
+      createdAt: leadMsgCreatedAt,
+    };
+    this.db.addChatMessage(leadMsg);
+    this.broadcast({ type: 'chat_message', message: leadMsg });
+  }
+
+  private async runLeadTurn(params: {
+    leadProfile: AgentProfile;
+    prompt: string;
+    taskTitle: string;
+    imagePaths: string[];
+  }): Promise<{
+    leadMsgId: string;
+    leadMsgCreatedAt: string;
+    leadTaskId: string;
+    replyContent: string;
+  }> {
+    const { leadProfile, prompt, taskTitle, imagePaths } = params;
+    const settings = this.db.getSettings();
+    const sessionKey = `lead_session_id:${leadProfile.id}`;
+    const existingSessionId = this.db.getKv<string>(sessionKey);
+    const repoKey = settings.activeRepoId || settings.repos[0]?.id || 'default';
+    const activeProjectMemory = this.getProjectMemory(repoKey).content;
+    const compactedKey = `lead_compacted_summary:${repoKey}`;
+    const pendingCompactedSummary = !existingSessionId ? this.db.getKv<string>(compactedKey) : null;
+    const cwd =
+      settings.repos.find((r) => r.id === settings.activeRepoId)?.path ??
+      settings.repos[0]?.path ??
+      settings.allowedWorkspaceRoots[0] ??
+      process.cwd();
+
+    const nowIso = new Date().toISOString();
+    const leadMsgId = `msg_${crypto.randomBytes(6).toString('hex')}`;
+    const leadMsgCreatedAt = nowIso;
+    const leadME = resolveEffectiveModelAndEffort(
+      leadProfile.provider,
+      settings.leadModel ?? 'auto',
+      settings.leadReasoningEffort ?? 'auto',
+    );
+    const leadTask: TaskRecord = {
+      id: `lead_chat_${crypto.randomBytes(6).toString('hex')}`,
+      title: taskTitle,
+      prompt,
+      repoPath: cwd,
+      worktreePath: null,
+      branchName: null,
+      leadAgentId: leadProfile.id,
+      executorAgentId: leadProfile.id,
+      criticAgentId: null,
+      model: leadME.model,
+      reasoningEffort: leadME.effort ?? 'auto',
+      status: 'running',
+      autonomyMode: settings.autonomyMode,
+      handoffLoop: 0,
+      maxHandoffLoops: 0,
+      diffText: '',
+      criticReviews: [],
+      quotaBefore: null,
+      quotaLive: null,
+      quotaAfter: null,
+      quotaDelta: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      completedAt: null,
+    };
+    this.activeTaskRecords.set(leadTask.id, leadTask);
+    this.db.upsertTask(leadTask);
+    this.broadcast({ type: 'task_updated', task: leadTask });
+
+    let leadReply = '';
+    let leadSessionId: string | null = existingSessionId ?? null;
+
+    const execution = (async () => {
+      try {
+        const res = await runLeadChatViaCli({
+          leadProfile,
+          userMessage: prompt,
+          sessionId: existingSessionId,
+          mcpUrl: this.getMcpUrl(),
+          agentToken: this.agentToken,
+          cwd,
+          runner: this.runner,
+          adminMode: Boolean(settings.agentAdminMode),
+          alwaysOnSkills: settings.alwaysOnSkills ?? DEFAULT_ALWAYS_ON_SKILLS,
+          projectMemory: activeProjectMemory || null,
+          compactedSummary: pendingCompactedSummary || null,
+          model: settings.leadModel ?? 'auto',
+          reasoningEffort: settings.leadReasoningEffort ?? 'auto',
+          imagePaths,
+          runId: leadTask.id,
+          onSpawn: (info) => {
+            leadTask.process = info;
+            leadTask.updatedAt = new Date().toISOString();
+            this.db.upsertTask(leadTask);
+            this.broadcast({ type: 'task_updated', task: leadTask });
+          },
+          onStdoutLine: (line) => {
+            this.appendLog(leadTask, 'stdout', line);
+            const ctx = parseContextUsageLine(line, leadTask.contextUsage ?? null);
+            if (ctx) {
+              leadTask.contextUsage = ctx;
+              leadTask.updatedAt = new Date().toISOString();
+              this.db.upsertTask(leadTask);
+              this.broadcast({ type: 'task_updated', task: leadTask });
+            }
+          },
+          onStderrLine: (line) => {
+            this.appendLog(leadTask, 'stderr', line);
+          },
+          onQuotaLine: (line) => {
+            this.quota.ingestLiveLine(leadProfile.id, line);
+          },
+          onStreamChunk: (accumulatedText) => {
+            this.broadcast({
+              type: 'chat_message',
+              message: {
+                id: leadMsgId,
+                role: 'lead',
+                agentId: leadProfile.id,
+                content: accumulatedText,
+                taskId: leadTask.id,
+                createdAt: leadMsgCreatedAt,
+              },
+            });
+          },
+        });
+        leadReply = res.reply;
+        leadSessionId = res.sessionId;
+      } finally {
+        const wasKilled = this.killedTaskIds.has(leadTask.id);
+        if (wasKilled) {
+          this.appendLog(leadTask, 'system', 'Đã dừng phiên Lead Agent theo yêu cầu.');
+          this.killedTaskIds.delete(leadTask.id);
+        }
+        this.logBuffer.flush();
+        try {
+          await this.quota.watcher.scanOnce();
+          const latestSnap = this.quota.getLatestSnapshots()[leadProfile.id];
+          if (latestSnap?.contextUsage) {
+            leadTask.contextUsage = latestSnap.contextUsage;
+          }
+        } catch {
+          // Non-fatal
+        }
+        leadTask.status = wasKilled ? 'killed' : 'completed';
+        leadTask.completedAt = new Date().toISOString();
+        leadTask.updatedAt = leadTask.completedAt;
+        this.db.upsertTask(leadTask);
+        this.broadcast({ type: 'task_updated', task: leadTask });
+        this.activeTaskRecords.delete(leadTask.id);
+        this.activeTasks.delete(leadTask.id);
+        if (!wasKilled) {
+          this.maybeScheduleLeadFollowup();
+        }
+      }
+    })();
+    this.activeTasks.set(leadTask.id, execution);
+    await execution;
+
+    if (leadSessionId) {
+      this.db.setKv(sessionKey, leadSessionId);
+      if (pendingCompactedSummary) {
+        this.db.deleteKv(compactedKey);
+      }
+    }
+
+    return {
+      leadMsgId,
+      leadMsgCreatedAt,
+      leadTaskId: leadTask.id,
+      replyContent: leadReply,
+    };
+  }
+
   async handleLeadChat(
     userMessage: string,
     authContext?: SlashChatAuthContext,
@@ -1811,6 +2132,8 @@ export class LeadOrchestrator {
     leadMsg: ChatMessage;
     dispatchResult?: DispatchTaskResult;
   }> {
+    this.cancelScheduledLeadFollowup();
+    this.consecutiveAutoWakeups = 0;
     const settings = this.db.getSettings();
     const leadProfile = this.db.getProfile(settings.leadAgentId);
     const displayUserContent =
@@ -1883,7 +2206,13 @@ export class LeadOrchestrator {
       return { userMsg, leadMsg };
     }
 
-    const effectiveUserMessage = slashResult.rewrittenPrompt ?? promptWithAttachments;
+    const bufferedReports =
+      this.pendingLeadReports.length > 0 ? this.pendingLeadReports.splice(0) : [];
+    const basePrompt = slashResult.rewrittenPrompt ?? promptWithAttachments;
+    const effectiveUserMessage =
+      bufferedReports.length > 0
+        ? `${this.formatCompletedBatchPrompt(bufferedReports)}\n\n[Tin nhắn mới từ người dùng]\n${basePrompt}`
+        : basePrompt;
 
     // Detect explicit dispatch command (/dispatch <prompt>) or advisory discussion
     const dispatchMatch = effectiveUserMessage.match(/^\/(?:dispatch|run|giao)\s+([\s\S]+)$/i);
@@ -1899,155 +2228,20 @@ export class LeadOrchestrator {
         title: prompt.slice(0, 64),
         prompt,
         requestedByAgentId: settings.leadAgentId,
+        notifyLeadOnComplete: true,
       });
       replyContent = dispatchResult.message;
     } else if (leadProfile && leadProfile.enabled) {
-      const sessionKey = `lead_session_id:${leadProfile.id}`;
-      const existingSessionId = this.db.getKv<string>(sessionKey);
-      const repoKey = settings.activeRepoId || settings.repos[0]?.id || 'default';
-      const activeProjectMemory = this.getProjectMemory(repoKey).content;
-      const compactedKey = `lead_compacted_summary:${repoKey}`;
-      const pendingCompactedSummary = !existingSessionId
-        ? this.db.getKv<string>(compactedKey)
-        : null;
-      const cwd =
-        settings.repos.find((r) => r.id === settings.activeRepoId)?.path ??
-        settings.repos[0]?.path ??
-        settings.allowedWorkspaceRoots[0] ??
-        process.cwd();
-
-      const nowIso = new Date().toISOString();
-      leadMsgCreatedAt = nowIso;
-      const leadME = resolveEffectiveModelAndEffort(
-        leadProfile.provider,
-        settings.leadModel ?? 'auto',
-        settings.leadReasoningEffort ?? 'auto',
-      );
-      const leadTask: TaskRecord = {
-        id: `lead_chat_${crypto.randomBytes(6).toString('hex')}`,
-        title: `Lead: ${userMessage.replace(/\s+/g, ' ').trim().slice(0, 60)}`,
+      const turn = await this.runLeadTurn({
+        leadProfile,
         prompt: effectiveUserMessage,
-        repoPath: cwd,
-        worktreePath: null,
-        branchName: null,
-        leadAgentId: leadProfile.id,
-        executorAgentId: leadProfile.id,
-        criticAgentId: null,
-        model: leadME.model,
-        reasoningEffort: leadME.effort ?? 'auto',
-        status: 'running',
-        autonomyMode: settings.autonomyMode,
-        handoffLoop: 0,
-        maxHandoffLoops: 0,
-        diffText: '',
-        criticReviews: [],
-        quotaBefore: null,
-        quotaLive: null,
-        quotaAfter: null,
-        quotaDelta: null,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-        completedAt: null,
-      };
-      leadTaskId = leadTask.id;
-      this.activeTaskRecords.set(leadTask.id, leadTask);
-      this.db.upsertTask(leadTask);
-      this.broadcast({ type: 'task_updated', task: leadTask });
-
-      let leadReply = '';
-      let leadSessionId: string | null = existingSessionId ?? null;
-
-      const execution = (async () => {
-        try {
-          const res = await runLeadChatViaCli({
-            leadProfile,
-            userMessage: effectiveUserMessage,
-            sessionId: existingSessionId,
-            mcpUrl: this.getMcpUrl(),
-            agentToken: this.agentToken,
-            cwd,
-            runner: this.runner,
-            adminMode: Boolean(settings.agentAdminMode),
-            alwaysOnSkills: settings.alwaysOnSkills ?? DEFAULT_ALWAYS_ON_SKILLS,
-            projectMemory: activeProjectMemory || null,
-            compactedSummary: pendingCompactedSummary || null,
-            model: settings.leadModel ?? 'auto',
-            reasoningEffort: settings.leadReasoningEffort ?? 'auto',
-            imagePaths,
-            runId: leadTask.id,
-            onSpawn: (info) => {
-              leadTask.process = info;
-              leadTask.updatedAt = new Date().toISOString();
-              this.db.upsertTask(leadTask);
-              this.broadcast({ type: 'task_updated', task: leadTask });
-            },
-            onStdoutLine: (line) => {
-              this.appendLog(leadTask, 'stdout', line);
-              const ctx = parseContextUsageLine(line, leadTask.contextUsage ?? null);
-              if (ctx) {
-                leadTask.contextUsage = ctx;
-                leadTask.updatedAt = new Date().toISOString();
-                this.db.upsertTask(leadTask);
-                this.broadcast({ type: 'task_updated', task: leadTask });
-              }
-            },
-            onStderrLine: (line) => {
-              this.appendLog(leadTask, 'stderr', line);
-            },
-            onQuotaLine: (line) => {
-              this.quota.ingestLiveLine(leadProfile.id, line);
-            },
-            onStreamChunk: (accumulatedText) => {
-              this.broadcast({
-                type: 'chat_message',
-                message: {
-                  id: leadMsgId,
-                  role: 'lead',
-                  agentId: leadProfile.id,
-                  content: accumulatedText,
-                  taskId: leadTask.id,
-                  createdAt: leadMsgCreatedAt,
-                },
-              });
-            },
-          });
-          leadReply = res.reply;
-          leadSessionId = res.sessionId;
-        } finally {
-          const wasKilled = this.killedTaskIds.has(leadTask.id);
-          if (wasKilled) {
-            this.appendLog(leadTask, 'system', 'Đã dừng phiên Lead Agent theo yêu cầu.');
-            this.killedTaskIds.delete(leadTask.id);
-          }
-          this.logBuffer.flush();
-          try {
-            await this.quota.watcher.scanOnce();
-            const latestSnap = this.quota.getLatestSnapshots()[leadProfile.id];
-            if (latestSnap?.contextUsage) {
-              leadTask.contextUsage = latestSnap.contextUsage;
-            }
-          } catch {
-            // Non-fatal
-          }
-          leadTask.status = wasKilled ? 'killed' : 'completed';
-          leadTask.completedAt = new Date().toISOString();
-          leadTask.updatedAt = leadTask.completedAt;
-          this.db.upsertTask(leadTask);
-          this.broadcast({ type: 'task_updated', task: leadTask });
-          this.activeTaskRecords.delete(leadTask.id);
-          this.activeTasks.delete(leadTask.id);
-        }
-      })();
-      this.activeTasks.set(leadTask.id, execution);
-      await execution;
-
-      if (leadSessionId) {
-        this.db.setKv(sessionKey, leadSessionId);
-        if (pendingCompactedSummary) {
-          this.db.deleteKv(compactedKey);
-        }
-      }
-      replyContent = leadReply;
+        taskTitle: `Lead: ${userMessage.replace(/\s+/g, ' ').trim().slice(0, 60)}`,
+        imagePaths,
+      });
+      leadMsgId = turn.leadMsgId;
+      leadMsgCreatedAt = turn.leadMsgCreatedAt;
+      leadTaskId = turn.leadTaskId;
+      replyContent = turn.replyContent;
     } else {
       replyContent = `Không tìm thấy Lead profile "${settings.leadAgentId}" đang hoạt động. Hãy kiểm tra Cài đặt.`;
     }

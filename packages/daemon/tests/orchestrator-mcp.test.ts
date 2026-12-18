@@ -686,4 +686,84 @@ describe('MCP SDK Streamable HTTP, Lead/Critic CLI, Permissions & Hard Limits', 
     expect(failedReview.summary).toContain('quota exceeded');
     expect(failedReview.summary).not.toContain('Unexpected end of JSON input');
   });
+
+  it('automatically wakes Lead once after all parallel Lead-dispatched Executors finish and posts final review', async () => {
+    const runner = new FakeCliRunner();
+    const leadFollowupPrompts: string[] = [];
+    let releaseTask2!: () => void;
+    const task2Gate = new Promise<void>((r) => (releaseTask2 = r));
+
+    runner.responder = (req, callbacks) => {
+      if (req.taskId.startsWith('lead_chat_')) {
+        leadFollowupPrompts.push(req.stdin ?? '');
+        setTimeout(() => {
+          callbacks.onStdout(
+            JSON.stringify({
+              type: 'result',
+              session_id: 'lead-auto-sess',
+              result: 'Đã kiểm tra đủ 2 nhánh Executor và tổng kết hoàn tất.',
+            }),
+          );
+          callbacks.onExit(0, null);
+        }, 10);
+      } else if (req.stdin?.includes('Part 1')) {
+        setTimeout(() => {
+          callbacks.onStdout(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Part 1 done' } }));
+          callbacks.onExit(0, null);
+        }, 15);
+      } else {
+        void task2Gate.then(() => {
+          callbacks.onStdout(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Part 2 done' } }));
+          callbacks.onExit(0, null);
+        });
+      }
+    };
+
+    const { ctx } = await startTestServer(runner);
+    ctx.db.saveSettings({
+      ...ctx.db.getSettings(),
+      autonomyMode: 'autonomous',
+      criticAgentId: null,
+      maxConcurrentTasks: 3,
+    });
+
+    const [d1, d2] = await Promise.all([
+      ctx.orchestrator.dispatchTask({
+        title: 'Wave 1A',
+        prompt: 'Implement Part 1',
+        repoPath: tmpDir,
+        notifyLeadOnComplete: true,
+      }),
+      ctx.orchestrator.dispatchTask({
+        title: 'Wave 1B',
+        prompt: 'Implement Part 2',
+        repoPath: tmpDir,
+        notifyLeadOnComplete: true,
+      }),
+    ]);
+
+    // Wait for Part 1 to finish while Part 2 is still running -> Lead must NOT wake up yet
+    await waitForTaskDone(ctx.orchestrator, d1.task!.id);
+    await new Promise((r) => setTimeout(r, 120));
+    expect(leadFollowupPrompts.length).toBe(0);
+
+    // Release Part 2 -> once both finish, Lead automatically wakes up ONCE with both results
+    releaseTask2();
+    await waitForTaskDone(ctx.orchestrator, d2.task!.id);
+
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline) {
+      const msgs = ctx.db.listChatMessages(50);
+      if (msgs.some((m) => m.content.includes('Đã kiểm tra đủ 2 nhánh Executor'))) break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+
+    expect(leadFollowupPrompts.length).toBe(1);
+    expect(leadFollowupPrompts[0]).toContain('Wave 1A');
+    expect(leadFollowupPrompts[0]).toContain('Wave 1B');
+    const chatMsgs = ctx.db.listChatMessages(50);
+    expect(chatMsgs.some((m) => m.role === 'lead' && m.content.includes('Đã kiểm tra đủ 2 nhánh Executor'))).toBe(true);
+    // Must not inject a fake user chat bubble
+    expect(chatMsgs.filter((m) => m.role === 'user').length).toBe(0);
+  });
 });

@@ -70,12 +70,13 @@ export class LocalMcpServer {
           model,
           reasoningEffort,
           modelReason,
+          notifyLeadOnComplete: true,
         });
         return textResult({
           ...res,
           nextStepHint:
             res.status === 'dispatched'
-              ? 'Task đã được đưa vào chạy nền và AgentHub tự stream kết quả trực tiếp vào khung chat. Sau khi gọi xong các dispatch_task cần thiết, hãy báo danh sách task đã giao (kèm model & mức tư duy) và kết thúc lượt ngay (không gọi lặp get_task_status để chờ).'
+              ? 'Task đã được đưa vào chạy nền và AgentHub tự stream kết quả trực tiếp vào khung chat. Sau khi gọi xong các dispatch_task cần thiết, hãy báo danh sách task đã giao (kèm model & mức tư duy) và kết thúc lượt ngay (không gọi lặp get_task_status để chờ). Khi toàn bộ Executor hoàn tất, AgentHub sẽ TỰ ĐỘNG đánh thức Lead để kiểm tra kết quả, hoàn tất/gộp và báo cáo cho người dùng.'
               : undefined,
         });
       },

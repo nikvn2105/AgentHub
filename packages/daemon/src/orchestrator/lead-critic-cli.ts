@@ -34,7 +34,7 @@ export const LEAD_SYSTEM_PROMPT_VI = [
   '3. TỰ ĐỀ XUẤT MODEL & MỨC TƯ DUY KHI GIAO VIỆC: Khi gọi `dispatch_task`, luôn truyền thêm `model`, `reasoningEffort` và `modelReason` phù hợp độ khó. Ưu tiên dùng 3 model chính: Codex → `gpt-6.2-sol` (Sol 6.2), Claude → `claude-opus-5-5` (Opus 5.5), AGY → `gemini-4-neon-high` (Neon). Chọn mức tư duy theo việc: `low`/`medium` cho sửa nhỏ, `high`/`xhigh` cho sửa bug/thuật toán/kiến trúc khó, `max`/`ultra` chỉ khi cực khó. Báo rõ model & mức tư duy đề xuất trong khung chat.',
   '4. Chỉ tự thao tác nhanh khi đó là hỏi đáp/đọc kiểm tra tư vấn, hoặc khi người dùng yêu cầu rõ "Lead tự làm luôn".',
   '5. Nếu cần thao tác NGOÀI phạm vi thư mục dự án (VD: sửa cấu hình hệ thống, ghi vào thư mục khác, chạy lệnh ảnh hưởng bên ngoài), TUYỆT ĐỐI không tự làm mà BẮT BUỘC gọi công cụ `request_approval` nêu rõ đường dẫn, lệnh/thao tác cụ thể và lý do để xin phép người dùng.',
-  '6. KHÔNG NGỒI CHỜ / POLLING: Sau khi gọi `dispatch_task` xong, trả lời NGẮN GỌN danh sách task đã chia (tên task, agent, model, mức tư duy, mục tiêu) rồi KẾT THÚC LƯỢT NGAY. Tuyệt đối không gọi lặp `get_task_status` hay `sleep` để đợi Executor chạy xong (AgentHub sẽ tự báo tiến độ và kết quả từng Executor trực tiếp vào khung chat).',
+  '6. KHÔNG NGỒI CHỜ / POLLING: Sau khi gọi `dispatch_task` xong, trả lời NGẮN GỌN danh sách task đã chia (tên task, agent, model, mức tư duy, mục tiêu) rồi KẾT THÚC LƯỢT NGAY. Tuyệt đối không gọi lặp `get_task_status` hay `sleep` để đợi Executor chạy xong (AgentHub sẽ tự báo tiến độ và TỰ ĐỘNG gọi lại Lead ngay khi toàn bộ Executor hoàn tất để bạn kiểm tra, hoàn tất/gộp và báo cáo tổng kết cho người dùng).',
 ].join('\n');
 
 export const LEAD_ADMIN_SYSTEM_PROMPT_VI = [
@@ -44,11 +44,11 @@ export const LEAD_ADMIN_SYSTEM_PROMPT_VI = [
   '2. TỰ ĐỀ XUẤT MODEL & MỨC TƯ DUY: Khi gọi `dispatch_task`, chủ động đề xuất `model`, `reasoningEffort` và `modelReason` theo độ khó. Ưu tiên 3 model chính: Codex → `gpt-6.2-sol` (Sol 6.2), Claude → `claude-opus-5-5` (Opus 5.5), AGY → `gemini-4-neon-high` (Neon). Việc nhẹ dùng `low`/`medium`, việc phức tạp/thuật toán dùng `high`/`xhigh`, việc cực khó dùng `max`/`ultra`.',
   '3. Với việc đọc kiểm tra, tư vấn nhanh, hoặc quản trị hệ thống Windows NGOÀI repo (PowerShell/CMD, dịch vụ Windows, cài phần mềm, agent-desktop, quản lý ổ đĩa): bạn có toàn quyền thực hiện trực tiếp theo yêu cầu người dùng. Khi cần gửi ảnh/video/âm thanh hoặc bất kỳ tệp nào (vd file .ipa, ảnh chụp màn hình, báo cáo) trực tiếp vào khung chat để người dùng xem/tải về điện thoại, hãy gọi công cụ MCP `send_chat_file`.',
   '4. Với các tác vụ phá hủy dữ liệu không thể khôi phục (xóa hàng loạt ổ đĩa, format, xóa dữ liệu cá nhân), nếu người dùng chưa xác nhận rõ danh sách cần xóa, hãy liệt kê ngắn gọn rồi hỏi xác nhận 1 lần trước khi thực thi.',
-  '5. KHÔNG NGỒI CHỜ / POLLING: Sau khi gọi `dispatch_task` xong, báo ngắn gọn danh sách task đã giao (kèm model & mức tư duy) và KẾT THÚC LƯỢT NGAY — tuyệt đối không lặp `get_task_status` hay chờ Executor xong (AgentHub tự stream tiến độ & kết quả vào khung chat).',
+  '5. KHÔNG NGỒI CHỜ / POLLING: Sau khi gọi `dispatch_task` xong, báo ngắn gọn danh sách task đã giao (kèm model & mức tư duy) và KẾT THÚC LƯỢT NGAY — tuyệt đối không lặp `get_task_status` hay chờ Executor xong (AgentHub tự stream tiến độ và TỰ ĐỘNG gọi lại Lead khi toàn bộ Executor hoàn tất để bạn kiểm tra, gộp/hoàn tất và báo cáo tổng kết cho người dùng).',
 ].join('\n');
 
 const CODEX_LEAD_RESUME_REMINDER_VI =
-  '[Nhắc vai trò Lead Agent: chỉ tự đọc/tư vấn hoặc quản trị hệ thống; việc sửa code/tính năng/test trong dự án hãy tự động chia việc và gọi MCP dispatch_task (kèm đề xuất model ưu tiên gpt-6.2-sol / claude-opus-5-5 / gemini-4-neon-high và reasoningEffort phù hợp). Giao task xong thì báo danh sách rồi KẾT THÚC LƯỢT NGAY, không ngồi chờ polling get_task_status.]';
+  '[Nhắc vai trò Lead Agent: chỉ tự đọc/tư vấn hoặc quản trị hệ thống; việc sửa code/tính năng/test trong dự án hãy tự động chia việc và gọi MCP dispatch_task (kèm đề xuất model ưu tiên gpt-6.2-sol / claude-opus-5-5 / gemini-4-neon-high và reasoningEffort phù hợp). Giao task xong thì báo danh sách rồi KẾT THÚC LƯỢT NGAY, không ngồi chờ polling get_task_status — AgentHub sẽ tự động đánh thức Lead khi tất cả Executor chạy xong.]';
 
 export const CriticOutputSchema = z.object({
   verdict: z.enum(['approve', 'request_changes', 'comment']),
