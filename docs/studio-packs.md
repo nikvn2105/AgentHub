@@ -1,5 +1,7 @@
 # Studio Pack: AgentHub làm xưởng game đa thể loại, đa engine (bản nháp để duyệt)
 
+> **Cho phiên Claude trên máy anh:** Tài liệu này là kiến trúc tổng thể. Tên file và hàm nhắc đến (`lead-orchestrator.ts`, `memoryBlock`, `skillsBlock`, `update_project_memory`, `skills-sync.ts`) lấy theo bản trên GitHub (`b738b15`), cũ hơn code trên máy. **Đối chiếu với code local trước khi làm**, ưu tiên dùng lại cơ chế đã có. Làm lần lượt từng đợt ở mục 7, mỗi đợt build và chạy `vitest` theo `CLAUDE.md`.
+
 Thay thế bản `Agenthub_Xcity_Studio_Architecture.md`. Hai giả định sai của bản cũ đã được sửa:
 
 - XCity là **Unity 6 / C#**, chạy iOS và Android, không phải game Web (Vite/Three.js).
